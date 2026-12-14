@@ -194,25 +194,236 @@ const STOP = new Set(
   ),
 );
 
-export function memoryTerms(text: string): string[] {
+// Work identities also keep labels ("etapa B") and polarity (com/sem/não).
+const WORK_KEEP = new Set(["com", "sem", "nao"]);
+export function memoryTerms(
+  text: string,
+  numbers = false,
+  work = false,
+): string[] {
   const words =
     fold(text)
       .replace(/\b(?:chamo|chame|chamar)\b/g, "nome")
       .replace(/\b(?:resposta|responda|responder|responde)\b/g, "respostas")
       .match(/[\p{L}\p{N}]+/gu) ?? [];
   return [
-    ...new Set(words.filter((word) => word.length > 1 && !STOP.has(word))),
+    ...new Set(
+      words.filter(
+        (word) =>
+          (word.length > 1 ||
+            (numbers && /^\p{N}$/u.test(word)) ||
+            (work && !/^[aoe]$/u.test(word))) &&
+          (!STOP.has(word) || (work && WORK_KEEP.has(word))),
+      ),
+    ),
   ];
 }
 
 const CORRECTION =
-  /^(?:corre[cç][aã]o|corrigindo|na verdade|agora|correction|actually)[,: -]+/iu;
+  /^(?:corre[cç][aã]o|corrigindo|na verdade|agora|atualiza[çc][aã]o|melhor dizendo|mudei de ideia|correction|actually|update)[,: -]+/iu;
+// "Agora terminei X" is a status update, not a correction. Work facts may
+// replace a predecessor only after an explicit correction marker.
+const EXPLICIT_CORRECTION =
+  /^(?:corre[cç][aã]o|corrigindo|na verdade|melhor dizendo|mudei de ideia|correction|actually)[,: -]+/iu;
 const PROFILE =
-  /^(?:(?:eu )?(?:prefiro|gosto de|n[aã]o gosto de|me chamo)|pode me chamar de|(?:eu )?quero que (?:voc[eê] )?sempre(?= responda )|minha prefer[eê]ncia (?:é|e)|meu nome (?:é|e)|i (?:prefer|like)|my name is) +(.+)$/iu;
+  /^(?:(?:eu )?(?:prefiro|costumo preferir|passei a preferir|tenho prefer[eê]ncia por|gosto (?:mais )?de|n[aã]o gosto de|me chamo)|pode me chamar de|(?:eu )?quero que (?:voc[eê] )?sempre(?= responda )|minha prefer[eê]ncia (?:é|e)|meu nome (?:é|e)|i (?:prefer|like)|my name is) +(.+)$/iu;
+// Profile wording explicit enough about the assistant's way of working for a
+// classifier `instruction` label to promote it.
+const STYLE =
+  /^(?:(?:eu )?(?:prefiro|costumo preferir|passei a preferir|tenho prefer[eê]ncia por|gosto (?:mais )?de|n[aã]o gosto de)|minha prefer[eê]ncia (?:é|e)|i (?:prefer|like)) +(?:que|that) |^(?:eu )?quero que (?:voc[eê] )?sempre responda |^i prefer you /iu;
 const FAVORITE =
   /^(?:meu|minha) +([\p{L} -]+?) +(?:favorit[oa]|preferid[oa]) +[ée] +\S/iu;
 const DECISION =
-  /^(?:(?:eu |n[oó]s )?(?:decidi|decidimos|escolhi|escolhemos|optamos por)|ficou decidido que|decis[aã]o:|(?:i|we) decided) +(.+)$/iu;
+  /^(?:(?:eu |n[oó]s )?(?:decidi|decidimos|escolhi|escolhemos|optei por|optamos por|resolvi|resolvemos|combinamos (?:que|de)|fechamos (?:que|com|em))|a gente (?:decidiu|escolheu|optou por|combinou (?:que|de))|ficou (?:decidido|combinado|definido|acertado) que|(?:a |nossa )?decis[aã]o (?:foi|[ée])|decis[aã]o:|(?:i|we) decided) +(.+)$/iu;
+
+// Anchored descriptions of the owner's work, independent of the subject.
+// Keep the original line as evidence; normalized words are only identity keys.
+const WORK = [
+  [
+    "goal",
+    /^(?:(?:meu|nosso|o) (?:principal )?objetivo e|(?:minha|nossa|a) (?:principal )?meta e|(?:meu|nosso) (?:foco|plano) e|(?:minha|nossa) prioridade e|(?:my|our) goal is|(?:meta|objetivo):) (.+)$/u,
+  ],
+  [
+    "completed",
+    /^(?:(?:eu |nos )?(?:ja )?(?:conclui|concluimos|finalizei|finalizamos|terminei|terminamos|completei|completamos|entreguei|entregamos)|ja (?:fiz|fizemos|consegui|conseguimos)|(?:i|we) (?:already )?(?:finished|completed)) (.+)$/u,
+  ],
+  [
+    "progress",
+    /^(?:(?:eu |nos )?(?:ja )?(?:comecei|comecamos|iniciei|iniciamos|avancei|avancamos)|(?:estou|estamos) trabalhando (?:em|na|no)|(?:i|we) started|(?:progresso|progress):) (.+)$/u,
+  ],
+  [
+    "pending",
+    /^(?:(?:ainda )?(?:faltam?|restam?|ficou (?:faltando|pendente))(?: so| apenas)?|(?:eu |nos )?ainda (?:(?:preciso|precisamos)(?: de)?|(?:tenho|temos) que)|ainda (?:nao terminei|nao concluimos|nao conclui)|(?:o |meu |nosso )?proximo passo e|(?:a )?pendencia e|(?:i|we) still need to|(?:the )?next step is|(?:pendente|pendencia|proximo passo|pending):) (.+)$/u,
+  ],
+] as const;
+
+// A classifier label alone must never turn a one-off task into historical
+// evidence or a standing rule. Keep explicit standing directives separate.
+const REQUEST =
+  /\b(?:por favor|please|faca|me ajude|monte|resuma|traduza|mostre|rode|crie|gere|escreva|responda|lembre|agende|remind me|do this|preciso que voce|quero que voce|can you|could you)\b/u;
+export function oneOffRequest(text: string) {
+  const normalized = fold(text.trim()).replace(/\s+/gu, " ");
+  return (
+    REQUEST.test(normalized) ||
+    DIRECTIVE.test(normalized) ||
+    /^(?:run|create|make|summarize|prepare) /u.test(normalized)
+  );
+}
+
+const PROJECT =
+  /\b(?:projeto|project) +(?:(?:dos?|das?|de|para) +(?:(?:meus?|minhas?|noss[oa]s?|[oa]s?) +)?)?([\p{L}\p{N}_-]+)/gu;
+const PROJECT_FIRST =
+  /^(?:(?:no|para o|pro|do) projeto|(?:in|for) project) +(?:(?:dos?|das?|de|para) +(?:(?:meus?|minhas?|noss[oa]s?|[oa]s?) +)?)?[\p{L}\p{N}_-]+,? +/iu;
+// Only lowercase generic prose ("o projeto inteiro antes de …") is not a
+// project name; capitalized names ("Nova", "A") and a project-first prefix
+// always scope.
+const GENERIC_PROJECT = new Set(
+  "inteiro inteira todo toda antes depois whole entire before after".split(" "),
+);
+export function projectNames(text: string) {
+  const plain = text.normalize("NFKD").replace(/\p{M}/gu, "");
+  const first = PROJECT_FIRST.test(plain);
+  return [...plain.matchAll(new RegExp(PROJECT, "giu"))]
+    .map((match) => match[1])
+    .filter(
+      (name, i) =>
+        (first && i === 0) ||
+        !(/^\p{Ll}+$/u.test(name) && GENERIC_PROJECT.has(name)),
+    )
+    .map(fold);
+}
+const stripProjects = (text: string) => {
+  const names = new Set(projectNames(text));
+  return fold(text).replace(PROJECT, (match, name) =>
+    names.has(name) ? " " : match,
+  );
+};
+
+export function subjectTerms(text: string, numbers = false, work = false) {
+  return memoryTerms(stripProjects(text), numbers, work);
+}
+
+// Work identities keep single-digit numbers such as "capítulo 1" or "5 inscrições".
+function workTopic(scope: string, body: string) {
+  const terms = subjectTerms(body, true, true).filter(
+    (word) => word !== "project",
+  );
+  if (
+    terms.length &&
+    !/^(?:tudo|algo|pouco|muito|mais|so|apenas|it|that)$/u.test(terms.join(" "))
+  )
+    return scope + ":" + terms.join(" ");
+}
+
+// Normalize status wording only after the classifier admits a pending item.
+export function pendingTopic(text: string) {
+  const projects = projectNames(text);
+  if (projects.length > 1) return;
+  const body = fold(
+    text.trim().replace(CORRECTION, "").replace(PROJECT_FIRST, ""),
+  ).replace(
+    /^(?:ainda )?(?:restou|restaram|continua pendente|ficou por|still pending)\s+/u,
+    "",
+  );
+  return workTopic(projects[0] ?? "", body);
+}
+
+function workFact(
+  text: string,
+  statement: string,
+  scope: string,
+  correction: boolean,
+) {
+  const normalized = fold(statement).replace(/\s+/gu, " ");
+  if (
+    REQUEST.test(normalized) ||
+    TEMPORARY.test(normalized) ||
+    /\b(?:voce|you|isso|isto|talvez|maybe)\b/u.test(normalized)
+  )
+    return;
+  for (const [state, pattern] of WORK) {
+    const body = pattern.exec(normalized)?.[1];
+    if (!body) continue;
+    const topic = workTopic(scope, body);
+    if (!topic) return;
+    const completed = state === "completed";
+    const kind = state === "completed" ? "progress" : state;
+    return {
+      kind,
+      completed,
+      text,
+      correction,
+      topic,
+    } as const;
+  }
+}
+
+/** Detect category questions without turning a specific, unmatched subject
+ * into a request for the entire profile or all recent work. */
+const INTENTS = [
+  [
+    "decision",
+    /\b(?:decidimos|decidi|decidiu|decidido|decisoes|decisao|combinamos|combinado|decisions?|decided?)\b/gu,
+  ],
+  [
+    "profile",
+    /\b(?:preferencias?|prefiro|preferido|favorito|preferences?|prefer)\b/gu,
+  ],
+  ["goal", /\b(?:metas?|objetivos?|prioridades?|goals?)\b/gu],
+  [
+    "pending",
+    /\b(?:pendencias?|pendentes?|ainda preciso fazer|faltam?|restam?|proximos? passos?|pending|next steps?|left to do)\b/gu,
+  ],
+  ["progress", /\b(?:progresso|andamento|avancos?|progress)\b/gu],
+  [
+    "completed",
+    /\b(?:ja fizemos|ja fiz|conclui|concluimos|terminei|terminamos|feito|finalizado|concluido|completed|finished)\b/gu,
+  ],
+] as const;
+
+export function recallQuery(query: string) {
+  let text = stripProjects(query);
+  const projects = projectNames(query);
+  const kinds = new Set<string>();
+  const status =
+    /\b(?:onde paramos|em que pe estamos|where did we leave off)\b/u;
+  const askingStatus = status.test(text);
+  const recall =
+    askingStatus ||
+    /\?|\b(?:o que|qual|quais|lembra|lembrar|what|which|how|where)\b/u.test(
+      text,
+    );
+  if (askingStatus) {
+    kinds.add("progress");
+    kinds.add("pending");
+    text = text.replace(status, " ");
+  }
+  // A broad status or continuation request about a named project recalls that
+  // project; any other subject word must still match the stored fact.
+  if (projects.length)
+    text = text.replace(
+      /\b(?:como (?:esta|estao|vai|anda)|status|situacao|(?:vamos )?(?:continuar|retomar|seguir)(?: com)?|how is|continue|resume)\b/gu,
+      " ",
+    );
+  for (const [kind, pattern] of INTENTS) {
+    const rest = text.replace(pattern, " ");
+    if (rest !== text) kinds.add(kind);
+    text = rest;
+  }
+  // Completion-only questions exclude work that was merely started.
+  const completed = kinds.delete("completed") && !kinds.has("progress");
+  if (completed) kinds.add("progress");
+  if (kinds.size)
+    text = text.replace(
+      /\b(?:minhas|noss[ao]s?|ja|ainda|ficou|sao|foram|fazer|fizemos|gente|temos|recentemente|ultimas?|recentes|recently|lately|project|projects|(?:last|this|past) (?:week|month|year))\b/gu,
+      " ",
+    );
+  const terms = new Set(memoryTerms(text, true));
+  // Acknowledgments such as "Combinado!" have no subject to match.
+  if (kinds.size && !terms.size && !recall)
+    return { kinds: new Set<string>(), projects: [], terms, completed: false };
+  return { kinds, projects, terms, completed };
+}
 
 export function extractMemory(input: string) {
   if (input.length > 450 || !storable(input) || !eligibleEvidence(input))
@@ -225,28 +436,43 @@ export function extractMemory(input: string) {
   )
     return;
 
-  const profile = PROFILE.exec(text) ?? FAVORITE.exec(text);
-  const projectFirst = /^(?:no|para o) projeto +([\p{L}\p{N}_-]+),? +/iu;
-  const choice = text.replace(projectFirst, "");
+  const choice = text.replace(PROJECT_FIRST, "");
+  const projects = projectNames(text);
+  if (projects.length > 1) return;
+  const scope = projects[0] ?? "";
+  if (
+    choice
+      .split(/(?:,|\be|\band) +/iu)
+      .slice(1)
+      .some(oneOffRequest)
+  )
+    return;
+  const profile = PROFILE.exec(choice) ?? FAVORITE.exec(choice);
   const statement =
     profile ??
     DECISION.exec(choice) ??
     (choice !== text ? /^vamos (?:usar|adotar) +(.+)$/iu.exec(choice) : null);
-  if (!statement) return;
-  const body = statement[1];
-  const project =
-    /\bprojeto +([\p{L}\p{N}_-]+)/iu.exec(text) ??
-    (!profile ? /\bfor project +([\p{L}\p{N}_-]+)[.!]?$/iu.exec(text) : null);
-  const topic =
-    /^(?:meu nome|(?:eu )?me chamo|pode me chamar de|my name is) /iu.test(text)
+  if (!statement)
+    return workFact(text, choice, scope, EXPLICIT_CORRECTION.test(line));
+  const subject =
+    /^(?:meu nome|(?:eu )?me chamo|pode me chamar de|my name is) /iu.test(
+      choice,
+    )
       ? "nome"
-      : memoryTerms(project?.[1] ?? body)[0];
-  if (!topic) return;
+      : memoryTerms(statement[1])[0];
+  if (!subject) return;
+  const topic = !scope ? subject : profile ? scope + ":" + subject : scope;
   return {
     text,
     topic,
     correction: text !== line,
     kind: profile ? ("profile" as const) : ("decision" as const),
+    // Only an unscoped preference about how the assistant works may become a
+    // standing rule; project preferences stay project-scoped profile evidence.
+    // Omitted unless true so ordinary facts keep their established shape.
+    ...(!scope && choice === text && STYLE.test(choice)
+      ? { style: true as const }
+      : {}),
   };
 }
 

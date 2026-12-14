@@ -2,14 +2,34 @@
 // memory-digest.ts (ForgeZ, MIT, see THIRD_PARTY_NOTICES.md).
 import { type Store, transaction } from "../store.js";
 import { memoryKey } from "./entries.js";
-import { eligibleEvidence, localFact, memoryTerms } from "./extract.js";
+import {
+  eligibleEvidence,
+  localFact,
+  memoryTerms,
+  oneOffRequest,
+  pendingTopic,
+  projectNames,
+  recallQuery,
+  subjectTerms,
+} from "./extract.js";
 import type { Evidence } from "./queue.js";
 import { MEMORY_LIMIT, PROFILE_LIMIT } from "./files.js";
-
-const ruleKey = (text: string) => memoryKey(text).replace(/[.!]+$/u, "");
 import { type MemoryScope, transcriptMatcher } from "./transcript.js";
+import { classification, FACT_KINDS, type Fact } from "./classification.js";
 
-import { classification, type Fact } from "./classification.js";
+const factKey = (text: string) => memoryKey(text).replace(/[.!]+$/u, "");
+
+// A changed target quantity leaves the action and measured subject intact.
+// Quantities such as "1.000" or "10 mil" span several normalized terms.
+const QUANTITY =
+  "(?:\\d+|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|treze|quatorze|quinze|dezesseis|dezessete|dezoito|dezenove|vinte|trinta|quarenta|cinquenta|sessenta|setenta|oitenta|noventa|cem|mil)";
+const GOAL_QUANTITY = new RegExp(
+  `^(\\S+) ${QUANTITY}(?: ${QUANTITY})* (?=\\S)`,
+  "u",
+);
+function goalSubject(topic: string) {
+  return topic.replace(GOAL_QUANTITY, "$1 ");
+}
 
 export interface Owner {
   id: number;
@@ -84,10 +104,42 @@ export class Curator {
   }
 
   private facts(owner: number) {
-    return this.store.all<Fact>(
-      "SELECT source,kind,text,digest FROM memory_facts WHERE owner=? ORDER BY source DESC",
+    return this.store.all<Fact & { topic: string }>(
+      "SELECT source,kind,text,digest,topic FROM memory_facts WHERE owner=? ORDER BY source DESC",
       owner,
     );
+  }
+
+  private reconcileWork(
+    owner: number,
+    source: number,
+    kind: "pending" | "progress",
+    topic: string,
+  ) {
+    if (kind === "progress") {
+      this.store.run(
+        "DELETE FROM memory_facts WHERE owner=? AND kind='pending' AND topic=? AND source<?",
+        owner,
+        topic,
+        source,
+      );
+      return;
+    }
+    // Reopened work invalidates only completions, not work merely started.
+    for (const f of this.store.all<{ source: number; text: string }>(
+      "SELECT source,text FROM memory_facts WHERE owner=? AND kind='progress' AND topic=? AND source<?",
+      owner,
+      topic,
+      source,
+    )) {
+      const progress = localFact(f.text);
+      if (progress?.kind === "progress" && !progress.completed) continue;
+      this.store.run(
+        "DELETE FROM memory_facts WHERE owner=? AND source=?",
+        owner,
+        f.source,
+      );
+    }
   }
 
   /** Restartable work. Dropping the input and updating its fact commit together. */
@@ -122,18 +174,69 @@ export class Curator {
         this.store.run("DELETE FROM memory_inbox WHERE id=?", row.id);
         const fact = localFact(row.text);
         if (!fact) continue;
-        // Like pi-bot dedup: a restated rule keeps its original source and
-        // cannot use more of the rule budget or replace another rule.
-        const same =
-          fact.kind === "instruction"
-            ? this.facts(row.owner).filter(
-                (f) =>
-                  f.kind === "instruction" &&
-                  ruleKey(f.text) === ruleKey(fact.text),
-              )
-            : [];
-        if (same.length && !fact.correction) continue;
+        // Restatements do not refresh age, provenance or digest membership.
+        const key = factKey(fact.text);
+        const existing = this.facts(row.owner);
+        const same = existing.filter(
+          (f) => f.kind === fact.kind && factKey(f.text) === key,
+        );
+        if (same.length && !(fact.kind === "instruction" && fact.correction))
+          continue;
+        let localReplacement = 0;
+        // Match a unique scoped subject. A shared verb alone is insufficient.
+        if (
+          fact.correction &&
+          (fact.kind === "goal" ||
+            fact.kind === "pending" ||
+            fact.kind === "progress")
+        ) {
+          const head = fact.topic.split(" ").slice(0, 2).join(" ");
+          const subject =
+            fact.kind === "goal" ? goalSubject(fact.topic) : fact.topic;
+          const prior = existing.filter(
+            (f) =>
+              f.source < row.id &&
+              f.kind === fact.kind &&
+              (subject !== fact.topic
+                ? goalSubject(f.topic) === subject
+                : f.topic === head || f.topic.startsWith(head + " ")),
+          );
+          if (prior.some((f) => f.topic === fact.topic)) localReplacement = 1;
+          else if (head.includes(" ") && prior.length === 1) {
+            localReplacement = 1;
+            this.store.run(
+              "DELETE FROM memory_facts WHERE owner=? AND source=?",
+              row.owner,
+              prior[0].source,
+            );
+          }
+        }
+        // A completion closes only the corresponding outstanding item. A
+        // later report that the same work is open can also reopen it.
+        if (
+          (fact.kind === "progress" && fact.completed) ||
+          fact.kind === "pending"
+        ) {
+          this.reconcileWork(row.owner, row.id, fact.kind, fact.topic);
+        }
         if (fact.kind === "profile") {
+          // Legacy project profiles used only the project as their key.
+          const legacyTopic = memoryTerms(projectNames(fact.text)[0] ?? "")[0];
+          const legacy =
+            legacyTopic &&
+            existing.find(
+              (f) =>
+                f.kind === "profile" &&
+                f.source < row.id &&
+                f.topic === legacyTopic &&
+                localFact(f.text)?.topic === fact.topic,
+            );
+          if (legacy)
+            this.store.run(
+              "DELETE FROM memory_facts WHERE owner=? AND source=?",
+              row.owner,
+              legacy.source,
+            );
           this.store.run(
             "DELETE FROM memory_facts WHERE owner=? AND kind='instruction' AND topic=? AND source<?",
             row.owner,
@@ -141,7 +244,6 @@ export class Curator {
             row.id,
           );
         }
-        let localReplacement = 0;
         if (fact.kind === "instruction" && fact.correction) {
           // Do not guess between multiple directives for the same scope.
           const prefix =
@@ -157,7 +259,7 @@ export class Curator {
           const topic = subject(fact.text);
           const prior =
             prefix && topic
-              ? this.facts(row.owner).filter(
+              ? existing.filter(
                   (f) =>
                     f.kind === "instruction" &&
                     f.source < row.id &&
@@ -189,18 +291,19 @@ export class Curator {
         if (
           fact.correction &&
           fact.kind === "decision" &&
-          !/\bprojeto\b/iu.test(fact.text)
+          !projectNames(fact.text).length
         ) {
           const verb =
-            /^(?:decidimos|decidi|escolhemos|escolhi) (?:usar|adotar) /iu
+            /^(?:decidimos|decidi|escolhemos|escolhi|a gente decidiu|ficou combinado que vamos) (?:usar|adotar) /iu
               .exec(fact.text)?.[0]
               .toLowerCase();
           if (verb) {
-            const prior = this.facts(row.owner).filter(
+            const prior = existing.filter(
               (f) =>
                 f.kind === "decision" &&
+                f.source < row.id &&
                 f.text.toLowerCase().startsWith(verb) &&
-                !/\bprojeto\b/iu.test(f.text),
+                !projectNames(f.text).length,
             );
             if (prior.length === 1)
               this.store.run(
@@ -214,7 +317,7 @@ export class Curator {
         this.store.run(
           `INSERT INTO memory_facts(owner,source,kind,topic,text,local_replacement) VALUES(?,?,?,?,?,?)
           ON CONFLICT(owner,kind,topic) DO UPDATE SET
-          source=excluded.source,text=excluded.text,consolidated=0,digest=0
+          source=excluded.source,text=excluded.text,local_replacement=excluded.local_replacement,consolidated=0,digest=0
           WHERE excluded.source>source AND kind<>'instruction' AND text<>excluded.text`,
           row.owner,
           row.id,
@@ -242,12 +345,11 @@ export class Curator {
           if (!choice) continue;
           const { kind, replaces } = choice;
           const local = localFact(row.text);
-          // Only a missed instruction match can defer a local correction
-          // to semantic review. A successful match already consumed its target.
+          // A successful local correction already consumed its target.
           if (
             local?.correction &&
             replaces !== undefined &&
-            (local.kind !== "instruction" ||
+            ((local.kind !== "instruction" && local.kind !== "goal") ||
               this.store.get(
                 "SELECT 1 FROM memory_facts WHERE owner=? AND source=? AND local_replacement<>0",
                 owner,
@@ -255,7 +357,8 @@ export class Curator {
               ))
           )
             continue;
-          const upgrade = local?.kind === "profile" && kind === "instruction";
+          const upgrade =
+            local?.kind === "profile" && kind === "instruction" && local.style;
           if (
             local &&
             ((!upgrade && local.kind !== kind) ||
@@ -284,6 +387,69 @@ export class Curator {
               owner,
               row.id,
             );
+          const pending =
+            !local && kind === "pending" ? pendingTopic(row.text) : undefined;
+          if (!local) {
+            if (oneOffRequest(row.text)) continue;
+            const key = factKey(row.text);
+            const terms = new Set(subjectTerms(row.text));
+            const project = projectNames(row.text)[0];
+            // Don't reintroduce older evidence about the same work.
+            const conflict = this.facts(owner).some((f) => {
+              if (factKey(f.text) === key) return true;
+              if (f.source <= row.id) return false;
+              if (kind === "pending" && f.kind === "progress") {
+                const progress = localFact(f.text);
+                if (progress?.kind === "progress" && !progress.completed)
+                  return false;
+              }
+              const related =
+                f.kind === kind ||
+                ((kind === "progress" || kind === "pending") &&
+                  (f.kind === "progress" || f.kind === "pending"));
+              if (!related) return false;
+              const sameProject =
+                !project ||
+                !projectNames(f.text).length ||
+                projectNames(f.text).includes(project);
+              // Normalized work topics conflict only on equal details; one
+              // shared action or word cannot identify the same task or goal.
+              if (f.topic !== f.text.trim().toLowerCase()) {
+                const rest = (topic: string) =>
+                  (kind === "goal" ? goalSubject(topic) : topic)
+                    .split(" ")
+                    .slice(1)
+                    .join(" ");
+                if (pending) return sameProject && f.topic === pending;
+                // Local decisions are keyed by project, else by their subject;
+                // profiles by [project:]subject.
+                if (kind === "decision" || kind === "profile") {
+                  const scoped =
+                    kind === "decision" &&
+                    projectNames(f.text).includes(f.topic);
+                  return scoped
+                    ? project === f.topic
+                    : sameProject && terms.has(f.topic.replace(/^[^:]*:/u, ""));
+                }
+                const action = f.topic.split(" ")[0].replace(/^[^:]*:/u, "");
+                const words = subjectTerms(row.text, true, true).filter(
+                  (word) => word !== "project",
+                );
+                const at = words.indexOf(action);
+                return (
+                  sameProject &&
+                  at >= 0 &&
+                  at < words.length - 1 &&
+                  rest(f.topic) === rest(words.slice(at).join(" "))
+                );
+              }
+              return (
+                sameProject &&
+                subjectTerms(f.text).some((term) => terms.has(term))
+              );
+            });
+            if (conflict) continue;
+          }
           if (
             !local &&
             !this.store.run(
@@ -291,11 +457,12 @@ export class Curator {
               owner,
               row.id,
               kind,
-              row.text.trim().toLowerCase(),
+              pending ?? row.text.trim().toLowerCase(),
               row.text.trim(),
             ).changes
           )
             continue;
+          if (pending) this.reconcileWork(owner, row.id, "pending", pending);
           if (replaces !== undefined)
             this.store.run(
               "DELETE FROM memory_facts WHERE owner=? AND source=? AND kind=?",
@@ -343,17 +510,30 @@ export class Curator {
         const left = {
           instruction: 1500,
           profile: PROFILE_LIMIT,
-          decision: MEMORY_LIMIT,
+          notes: MEMORY_LIMIT,
         };
+        const seen = new Set<string>();
         for (const fact of this.facts(id)) {
           const size = Buffer.byteLength(fact.text) + 3;
-          if (size > left[fact.kind] || !eligibleEvidence(fact.text))
+          const bucket =
+            fact.kind === "instruction" || fact.kind === "profile"
+              ? fact.kind
+              : "notes";
+          const key = factKey(fact.text);
+          if (
+            size > left[bucket] ||
+            !eligibleEvidence(fact.text) ||
+            seen.has(key)
+          )
             this.store.run(
               "DELETE FROM memory_facts WHERE owner=? AND source=?",
               id,
               fact.source,
             );
-          else left[fact.kind] -= size;
+          else {
+            left[bucket] -= size;
+            seen.add(key);
+          }
         }
         this.store.run(
           "UPDATE memory_facts SET digest=1-consolidated, consolidated=1 WHERE owner=?",
@@ -375,22 +555,26 @@ export class Curator {
       ? RULES + JSON.stringify(instructions) + "\n\n"
       : "";
     if (!query) return rules;
-    const decisions =
-      /\b(?:decidimos|decidi|decisões|decisions?|decided?)\b/iu.test(query);
-    const topic = decisions
-      ? query.replace(
-          /\b(?:recently|lately|(?:last|this|past) (?:week|month|year))\b/giu,
-          " ",
-        )
-      : query;
-    const terms = new Set(memoryTerms(topic));
+    const { kinds, projects, terms, completed } = recallQuery(query);
     const ranked = facts
-      .filter((f) => f.kind !== "instruction")
+      .filter(
+        (f) => f.kind !== "instruction" && (!kinds.size || kinds.has(f.kind)),
+      )
+      .filter((f) => {
+        if (!completed || f.kind !== "progress") return true;
+        const local = localFact(f.text);
+        return local?.kind !== "progress" || local.completed;
+      })
+      .filter(
+        (f) =>
+          !projects.length ||
+          projectNames(f.text).some((project) => projects.includes(project)),
+      )
       .map((f) => ({
         text: f.text,
         score: terms.size
-          ? memoryTerms(f.text).filter((term) => terms.has(term)).length
-          : Number(decisions && f.kind === "decision"),
+          ? subjectTerms(f.text, true).filter((term) => terms.has(term)).length
+          : Number(kinds.size > 0 || projects.length > 0),
       }))
       .filter((f) => f.score > 0)
       .sort((a, b) => b.score - a.score);
@@ -419,23 +603,25 @@ export class Curator {
       return lines.join("\n") || "No changes at the last consolidation.";
     }
     return (
-      ["instruction", "profile", "decision"]
-        .map((kind) => {
-          if (view === "profile" && kind !== "profile") return "";
-          const lines = facts
-            .filter((f) => f.kind === kind)
-            .map((f) => "- " + f.text + " [#" + f.source + "]");
-          return lines.length
-            ? [
-                kind === "instruction"
-                  ? "Owner instructions"
-                  : kind === "profile"
-                    ? "Profile"
-                    : "Decisions",
-                ...lines,
-              ].join("\n")
-            : "";
-        })
+      FACT_KINDS.map((kind) => {
+        if (view === "profile" && kind !== "profile") return "";
+        const lines = facts
+          .filter((f) => f.kind === kind)
+          .map((f) => "- " + f.text + " [#" + f.source + "]");
+        return lines.length
+          ? [
+              {
+                instruction: "Owner instructions",
+                profile: "Profile",
+                decision: "Decisions",
+                goal: "Goals",
+                progress: "Progress",
+                pending: "Pending work",
+              }[kind],
+              ...lines,
+            ].join("\n")
+          : "";
+      })
         .filter(Boolean)
         .join("\n\n") || "No automatic facts."
     );
