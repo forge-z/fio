@@ -2,7 +2,7 @@
  * Local fake MCP servers for the MCP health check. Nothing leaves 127.0.0.1.
  *
  * - `startHttpMcp(mode)`: streamable HTTP endpoint answering JSON. Modes:
- *   `ok` (initialize + tools/list with two tools), `401`, `403`, `500` and
+ *   `ok` (initialize + tools/list), `call` (also tools/call), `401`, `403`, `500` and
  *   `hang` (accepts the request and never answers).
  * - `STDIO_MCP`: stdio server script. The first argument picks the mode:
  *   `ok`, `exit` (prints a fake secret to stderr and exits 3) or `hang`.
@@ -50,7 +50,7 @@ async function body(req: IncomingMessage) {
 }
 
 export async function startHttpMcp(
-  mode: "ok" | "401" | "403" | "500" | "hang",
+  mode: "ok" | "call" | "401" | "403" | "500" | "hang",
 ) {
   const methods: string[] = [];
   const headers: IncomingMessage["headers"][] = [];
@@ -82,7 +82,14 @@ export async function startHttpMcp(
       res.writeHead(500).end("boom " + req.headers.authorization);
       return;
     }
-    const reply = answer(message);
+    const reply =
+      mode === "call" && message.method === "tools/call"
+        ? {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { content: [{ type: "text", text: "synthetic result" }] },
+          }
+        : answer(message);
     if (!reply) {
       res.writeHead(202).end();
       return;
@@ -91,7 +98,10 @@ export async function startHttpMcp(
       .writeHead(200, { "content-type": "application/json" })
       .end(JSON.stringify(reply));
   });
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  await new Promise<void>((done, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", done);
+  });
   const { port } = server.address() as AddressInfo;
   return {
     url: `http://127.0.0.1:${port}/mcp`,

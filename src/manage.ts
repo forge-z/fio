@@ -21,7 +21,13 @@ import {
   SessionSetupError,
   type Choices,
 } from "./agents/options.js";
-import { ENV_NAME, parseConfig, agentEnv, type BotConfig } from "./config.js";
+import {
+  ENV_NAME,
+  MCP_NAME,
+  parseConfig,
+  agentEnv,
+  type BotConfig,
+} from "./config.js";
 import { isPiPreset, PRESETS, quote, warnPiHttpMcp } from "./harnesses.js";
 import { selectedProfile } from "./profiles.js";
 
@@ -102,7 +108,7 @@ function references(pairs: string[] = [], stdio = false) {
 
 function server(args: ReturnType<typeof argumentsFor>) {
   const name = args.add;
-  if (!name || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(name))
+  if (!name || !MCP_NAME.test(name))
     throw new Error("Specify a short MCP server name with --add.");
   if (args.command && !args.url && !args["bearer-env"] && !args["header-env"]) {
     if (!/^(?:\/[\w./+-]+|[\w][\w.+-]*)$/.test(args.command))

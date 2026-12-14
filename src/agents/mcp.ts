@@ -4,6 +4,7 @@ import { resolveRefs, type McpServerConfig } from "../config.js";
 import { webVariables } from "../web/config.js";
 import {
   allowsHeader,
+  customBearer,
   readSecret,
   refreshSecret,
   secretKind,
@@ -221,7 +222,9 @@ export async function runtimeServers(
         if (!kind) continue;
         try {
           if (kind !== "oauth") {
-            scoped[ref] = readSecret(dataDir, ref);
+            const value = readSecret(dataDir, ref)!;
+            scoped[ref] =
+              kind === "custom" ? customBearer(value, server.url) : value;
           } else {
             const secret = oauthSecret(dataDir, ref);
             const url = secret.read().executorUrl;

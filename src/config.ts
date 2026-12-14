@@ -3,7 +3,12 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isolateProfileEnv } from "./profiles.js";
 import { verifiedExecutorOauth } from "./mcp-oauth.js";
-import { allowsHeader, readSecret, secretKind } from "./secrets.js";
+import {
+  allowsHeader,
+  customBearer,
+  readSecret,
+  secretKind,
+} from "./secrets.js";
 import { parse } from "yaml";
 import { webVariables } from "./web/config.js";
 import { ATTACHMENT_URL_DEFAULTS } from "./channels/channel.js";
@@ -396,6 +401,22 @@ function channelConfig(
   return { type: "console" };
 }
 
+export const MCP_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+export const RESERVED_MCP_NAMES = [
+  "fio-memory",
+  "fio-schedule",
+  "fio-web",
+  "fio-files",
+];
+
+export function validMcpUrl(url: string) {
+  return (
+    URL.canParse(url) &&
+    !/\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{8,}/i.test(url) &&
+    /^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9._~/-]*)?$/i.test(url)
+  );
+}
+
 function mcpServers(value: unknown, path: string, problems: Problems) {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {
@@ -413,7 +434,7 @@ function mcpServers(value: unknown, path: string, problems: Problems) {
     const name = str(item.name, `${at}.name`, problems);
     if (names.has(name)) problems.push(`${at}.name is used twice`);
     names.add(name);
-    if (["fio-memory", "fio-schedule", "fio-web", "fio-files"].includes(name))
+    if (RESERVED_MCP_NAMES.includes(name))
       problems.push(`${at}.name "${name}" is reserved`);
     if (item.type === "http") {
       checkKeys(
@@ -423,11 +444,7 @@ function mcpServers(value: unknown, path: string, problems: Problems) {
         problems,
       );
       const url = str(item.url, `${at}.url`, problems);
-      if (
-        !URL.canParse(url) ||
-        /\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{8,}/i.test(url) ||
-        !/^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9._~/-]*)?$/i.test(url)
-      )
+      if (!validMcpUrl(url))
         problems.push(
           `${at}.url requires a public HTTPS endpoint without user info, query or fragment`,
         );
@@ -779,7 +796,9 @@ export function inspectConfig(
             !allowsHeader(ref, server.url, header, server.headersEnv, bot.name)
           )
             throw new Error();
-          const value = credential(ref)!;
+          const stored = credential(ref)!;
+          const value =
+            kind === "custom" ? customBearer(stored, server.url) : stored;
           if (kind === "oauth") {
             const c = JSON.parse(value);
             if (!verifiedExecutorOauth(c, c.executorUrl)) throw new Error();

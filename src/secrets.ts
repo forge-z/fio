@@ -15,7 +15,7 @@ import {
 import { join } from "node:path";
 
 type Gateway = "telegram" | "whatsapp_agent";
-type McpKind = "composio" | "executor" | "oauth";
+type McpKind = "composio" | "executor" | "oauth" | "custom";
 type Kind = Gateway | McpKind;
 
 function binding(bot: string, nonce: string) {
@@ -42,7 +42,7 @@ export function newRef(kind: Kind, bot?: string) {
 }
 
 const mcpRef =
-  /^FIO_SAVED_(COMPOSIO|EXECUTOR|OAUTH)_([A-F0-9]{24})_([A-F0-9]{20})$/;
+  /^FIO_SAVED_(COMPOSIO|EXECUTOR|OAUTH|CUSTOM)_([A-F0-9]{24})_([A-F0-9]{20})$/;
 export function secretKind(name: string) {
   const match =
     mcpRef.exec(name) ??
@@ -152,6 +152,18 @@ export function refreshSecret(
   write(dataDir, name, next, true);
 }
 
+// The immutable credential pins the destination even after a YAML edit.
+export function customBearer(value: string, url: string): string {
+  const saved = JSON.parse(value);
+  if (
+    saved?.url !== url ||
+    typeof saved.token !== "string" ||
+    !/^[!-~]+$/.test(saved.token)
+  )
+    throw invalid();
+  return saved.token;
+}
+
 export function allowsHeader(
   ref: string,
   url: string,
@@ -163,6 +175,8 @@ export function allowsHeader(
   if (!match || (bot !== undefined && binding(bot, match[2]) !== match[3]))
     return false;
   const kind = match[1].toLowerCase();
+  if (kind === "custom")
+    return header === undefined && !Object.keys(headersEnv).length;
   if (kind === "oauth" && Object.keys(headersEnv).length) return false;
   return kind === "composio"
     ? url === "https://connect.composio.dev/mcp" &&
