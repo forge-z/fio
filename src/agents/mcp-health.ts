@@ -12,6 +12,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServerConfig } from "../config.js";
 import type { OauthOptions } from "../mcp-oauth.js";
+import { secretKind } from "../secrets.js";
 import { McpCredentialError, runtimeServers } from "./mcp.js";
 import { SessionSetupError } from "./options.js";
 
@@ -115,7 +116,7 @@ async function checkMcpServer(
       throw error;
     }
     deadline.signal.throwIfAborted();
-    const transport = transportFor(spec, options);
+    const transport = mcpTransport(server, spec, options);
     const client = new Client({ name: "fio-status", version: "1.0.0" });
     close = () => client.close().catch(() => {});
     const request = { signal: deadline.signal, timeout: timeoutMs };
@@ -146,18 +147,40 @@ async function checkMcpServer(
   }
 }
 
-function transportFor(
+export function mcpTransport(
+  server: McpServerConfig,
   spec: acp.McpServer,
-  options: McpHealthOptions,
+  options: Pick<McpHealthOptions, "fetch" | "cwd">,
 ): Transport {
-  if ("type" in spec && spec.type === "http")
-    return new StreamableHTTPClientTransport(new URL(spec.url), {
+  if ("type" in spec && spec.type === "http") {
+    const pinned =
+      server.type === "http" && secretKind(server.bearerEnv ?? "") === "custom";
+    const endpoint = new URL(spec.url);
+    return new StreamableHTTPClientTransport(endpoint, {
       requestInit: {
         headers: Object.fromEntries(
           spec.headers.map((header) => [header.name, header.value]),
         ),
       },
-      fetch: options.fetch,
+      // The SDK can retry even a same-origin redirect at a different path.
+      fetch: pinned
+        ? async (url, init) => {
+            if (String(url) !== endpoint.href)
+              throw new Error("MCP URL changed");
+            const response = await (options.fetch ?? fetch)(url, {
+              ...init,
+              redirect: "error",
+            });
+            if (
+              response.redirected ||
+              (response.status >= 300 && response.status < 400)
+            ) {
+              await response.body?.cancel();
+              throw new Error("MCP redirect refused");
+            }
+            return response;
+          }
+        : options.fetch,
       // Credentials never follow a redirect to another origin.
       redirectPolicy: "same-origin",
       reconnectionOptions: {
@@ -167,6 +190,7 @@ function transportFor(
         maxRetries: 0,
       },
     });
+  }
   if ("type" in spec) throw new Error("Unsupported MCP transport");
   return new StdioClientTransport({
     command: spec.command,

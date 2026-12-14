@@ -548,8 +548,7 @@ ${SECTION_END}`);
       if (result) await chooseOptions();
     } else if (key === "3")
       await gateway(io, doc, bot, pending, status.dataDir, gatewayGuard);
-    else if (key === "4")
-      await mcpMenu(io, bot, pending, undefined, name() ?? "new bot");
+    else if (key === "4") await mcpMenu(io, bot, pending, undefined, name());
     else if (action === "save") {
       if (
         !name() ||

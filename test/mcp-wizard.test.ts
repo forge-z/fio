@@ -3,8 +3,11 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { withDir } from "./helpers.js";
-import { parseConfig } from "../src/config.js";
+import { agentEnv, parseConfig } from "../src/config.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { answer, startHttpMcp } from "./fixtures/mcp-fakes.js";
 import { runtimeServers } from "../src/agents/mcp.js";
+import { checkMcpServers, mcpTransport } from "../src/agents/mcp-health.js";
 import { newRef, saveSecrets } from "../src/secrets.js";
 import { parseDocument, stringify, type YAMLMap } from "yaml";
 import { mcpMenu } from "../src/mcp-wizard.js";
@@ -61,7 +64,7 @@ function fixture(t: TestContext) {
           return take();
         },
         read: async (prompt, hidden, _cancel, display) => {
-          if (hidden === false) {
+          if (prompt.startsWith("Executor custom connection")) {
             assert.equal(display?.publicUrl?.(link), link);
             for (const invalid of [
               link + "&token=example",
@@ -334,7 +337,7 @@ test("explicit remove lists all configured servers and requires confirmation", a
   );
   assert.doesNotMatch(emptyLogs.join("\n"), /r - Remove MCP server/);
   assert.match(emptyLogs.join("\n"), /No MCP servers to remove\./);
-  assert.match(emptyLogs.join("\n"), /Choose 1, 2, 3, b or s\./);
+  assert.match(emptyLogs.join("\n"), /Choose 1, 2, 3, 4, b or s\./);
 
   const { doc, secrets, logs, prompts, fallbacks, run } = fixture(t);
   const before = String(doc);
@@ -342,7 +345,7 @@ test("explicit remove lists all configured servers and requires confirmation", a
   // Even with only custom and legacy servers, r is offered and lists both.
   await run("x", "r", "b", "b");
   assert.match(logs.join("\n"), /r - Remove MCP server/);
-  assert.match(logs.join("\n"), /Choose 1, 2, 3, r, b or s\./);
+  assert.match(logs.join("\n"), /Choose 1, 2, 3, 4, r, b or s\./);
   assert.match(
     logs.join("\n"),
     /Remove MCP server\n1 - executor \(custom\)\n2 - legacy \(custom\)\nb - Back/,
@@ -535,4 +538,331 @@ test("initial Executor OAuth URL prompt is visible without hidden label while ke
     reads[4].prompt,
     "Executor custom connection link + OAuth PKCE (Enter to keep): ",
   );
+});
+
+const endpoint = "https://tools.example:8443/path/mcp";
+const custom = ["4", "docs", endpoint];
+const token = "synthetic-private-key";
+const caps = { mcpCapabilities: { http: true } };
+
+test("Custom URL discards replacement and confirmed removal of a saved token", async (t) => {
+  const { doc, run, secrets } = fixture(t);
+  await run(...custom, token, "s");
+  const saved = String(doc);
+  const credentials = new Map(secrets);
+  for (const edit of [
+    [...custom, "replacement"],
+    ["r", "3", "y"],
+  ]) {
+    await run(...edit, "b");
+    assert.equal(String(doc), saved);
+    assert.deepEqual(secrets, credentials);
+  }
+});
+
+for (const [provider, choice, input] of [
+  ["Composio", "1", ["new-composio"]],
+  ["Executor", "2", ["new-executor"]],
+  ["Executor OAuth", "3", [link, "callback"]],
+] as const) {
+  test(`${provider} refreshes credentials when a legacy server shares its URL`, async (t) => {
+    const { doc, run, secrets, requests } = fixture(t);
+    await run(choice, ...(choice === "3" ? input : ["old-key"]), "s");
+    const [oldRef] = secrets.keys();
+    const preset = doc.toJS().mcp_servers[2];
+    doc.setIn(["mcp_servers", 1, "url"], preset.url);
+    const legacy = doc.toJS().mcp_servers[1];
+    requests.length = 0;
+
+    await run(choice, ...input, "s");
+    const servers = doc.toJS().mcp_servers;
+    assert.equal(servers.length, 3);
+    assert.deepEqual(servers[1], legacy);
+    assert.equal(secrets.has(oldRef), false);
+    const ref =
+      servers[2].bearer_env ?? servers[2].headers_env["x-consumer-api-key"];
+    if (choice === "3")
+      assert.equal(JSON.parse(secrets.get(ref)!).executorUrl, link);
+    else assert.equal(secrets.get(ref), input[0]);
+  });
+}
+
+test("Custom URL saves multiple servers alongside Executor OAuth and edits by name", async (t) => {
+  const { doc, run, secrets, logs, reads } = fixture(t);
+  const original = doc.toJS().mcp_servers;
+  const publicServer = ["4", "public", endpoint + "2", ""];
+  await run("3", link, "callback", ...custom, token, ...publicServer, "s");
+  assert.match(logs.join("\n"), /4 - Custom URL/);
+  const saved = doc.toJS().mcp_servers;
+  assert.deepEqual(saved.slice(0, 2), original);
+  assert.equal(saved[2].url, EXECUTOR_MCP_URL);
+  assert.equal(JSON.parse(secrets.get(saved[2].bearer_env)!).executorUrl, link);
+  assert.ok(secrets.has(saved[3].bearer_env));
+  assert.deepEqual(saved[4], {
+    name: "public",
+    type: "http",
+    url: endpoint + "2",
+  });
+  assert.equal(secrets.size, 2);
+  assert.equal(
+    reads.filter((r) => r.hidden && /Bearer/.test(r.prompt)).length,
+    2,
+  );
+  await run(...custom, "", "s");
+  assert.deepEqual(doc.toJS().mcp_servers, saved);
+  await run(...custom, "replacement-token", "s");
+  assert.notEqual(doc.toJS().mcp_servers[3].bearer_env, saved[3].bearer_env);
+  assert.equal(secrets.has(saved[3].bearer_env), false);
+  await run("4", "docs", endpoint + "/new", "", "s");
+  assert.deepEqual(doc.toJS().mcp_servers[3], {
+    name: "docs",
+    type: "http",
+    url: endpoint + "/new",
+  });
+  assert.equal(secrets.size, 1);
+  await run(...custom, token, "r", "4", "yes", "s");
+  assert.deepEqual(doc.toJS().mcp_servers, [...saved.slice(0, 3), saved[4]]);
+  assert.equal(secrets.size, 1);
+  assert.doesNotMatch(
+    String(doc) + logs.join(" "),
+    /synthetic-private|replacement-token|sample-access/,
+  );
+  assert.doesNotMatch(logs.join(" "), /tools\.example|FIO_SAVED/);
+});
+
+test("Custom URL rejects invalid input, protects legacy rows and discards cancelled edits", async (t) => {
+  const { doc, run, secrets, logs } = fixture(t);
+  const before = String(doc);
+  for (const name of [
+    "b",
+    "",
+    "two words",
+    "café",
+    "fio-memory",
+    "x".repeat(65),
+    "legacy",
+    "executor",
+  ])
+    await run("4", name, "s");
+  for (const url of [
+    "b",
+    "",
+    "http://example.org",
+    "https://user:pass@example.org",
+    endpoint + "?token=private",
+    endpoint + "#private",
+    endpoint + "/sk-123456789",
+    "https://legacy.example/mcp",
+  ])
+    await run("4", "docs", url, "s");
+  for (const key of [
+    "b",
+    "invalid private",
+    "private\tkey",
+    "privateé",
+    "x".repeat(131073),
+  ])
+    await run(...custom, key, "s");
+  await run(...custom, token, "b");
+  assert.equal(String(doc), before);
+  assert.equal(secrets.size, 0);
+  assert.doesNotMatch(logs.join(" "), /private|user:pass|sk-123456789/);
+});
+
+test("Custom URL prevents duplicate endpoints in either order with presets", async (t) => {
+  const { doc, run, secrets, requests } = fixture(t);
+  for (const [choice, url, credentials] of [
+    ["1", "https://connect.composio.dev/mcp", [token]],
+    ["2", EXECUTOR_MCP_URL, [token]],
+    ["3", EXECUTOR_MCP_URL, [link, "callback"]],
+  ] as const) {
+    const add = ["4", "docs", url.replace(/\/mcp$/, ":443/mcp")];
+    await run(...add, token, choice, "s");
+    assert.equal(requests.length, 0);
+    assert.equal(doc.toJS().mcp_servers.length, 3);
+    assert.equal(doc.toJS().mcp_servers[2].name, "docs");
+    await run("r", "3", "y", choice, ...credentials, ...add, "s");
+    assert.equal(doc.toJS().mcp_servers.length, 3);
+    assert.notEqual(doc.toJS().mcp_servers[2].name, "docs");
+    await run("r", "3", "y", "s");
+    assert.equal(secrets.size, 0);
+  }
+  const alias = endpoint.replace("tools", "TOOLS");
+  await run(...custom, "", "4", "alias", alias, "s");
+  assert.equal(doc.toJS().mcp_servers.length, 3);
+  await run("4", "docs", "https://legacy.example/mcp", "s");
+  assert.equal(doc.toJS().mcp_servers[2].url, endpoint);
+});
+
+async function savedCustom(t: TestContext, dir: string) {
+  const { doc, secrets, run } = fixture(t);
+  await run(...custom, token, "s");
+  const row = {
+    name: "demo",
+    channel: { type: "console" },
+    agent: { command: "fake" },
+    mcp_servers: doc.toJS().mcp_servers.slice(2),
+  };
+  const parse = () =>
+    parseConfig(stringify({ bots: [row] }), {
+      baseDir: dir,
+      dataDir: dir,
+      env: { LANG: token },
+    });
+  saveSecrets(dir, secrets);
+  secrets.clear();
+  const config = parse();
+  const [server] = config.bots[0].mcpServers;
+  assert.equal(server?.type, "http");
+  return { config, row, parse, server };
+}
+
+test("Custom URL binds the saved Bearer to one bot, exact URL and header at config and runtime", async (t) =>
+  withDir("fio-custom-", async (dir) => {
+    const { config, row, parse, server } = await savedCustom(t, dir);
+    assert.deepEqual(
+      agentEnv(config.bots[0], config.bots, { LANG: token }),
+      {},
+    );
+    const run = () => runtimeServers([server], caps, {}, dir);
+    const env = { [server.bearerEnv!]: token };
+    await assert.rejects(
+      runtimeServers([server], caps, env, join(dir, "missing")),
+      /MCP credential unavailable/,
+    );
+    assert.deepEqual(await run(), [
+      {
+        name: "docs",
+        type: "http",
+        url: endpoint,
+        headers: [{ name: "Authorization", value: "Bearer " + token }],
+      },
+    ]);
+    row.name = "sibling";
+    assert.throws(parse, /MCP credential/);
+    row.name = "demo";
+    for (const url of [
+      endpoint + "/other",
+      endpoint.replace("8443", "8444"),
+      endpoint.replace("tools", "other"),
+    ]) {
+      row.mcp_servers[0].url = server.url = url;
+      assert.throws(parse, /MCP credential/);
+      await assert.rejects(run, /MCP credential/);
+    }
+    server.url = row.mcp_servers[0].url = endpoint;
+    server.headersEnv = row.mcp_servers[0].headers_env = {
+      "X-Key": server.bearerEnv!,
+    };
+    assert.throws(parse, /MCP credential/);
+    await assert.rejects(run, /MCP credential/);
+  }));
+
+test("Custom URL health checks never resend a Bearer to a redirected path", async (t) =>
+  withDir("fio-custom-", async (dir) => {
+    const { server } = await savedCustom(t, dir);
+    const requests: Array<[string, string | null]> = [];
+    const result = await checkMcpServers([server], {
+      dataDir: dir,
+      env: {},
+      fetch: async (url, init) => {
+        requests.push([
+          String(url),
+          new Headers(init?.headers).get("authorization"),
+        ]);
+        return requests.length === 1
+          ? Response.redirect(endpoint + "/redirect", 307)
+          : new Response(token, { status: 403 });
+      },
+    });
+    assert.deepEqual(requests, [[endpoint, "Bearer " + token]]);
+    assert.doesNotMatch(
+      JSON.stringify(result),
+      /synthetic-private|tools\.example/,
+    );
+  }));
+
+test("Custom URL transport never replays redirected tool calls", async (t) =>
+  withDir("fio-custom-", async (dir) => {
+    const { server } = await savedCustom(t, dir);
+    const [spec] = await runtimeServers([server], caps, {}, dir);
+    const client = new Client({ name: "fixture", version: "1" });
+    t.after(() => client.close());
+    const calls: string[] = [];
+    let target: string;
+    await client.connect(
+      mcpTransport(server, spec, {
+        fetch: async (url, init) => {
+          if (init?.method !== "POST")
+            return new Response(null, { status: 405 });
+          const message = JSON.parse(String(init.body));
+          if (message.method === "tools/call") {
+            calls.push(String(url));
+            assert.equal(init.redirect, "error");
+            assert.equal(
+              new Headers(init.headers).get("authorization"),
+              "Bearer " + token,
+            );
+            return Response.redirect(target, 307);
+          }
+          const result = answer(message);
+          return result
+            ? Response.json(result)
+            : new Response(null, { status: 202 });
+        },
+      }),
+    );
+    const { tools } = await client.listTools();
+    for (target of [endpoint + "/redirect", endpoint]) {
+      calls.length = 0;
+      await assert.rejects(
+        client.callTool({ name: tools[0].name, arguments: {} }),
+        /MCP redirect refused/,
+      );
+      assert.deepEqual(calls, [endpoint]);
+    }
+  }));
+
+test("Custom URL lists and calls a tool over real loopback with the saved Bearer", async (t) =>
+  withDir("fio-custom-", async (dir) => {
+    const { server } = await savedCustom(t, dir);
+    const [spec] = await runtimeServers([server], caps, {}, dir);
+    assert.ok("type" in spec && spec.type === "http");
+    const local = await startHttpMcp("call");
+    const client = new Client({ name: "fixture", version: "1" });
+    try {
+      await client.connect(
+        mcpTransport(server, spec, {
+          fetch: (url, init) => {
+            assert.equal(String(url), endpoint);
+            return fetch(local.url, init);
+          },
+        }),
+      );
+      const { tools } = await client.listTools();
+      assert.equal(tools[0].name, "lookup");
+      const result = await client.callTool({
+        name: tools[0].name,
+        arguments: {},
+      });
+      assert.deepEqual(result.content, [
+        { type: "text", text: "synthetic result" },
+      ]);
+      assert.ok(
+        local.methods.includes("tools/list") &&
+          local.methods.includes("tools/call"),
+      );
+      assert.ok(
+        local.headers.every((h) => h.authorization === "Bearer " + token),
+      );
+    } finally {
+      await client.close();
+      await local.close();
+    }
+  }));
+
+test("Custom URL preserves distinct paths with a trailing slash", async (t) => {
+  const { doc, run } = fixture(t);
+  await run(...custom, "", "4", "other", endpoint + "/", "", "s");
+  assert.equal(doc.toJS().mcp_servers[3]?.url, endpoint + "/");
 });

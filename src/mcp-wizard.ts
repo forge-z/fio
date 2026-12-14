@@ -1,6 +1,7 @@
 // Adapted from pi-bot's scripts/setup-model.mjs (aggregator setup).
 // Copyright (c) 2026 ForgeZ, MIT License.
 import { Document, isMap, isSeq, type YAMLMap, YAMLSeq } from "yaml";
+import { MCP_NAME, RESERVED_MCP_NAMES, validMcpUrl } from "./config.js";
 import { warnPiHttpMcp } from "./harnesses.js";
 import { SECTION_END, sectionAction } from "./setup-menu.js";
 import { newRef, secretKind } from "./secrets.js";
@@ -27,16 +28,18 @@ const providers = [
     label: "Executor custom connection link + OAuth PKCE",
     name: "executor-oauth",
   },
+  { kind: "custom", label: "Custom URL", name: "" },
 ] as const;
 
 // A matching name alone could be a user's own server, including legacy env credentials.
 function managed(row: unknown) {
   if (!isMap(row) || row.get("type") !== "http") return;
+  const bearer = row.get("bearer_env");
+  if (typeof bearer === "string" && secretKind(bearer) === "custom")
+    return { kind: "custom" as const, ref: bearer };
   const composio = row.get("url") === composioUrl;
   if (!composio && row.get("url") !== EXECUTOR_MCP_URL) return;
-  const ref = composio
-    ? row.getIn(["headers_env", header])
-    : row.get("bearer_env");
+  const ref = composio ? row.getIn(["headers_env", header]) : bearer;
   if (typeof ref !== "string") return;
   const kind = secretKind(ref);
   if (composio ? kind === "composio" : kind === "oauth" || kind === "executor")
@@ -48,10 +51,14 @@ function pickItem<T>(items: readonly T[], input: string) {
 function serverLabel(row: unknown, info: ReturnType<typeof managed>) {
   const raw = isMap(row) ? row.get("name") : undefined;
   const name = typeof raw === "string" ? raw.trim() : "";
-  if (!info) return `${name || "unnamed"} (custom)`;
+  if (!info || info.kind === "custom") return `${name || "unnamed"} (custom)`;
   const provider = providers.find((p) => p.kind === info.kind)!;
   return `${name || provider.name} (${provider.label})`;
 }
+function endpoint(url: unknown) {
+  if (typeof url === "string") return URL.parse(url)?.href;
+}
+
 function publicConnection(link: string) {
   const resource = executorOauthUrl(link);
   if (resource && new URL(resource).searchParams.has("connection"))
@@ -113,9 +120,12 @@ export async function mcpMenu(
   for (;;) {
     const entries = servers.items.map((row, index) => {
       const info = managed(row);
-      return { index, info, label: serverLabel(row, info) };
+      const url =
+        isMap(row) && row.get("type") === "http" ? row.get("url") : undefined;
+      const name = isMap(row) ? row.get("name") : undefined;
+      return { index, name, info, url, label: serverLabel(row, info) };
     });
-    console.log("\nMCP · " + botName);
+    console.log("\nMCP · " + (botName || "new bot"));
     warnPiHttp(bot, servers);
     if (entries.length) {
       console.log("Configured");
@@ -168,63 +178,131 @@ export async function mcpMenu(
     if (!selected) {
       console.log(
         entries.length
-          ? "Choose 1, 2, 3, r, b or s."
-          : "Choose 1, 2, 3, b or s.",
+          ? "Choose 1, 2, 3, 4, r, b or s."
+          : "Choose 1, 2, 3, 4, b or s.",
       );
       continue;
     }
-    const { kind, label, name } = selected;
-    const existing = entries.find((entry) => entry.info?.kind === kind);
+    if (!botName) {
+      console.log("Choose a bot name first.");
+      continue;
+    }
+    const { kind, label } = selected;
+    let name: string = selected.name;
+    let url = kind === "composio" ? composioUrl : EXECUTOR_MCP_URL;
+    let existing = entries.find((entry) => entry.info?.kind === kind);
+    if (kind === "custom") {
+      name = (await io.ask("Server name (use the same name to edit)")).trim();
+      if (!name || sectionAction(name) === "back") continue;
+      if (
+        !MCP_NAME.test(name) ||
+        RESERVED_MCP_NAMES.includes(name.toLowerCase())
+      ) {
+        console.log(
+          "Use up to 64 letters, digits, dots, underscores or hyphens. Start with a letter or digit and avoid reserved names.",
+        );
+        continue;
+      }
+      existing = entries.find((entry) => entry.name === name);
+      if (existing) {
+        const row = servers.items[existing.index] as YAMLMap;
+        if (
+          row.get("type") !== "http" ||
+          row.has("headers_env") ||
+          (row.has("bearer_env") && existing.info?.kind !== "custom")
+        ) {
+          console.log(
+            "That server name is already in use. Choose another name.",
+          );
+          continue;
+        }
+      }
+      url = (
+        await io.read("HTTPS URL: ", false, false, {
+          publicUrl: (text) => (validMcpUrl(text) ? text : undefined),
+        })
+      ).trim();
+      if (!url || sectionAction(url) === "back") continue;
+      if (!validMcpUrl(url)) {
+        console.log(
+          "Enter a public HTTPS URL without credentials, query or fragment.",
+        );
+        continue;
+      }
+    }
+    // Executor API key and OAuth share a placeholder but target different resources.
+    const destination = endpoint(url);
+    if (
+      existing?.url !== url &&
+      entries.some(
+        (entry) =>
+          entry !== existing &&
+          (kind === "custom" || !entry.info || entry.info.kind === "custom") &&
+          endpoint(entry.url) === destination,
+      )
+    ) {
+      console.log("That MCP URL is already configured.");
+      continue;
+    }
+    const optional =
+      kind === "custom" && (!existing?.info || existing.url !== url);
     const hidden = kind !== "oauth";
-    const suffix = hidden
-      ? ` (hidden${existing ? ", Enter to keep" : ""})`
-      : existing
-        ? " (Enter to keep)"
-        : "";
+    const hints = hidden ? ["hidden"] : [];
+    if (optional) hints.push("Enter for no token");
+    else if (existing) hints.push("Enter to keep");
+    const suffix = hints.length ? ` (${hints.join(", ")})` : "";
     const value = (
       await io.read(
-        `${label}${suffix}: `,
+        `${kind === "custom" ? "Bearer token" : label}${suffix}: `,
         hidden,
         false,
         hidden ? undefined : { publicUrl: publicConnection },
       )
     ).trim();
-    if (!value || value === "b") continue;
-    const secret = kind === "oauth" ? await signIn(io, value, options) : value;
-    if (!secret) continue;
+    if (value === "b" || (!value && !optional)) continue;
+    let secret = value;
+    if (kind === "oauth") {
+      const credential = await signIn(io, value, options);
+      if (!credential) continue;
+      secret = credential;
+    } else if (kind === "custom" && value) {
+      secret = JSON.stringify({ url, token: value });
+    }
     if (
-      (kind !== "oauth" && /[^!-~]/.test(secret)) ||
+      (hidden && /[^!-~]/.test(value)) ||
       Buffer.byteLength(secret) > 128 * 1024
     ) {
       console.log("Invalid credential.");
       continue;
     }
-    const ref = newRef(kind, botName);
-    if (existing?.info) {
+    const ref = secret ? newRef(kind, botName) : undefined;
+    if (existing) {
       const row = servers.items[existing.index] as YAMLMap;
-      row.setIn(
-        kind === "composio" ? ["headers_env", header] : ["bearer_env"],
-        ref,
-      );
-      draft.delete(existing.info.ref);
+      if (kind === "custom") row.set("url", url);
+      if (ref)
+        row.setIn(
+          kind === "composio" ? ["headers_env", header] : ["bearer_env"],
+          ref,
+        );
+      else row.delete("bearer_env");
+      if (existing.info) draft.delete(existing.info.ref);
     } else {
-      const names = new Set(
-        servers.items.map((row) => (isMap(row) ? row.get("name") : undefined)),
-      );
-      let unique: string = name;
+      const names = new Set(entries.map((entry) => entry.name));
+      let unique = name;
       for (let suffix = 2; names.has(unique); suffix++)
         unique = name + "-" + suffix;
       servers.add(
         new Document().createNode({
           name: unique,
           type: "http",
+          url,
           ...(kind === "composio"
-            ? { url: composioUrl, headers_env: { [header]: ref } }
-            : { url: EXECUTOR_MCP_URL, bearer_env: ref }),
+            ? { headers_env: { [header]: ref } }
+            : { bearer_env: ref }),
         }),
       );
     }
-    draft.set(ref, secret);
+    if (ref) draft.set(ref, secret);
     changed = true;
   }
 }
