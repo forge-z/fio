@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="232" height="128" viewBox="-2 3 232 128" role="img" aria-labelledby="fio-title">
+<title id="fio-title">fio</title>
+<path d="M72 27 C68 20 61 16 53 16 C41 16 32 26 32 41 L32 95 C32 110 26 118 17 118 C10 118 6 112 8 105 C12 90 31 72 56 72 H66 C76 72 83 68 87 61 V86 C87 97 93 103 103 103 C112 103 120 99 127 92 C132 99 139 103 149 103 C163 103 174 93 174 79 C174 65 164 55 150 55 C136 55 124 65 124 79 C124 95 139 116 166 116 C188 116 202 108 216 97" fill="none" stroke="#F0E9D9" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="87" cy="43" r="4.5" fill="#F0E9D9"/>
+</svg>

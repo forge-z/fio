@@ -1,0 +1,37 @@
+# Operate and recover Fio
+
+Run `docker compose` commands from the project directory on the host. Run `fio` commands in the container as the service user. For Coolify, use the service terminal and logs instead.
+
+## Diagnose a missing reply
+
+If `fio chat --bot desk` reports `ENOENT` for `/data/fio.yaml` on a fresh install, there is no saved configuration yet. The console needs a configured bot too. Finish [setup](../README.md#get-your-first-reply) or use the [offline example](setup-testing.md#with-docker) instead. Replace `desk` with your saved bot name, not the account tag.
+
+1. **Check the process.** Run `docker compose ps` and `docker compose logs --tail 80 fio` privately. Waiting for initial configuration? Complete [setup](../README.md#get-your-first-reply). A healthy process can still skip a disabled bot, invalid configuration or missing token. Read the line for your bot name.
+2. **No reply to `/status`?** Check the Telegram sender ID or [WhatsApp owner](whatsapp-agent.md), then confirm that only one process polls the token. A rejected key needs correction, not repeated restarts. A saved gateway secret takes precedence over the environment variable of the same name.
+3. **Status works but ordinary text fails?** Check the account tag, provider login and any pending approval. Run `docker compose exec fio fio chat --bot desk` and try `/status` followed by a short test prompt. This uses a separate console session, not the messaging gateway. A normal prompt can use tools and incur charges. Ctrl-D exits after pending work. If login is required, [sign in to the bound account](harness-switching.md).
+4. **Only a tool fails?** Check the [server and adapter](tools.md) separately. A successful listing is not a successful tool call. For a missed scheduled notification, inspect [run history](crons.md#why-no-message-arrived).
+
+If a turn was interrupted or delivery is uncertain, check the destination before resending. Canceling work does not reverse external effects.
+
+## Apply changes
+
+Run `docker compose exec fio fio setup` in a terminal. For an existing bot, choose **Bots → Edit bot** and select its name.
+
+1. Press `s` in the editor to keep the draft, then `s` in **Bots** to return to the main menu. `b` restores the current section to its state on entry, including discarding bot edits made during that visit. Neither section save publishes the bot.
+2. Review **Unsaved changes**. Press `s` at the root (**Save and restart**) to apply staged changes together and request one restart. With no changes there is no restart. [New accounts and sign-in](harness-switching.md#add-or-repair-a-login) take effect immediately, not at root save.
+3. Read the result. If only some sections were written, check **Already saved**, correct the problem and save again. If restart is unconfirmed, inspect the running service and logs before restarting manually.
+
+Bot names are permanent. To change gateways on a bot with history, create a new bot instead. Switch only one existing bot's harness per save, separately from changes to that bot's gateway or MCP credentials.
+
+After setup, check `/status` again. Changing an environment variable requires recreating the container. For an image update, back up first, then use `docker compose up -d --build` with the same project and volume. Check the bot again after startup.
+
+## Backup and restore
+
+Outside Docker, the CLI selects `--config`, then `FIO_CONFIG`, then `./fio.yaml`. `FIO_DATA_DIR` defaults to `data` beside the configuration. Inside the supplied image, the defaults are `/data/fio.yaml` and `/data`.
+
+The supplied Compose file mounts `fio_data` at `/data`. Keep the entire volume, not just `/data/fio.yaml`. It includes `fio.sqlite`, `bots/` (including memory and channel state), `credentials/`, `profiles/`, `home/`, `harnesses/` and optional `web.json`. Also protect any custom workspaces outside the volume and keep a separate secure record of runtime secrets. A YAML backup alone cannot restore a conversation or login.
+
+1. Record the running revision and actual volume name. Stop the service with `docker compose stop fio` and close console sessions and other writers. Confirm the service is stopped.
+2. Snapshot or archive the volume with your storage tooling, preserving ownership, permissions, hidden files and SQLite sidecars. Encrypt the backup and restrict access. Restart the original with `docker compose start fio` when the snapshot is complete. Never use `down -v` for an update.
+3. Test recovery into an empty, isolated volume with outbound access disabled. Verify the configuration, workspace files and database integrity before starting a relay. Check that UID 1000 can access the restored files. Do not poll live credentials from a test copy.
+4. For actual recovery, stop the old instance first. Review saved schedules and pending deliveries for stale work. Mount the restored volume at `/data`, restore runtime settings and start one instance at the recorded revision. Verify `/status` and a harmless prompt. A rollback of local state does not roll back remote actions.

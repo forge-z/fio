@@ -1,0 +1,2 @@
+# Synthetic terminal smoke fixture only (gitleaks dir .).
+test/smoke-terminal.test.ts:generic-api-key:11

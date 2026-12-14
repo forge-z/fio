@@ -1,0 +1,577 @@
+// Adapted from the pi-bot setup loop (scripts/setup-model.mjs, MIT, ForgeZ).
+import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
+import { selectOption } from "./agent-wizard.js";
+import { ChoiceError } from "./agents/options.js";
+import { inspectConfig, type BotConfig, type ParseOptions } from "./config.js";
+import {
+  buildHarnessCatalog,
+  currentHarnessChoice,
+  setupHarnessLabel,
+  harnessKey,
+  resolveHarnessSelection,
+  type HarnessAgentSpec,
+  type HarnessCatalog,
+} from "./harness-selector.js";
+import { harnessChanged, savedDefaults } from "./harness-switch.js";
+import { AgentAuthError, checkCommand } from "./manage.js";
+import { listProfiles, managedDefaults } from "./profiles.js";
+import { mcpMenu, warnPiHttp } from "./mcp-wizard.js";
+import { newRef, readSecret } from "./secrets.js";
+import { SECTION_END, sectionAction } from "./setup-menu.js";
+import type { webMenu } from "./web/setup.js";
+
+export type Ask = (label: string, fallback?: string) => Promise<string>;
+export type Input = {
+  signal?: AbortSignal;
+  discardPaste?: () => Promise<void>;
+  ask: Ask;
+  read: Parameters<typeof webMenu>[2];
+};
+export type Status = ReturnType<typeof inspectConfig>;
+
+export const GATEWAY_LABELS: Record<string, string> = {
+  telegram: "Telegram",
+  whatsapp_agent: "WhatsApp Agent Platform",
+  console: "Console",
+};
+
+function telegramId(token?: string) {
+  return /^([1-9]\d*):[A-Za-z0-9_-]+$/.exec(token?.trim() ?? "")?.[1];
+}
+export function sameTelegramBot(
+  oldName: string | undefined,
+  newName: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const id = oldName && telegramId(env[oldName]);
+  return !!id && id === telegramId(env[newName]);
+}
+function draftAgentSpec(bot: YAMLMap): HarnessAgentSpec | undefined {
+  const command = bot.getIn(["agent", "command"]);
+  if (typeof command !== "string" || !command) return undefined;
+  const rawArgs = bot.getIn(["agent", "args"]);
+  const args = isSeq(rawArgs)
+    ? rawArgs.items
+        .map((_, i) => rawArgs.get(i))
+        .filter((v): v is string => typeof v === "string")
+    : [];
+  const rawEnv = bot.getIn(["agent", "env"]);
+  const env: Record<string, string> = {};
+  if (isMap(rawEnv)) {
+    for (const { key } of rawEnv.items) {
+      const k = String(key);
+      const v = rawEnv.get(k);
+      if (typeof v === "string") env[k] = v;
+    }
+  }
+  return { command, args, env };
+}
+function accountLabel(bot: YAMLMap, catalog: HarnessCatalog) {
+  const spec = draftAgentSpec(bot);
+  if (!spec) return "Required";
+  const choice = currentHarnessChoice(catalog, spec);
+  const label = choice
+    ? setupHarnessLabel(choice)
+    : "custom ACP agent (not managed)";
+  const model = bot.getIn(["agent", "model"]);
+  const effort = bot.getIn(["agent", "effort"]);
+  return (
+    label +
+    (typeof model === "string" ? " · " + model : "") +
+    (typeof effort === "string" ? " · thinking " + effort : "")
+  );
+}
+/** Returns "changed", "kept" (Enter on a current harness) or undefined. */
+async function chooseHarness(
+  io: Input,
+  doc: Document,
+  bot: YAMLMap,
+  catalog: HarnessCatalog,
+  context: {
+    defaults: Set<string>;
+    creating: boolean;
+    dataDir: string;
+    botName?: string;
+    initial?: { key: string; managed: boolean; agent: YAMLMap };
+  },
+) {
+  const spec = draftAgentSpec(bot);
+  const currentKey = spec ? harnessKey(spec, context.dataDir) : undefined;
+  const currentChoice = spec ? currentHarnessChoice(catalog, spec) : undefined;
+  const numbered = [
+    ...catalog.named,
+    ...catalog.legacy.filter(
+      (choice) =>
+        context.defaults.has(choice.preset) ||
+        choice.key === currentChoice?.key,
+    ),
+  ];
+  console.log("\nHarness");
+  numbered.forEach((choice, i) =>
+    console.log(
+      `${i + 1} - ${setupHarnessLabel(choice)}${choice === currentChoice ? " (current)" : ""}`,
+    ),
+  );
+  const unused = catalog.groups.filter(
+    (group) =>
+      !group.named.length && group.legacy && !numbered.includes(group.legacy),
+  );
+  for (const group of unused)
+    console.log(`  • ${group.label} · installed, no named account`);
+  if (unused.length) console.log("Add an account in Harnesses first.");
+  else if (!numbered.length)
+    console.log("Create an account in Harnesses first.");
+  console.log(
+    `c - Custom installed ACP executable${currentKey && !currentChoice ? " (current)" : ""}`,
+  );
+  const trimmed = (
+    await io.ask(currentKey ? "Harness (Enter keeps current)" : "Harness")
+  ).trim();
+  if (!trimmed) return currentKey ? "kept" : undefined;
+  if (sectionAction(trimmed) === "back") return;
+  const custom = trimmed.toLowerCase() === "c";
+  let agent: HarnessAgentSpec | undefined;
+  let selectedKey: string | undefined;
+  if (custom) {
+    const command = (await io.ask("Installed ACP executable")).trim();
+    if (!command || sectionAction(command) === "back") return;
+    try {
+      checkCommand(command);
+    } catch (error) {
+      console.log(
+        error instanceof Error
+          ? error.message
+          : "MCP and agent setup require an installed executable. Package runners are disabled.",
+      );
+      return;
+    }
+    const args: unknown = JSON.parse(
+      await io.ask("Arguments as a JSON list", "[]"),
+    );
+    if (!Array.isArray(args) || !args.every((a) => typeof a === "string"))
+      throw new Error();
+    agent = { command, args, env: {} };
+    selectedKey = harnessKey(agent, context.dataDir);
+  } else if (/^[1-9]\d*$/.test(trimmed)) {
+    const choice = numbered[Number(trimmed) - 1];
+    if (!choice) {
+      console.log("Invalid choice.");
+      return;
+    }
+    agent = choice.agent;
+    selectedKey = choice.key;
+  } else {
+    const resolved = resolveHarnessSelection(catalog, trimmed);
+    if (!resolved.ok) {
+      console.log(resolved.message);
+      return;
+    }
+    agent = resolved.choice.agent;
+    selectedKey = resolved.choice.key;
+  }
+  if (!agent || !selectedKey) return;
+  if (currentChoice && selectedKey === currentChoice.key && !custom)
+    return "kept";
+  if (
+    !context.creating &&
+    context.initial &&
+    context.initial.managed &&
+    selectedKey === context.initial.key &&
+    !custom
+  ) {
+    bot.set("agent", context.initial.agent.clone());
+    return "changed";
+  }
+  if (!isMap(bot.get("agent"))) bot.set("agent", doc.createNode({}));
+  for (const [name, value] of Object.entries(agent))
+    bot.setIn(["agent", name], doc.createNode(value));
+  let restored: { model?: string; effort?: string } = {};
+  if (!context.creating && context.botName) {
+    try {
+      restored = savedDefaults(context.dataDir, context.botName, selectedKey);
+    } catch {
+      restored = {};
+    }
+  }
+  for (const field of ["model", "effort"] as const)
+    if (restored[field] === undefined) bot.deleteIn(["agent", field]);
+    else bot.setIn(["agent", field], restored[field]);
+  return "changed";
+}
+
+async function gateway(
+  io: Input,
+  doc: Document,
+  bot: YAMLMap,
+  pending: Map<string, string>,
+  dir: string,
+  guard: (type: string) => string | undefined,
+) {
+  const current = bot.get("channel");
+  const currentType = isMap(current) ? current.get("type") : undefined;
+  const fallback =
+    currentType === "telegram"
+      ? "1"
+      : currentType === "whatsapp_agent"
+        ? "2"
+        : undefined;
+  console.log("\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform");
+  const pick = (
+    await io.ask(fallback ? "Gateway (Enter keeps current)" : "Gateway")
+  )
+    .trim()
+    .toLowerCase();
+  if (!pick || sectionAction(pick) === "back") return;
+  const type =
+    pick === "1" ? "telegram" : pick === "2" ? "whatsapp_agent" : undefined;
+  if (!type) {
+    console.log("Invalid choice.");
+    return;
+  }
+  // Refuse an infeasible change before asking for any secret.
+  const refusal = guard(type);
+  if (refusal) {
+    console.log(refusal);
+    return;
+  }
+  const same = isMap(current) && current.get("type") === type;
+  const channel = (
+    same ? current.clone() : doc.createNode({ type })
+  ) as YAMLMap;
+  const old =
+    channel.get("token_env") ??
+    (type === "telegram" ? "TELEGRAM_BOT_TOKEN" : "WA_AGENT_TOKEN");
+  let oldValue: string | undefined;
+  if (same && typeof old === "string") {
+    oldValue = pending.get(old);
+    if (!oldValue)
+      try {
+        oldValue = readSecret(dir, old) ?? process.env[old]?.trim();
+      } catch {
+        /* Unavailable credentials cannot prove identity. */
+      }
+    if (type === "telegram" && !oldValue)
+      console.log(
+        "The current token is unavailable here, so a new token cannot be verified as the same Telegram bot. Enter keeps it; use a new bot for a different Telegram bot.",
+      );
+  }
+  const keep = same ? ", Enter keeps current" : "";
+  const token = (
+    await io.read(
+      type === "telegram"
+        ? `Telegram bot token (hidden${keep}): `
+        : `Official WhatsApp agent token (hidden${keep}): `,
+      true,
+    )
+  ).trim();
+  if (!token && !same) {
+    console.log("Enter a token to configure this gateway.");
+    return;
+  }
+  if (
+    token &&
+    (!/^[!-~]{1,4096}$/.test(token) ||
+      (type === "telegram" && !telegramId(token)))
+  ) {
+    console.log("Invalid gateway token.");
+    return;
+  }
+  if (
+    token &&
+    same &&
+    type === "telegram" &&
+    telegramId(oldValue) !== telegramId(token)
+  ) {
+    console.log("Use the same Telegram bot or create a new bot.");
+    return;
+  }
+  if (type === "telegram") {
+    const rawIds = channel.get("allowed_user_ids");
+    const currentIds =
+      same && isSeq(rawIds)
+        ? rawIds.items
+            .map((_, i) => rawIds.get(i))
+            .filter(Number.isSafeInteger)
+            .join(", ")
+        : "";
+    const entered = (
+      await io.ask(
+        same
+          ? `Telegram user IDs (comma-separated, Enter keeps${currentIds ? ` ${currentIds}` : " none"})`
+          : "Telegram user IDs (comma-separated)",
+      )
+    ).trim();
+    if (entered) {
+      const ids = entered.split(/[,\s]+/).filter(Boolean);
+      if (
+        !ids.length ||
+        ids.some(
+          (id) =>
+            !/^\d+$/.test(id) ||
+            Number(id) < 1 ||
+            !Number.isSafeInteger(Number(id)),
+        )
+      ) {
+        console.log("Use positive numeric Telegram user IDs.");
+        return;
+      }
+      channel.set("allowed_user_ids", doc.createNode(ids.map(Number)));
+    } else if (!same) {
+      console.log("A Telegram user ID is required.");
+      return;
+    }
+  } else if (!same)
+    console.log("With no explicit allowlist, the first sender pairs as owner.");
+  if (token) {
+    const ref = newRef(type);
+    pending.set(ref, token);
+    channel.set("token_env", ref);
+  }
+  if (isMap(current)) {
+    const previous = current.get("token_env");
+    if (typeof previous === "string" && channel.get("token_env") !== previous)
+      pending.delete(previous);
+  }
+  bot.set("channel", channel);
+}
+
+export type EditorContext = {
+  index: number;
+  /** The saved bot this draft edits; absent for a new bot. */
+  saved?: BotConfig;
+  status: Status;
+  options: ParseOptions;
+  pending: Map<string, string>;
+  taken: (name: string) => boolean;
+  requireFresh: (bot: BotConfig, dir: string) => void;
+  draft: { explicitChoices: boolean };
+};
+
+/** The common bot editor. Returns "save" to stage the draft or "back". */
+export async function editBot(
+  io: Input,
+  doc: Document,
+  bot: YAMLMap,
+  ctx: EditorContext,
+): Promise<"save" | "back"> {
+  const { index, status, options, pending, requireFresh, draft } = ctx;
+  const creating = !ctx.saved;
+  const preview = () =>
+    inspectConfig(doc.toString(), { ...options, editing: true, pending });
+  let profiles: ReturnType<typeof listProfiles> = [];
+  try {
+    profiles = listProfiles(status.dataDir, status.bots, status);
+  } catch {
+    console.log(
+      "Managed profiles unavailable. Check storage paths and the profile index.",
+    );
+  }
+  const catalog = buildHarnessCatalog(profiles);
+  const defaults = managedDefaults(
+    status,
+    catalog.legacy.map((c) => c.preset),
+  );
+  const initialAgent = bot.get("agent");
+  const initialSpec = ctx.saved ? draftAgentSpec(bot) : undefined;
+  const initial =
+    initialSpec && isMap(initialAgent)
+      ? {
+          key: harnessKey(initialSpec, status.dataDir),
+          managed: !!currentHarnessChoice(catalog, initialSpec),
+          agent: initialAgent.clone() as YAMLMap,
+        }
+      : undefined;
+  const name = () => {
+    const value = bot.get("name") ?? ctx.saved?.name;
+    return typeof value === "string" && value ? value : undefined;
+  };
+  function gatewayLabel() {
+    const type = bot.getIn(["channel", "type"]);
+    if (type === "telegram") {
+      const ids = bot.getIn(["channel", "allowed_user_ids"]);
+      const users = isSeq(ids)
+        ? ids.items.map((_, i) => ids.get(i)).filter(Number.isSafeInteger)
+        : [];
+      return (
+        "Telegram · " + (users.length ? users.join(", ") : "no users allowed")
+      );
+    }
+    return typeof type === "string"
+      ? (GATEWAY_LABELS[type] ?? type)
+      : "Required";
+  }
+  async function askName() {
+    for (;;) {
+      const current = name();
+      const value = (
+        await io.ask(current ? "Bot name (Enter keeps current)" : "Bot name")
+      ).trim();
+      if (!value) return;
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(value) || ctx.taken(value)) {
+        console.log(
+          "Choose a unique name of up to 32 letters, digits, underscores or hyphens.",
+        );
+        continue;
+      }
+      const previous = bot.get("name");
+      bot.set("name", value);
+      const config = preview();
+      let reason: string | undefined;
+      if (
+        config.errors[index].some((issue) =>
+          /retired|overlap|cannot resolve|database/.test(issue),
+        )
+      )
+        reason =
+          "The name or storage location is reserved. Choose another name.";
+      else
+        try {
+          requireFresh(config.bots[index], status.dataDir);
+        } catch {
+          reason = "That bot already has data. Choose another name.";
+        }
+      if (!reason) return;
+      if (previous === undefined) bot.delete("name");
+      else bot.set("name", previous);
+      console.log(reason);
+    }
+  }
+  // Probe the draft's own ACP afresh for each option, so Thinking reflects
+  // the model just chosen rather than a stale saved one.
+  async function chooseOptions() {
+    for (const field of ["model", "effort"] as const) {
+      try {
+        const config = preview();
+        const agent = config.bots[index];
+        const issues = config.errors[index].filter(
+          (issue) => !issue.includes(".channel is required"),
+        );
+        if (!agent?.agent.command || issues.length) {
+          console.log(
+            "Model and thinking stay at agent defaults until the bot settings are valid:\n" +
+              issues.join("\n"),
+          );
+          return;
+        }
+        if (creating) requireFresh(agent, status.dataDir);
+        // Root save refuses this switch; never start ACP with an unsaved
+        // credential staged anywhere in the draft.
+        const text = doc.toString();
+        if (
+          ctx.saved &&
+          harnessChanged(ctx.saved, agent, status.dataDir) &&
+          [...pending.keys()].some((ref) => text.includes(ref))
+        ) {
+          console.log(
+            "Save gateway or MCP credential changes separately before switching this bot's harness. Model and thinking stay at agent defaults.",
+          );
+          return;
+        }
+        const value = await selectOption(
+          io.ask,
+          agent,
+          config.bots,
+          field,
+          config.dataDir,
+          io.signal,
+        );
+        if (value) draft.explicitChoices = true;
+        if (value && value !== agent.agent[field]) {
+          bot.setIn(["agent", field], value);
+          if (field === "model" && agent.agent.effort)
+            bot.deleteIn(["agent", "effort"]);
+        }
+      } catch (error) {
+        io.signal?.throwIfAborted();
+        console.log(
+          error instanceof AgentAuthError || error instanceof ChoiceError
+            ? error.message
+            : "Cannot inspect ACP options. Check the harness, login, workspace and bot settings.",
+        );
+        console.log("Model and thinking keep their current values.");
+        return;
+      }
+    }
+  }
+  function gatewayGuard(type: string) {
+    const saved = ctx.saved;
+    // Root save refuses a different WhatsApp token for a bot with history.
+    const waToken =
+      saved?.channel.type === "whatsapp_agent" && type === "whatsapp_agent";
+    if (
+      !saved ||
+      (saved.channel.type === type && !waToken) ||
+      saved.channel.type === "console"
+    )
+      return;
+    try {
+      requireFresh(saved, status.dataDir);
+    } catch {
+      if (waToken)
+        return `${saved.name} already has WhatsApp history, so its token cannot be replaced and this bot keeps its gateway. Create a new bot for a different WhatsApp agent.`;
+      return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Changing its gateway would mix that history, so this bot keeps its gateway. Create a new bot for ${GATEWAY_LABELS[type]} instead.`;
+    }
+  }
+  for (;;) {
+    const servers = bot.get("mcp_servers");
+    const count = isSeq(servers) ? servers.items.length : 0;
+    console.log(`\n${creating ? "New bot" : "Bot · " + name()}
+1 - Name       ${name() ?? "Required"}
+2 - Harness    ${accountLabel(bot, catalog)}
+3 - Gateway    ${gatewayLabel()}
+4 - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
+${SECTION_END}`);
+    warnPiHttp(bot, servers);
+    const key = (await io.ask("Choice")).trim();
+    const action = sectionAction(key);
+    if (action === "back") return "back";
+    if (key === "1") {
+      if (creating) await askName();
+      else
+        console.log(
+          "Bot names are permanent: they key the bot's history and storage. Create a new bot to use another name.",
+        );
+    } else if (key === "2") {
+      let result;
+      try {
+        result = await chooseHarness(io, doc, bot, catalog, {
+          creating,
+          defaults,
+          dataDir: status.dataDir,
+          botName: ctx.saved?.name,
+          initial,
+        });
+      } catch {
+        console.log("Invalid ACP command or arguments.");
+      }
+      if (result === "changed") draft.explicitChoices = false;
+      if (result) await chooseOptions();
+    } else if (key === "3")
+      await gateway(io, doc, bot, pending, status.dataDir, gatewayGuard);
+    else if (key === "4")
+      await mcpMenu(io, bot, pending, undefined, name() ?? "new bot");
+    else if (action === "save") {
+      if (
+        !name() ||
+        !bot.getIn(["agent", "command"]) ||
+        !bot.getIn(["channel", "type"])
+      ) {
+        console.log("Choose a name, harness and gateway before saving.");
+        continue;
+      }
+      const config = preview();
+      if (config.errors[index].length) {
+        console.log(config.errors[index].join("\n"));
+        continue;
+      }
+      if (creating)
+        try {
+          requireFresh(config.bots[index], status.dataDir);
+        } catch (error) {
+          console.log(error instanceof Error ? error.message : String(error));
+          continue;
+        }
+      return "save";
+    } else if (key) console.log("Invalid choice.");
+  }
+}

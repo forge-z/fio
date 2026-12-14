@@ -1,0 +1,716 @@
+import type { ChannelId } from "./channels/channel.js";
+import type { Choices } from "./agents/options.js";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+/**
+ * SQLite state for every bot in this process. One file, a `bot` column on
+ * each table. Synchronous on purpose: every statement is tiny.
+ */
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS kv (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chats (
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (bot, chat_id)
+);
+CREATE TABLE IF NOT EXISTS chat_preferences (
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  harness TEXT NOT NULL DEFAULT '',
+  model TEXT,
+  effort TEXT,
+  PRIMARY KEY (bot, chat_id, harness)
+);
+CREATE TABLE IF NOT EXISTS schedules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  cron TEXT,
+  timezone TEXT,
+  next_run INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedules_due ON schedules(bot,next_run);
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  schedule_id INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  model TEXT,
+  effort TEXT,
+  trigger TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  duration_ms INTEGER,
+  result TEXT,
+  error TEXT,
+  usage TEXT,
+  session_id TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_active ON agent_runs(schedule_id)
+  WHERE state IN ('queued','running');
+CREATE INDEX IF NOT EXISTS agent_runs_queue ON agent_runs(bot,id) WHERE state='queued';
+CREATE INDEX IF NOT EXISTS agent_runs_chat ON agent_runs(bot,chat_id,id);
+CREATE INDEX IF NOT EXISTS agent_runs_schedule ON agent_runs(schedule_id,id);
+CREATE TABLE IF NOT EXISTS schedule_grants (
+  digest TEXT PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  timezone TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  turns INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  context_used INTEGER,
+  context_size INTEGER,
+  ended_at INTEGER,
+  end_reason TEXT,
+  harness TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS sessions_chat ON sessions (bot, chat_id, active);
+CREATE TABLE IF NOT EXISTS handoffs (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inbound (
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  received_at INTEGER NOT NULL,
+  PRIMARY KEY (bot, chat_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  reply_to TEXT,
+  wa_format TEXT,
+  schedule_id INTEGER,
+  telegram_sender_ids TEXT,
+  thread_id INTEGER,
+  channel TEXT,
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  result TEXT
+);
+CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (bot, state);
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  options TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  choice TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS turns (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  session_id TEXT,
+  kind TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  prompt_chars INTEGER NOT NULL,
+  reply_chars INTEGER NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  total_tokens INTEGER,
+  context_used INTEGER,
+  context_size INTEGER,
+  stop_reason TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS turns_window ON turns (bot, started_at);
+`;
+
+// Nullable additions only. Rows written before the upgrade retain a NULL source.
+export const TELEMETRY_COLUMNS = {
+  usage_source: "TEXT",
+  cached_read_tokens: "INTEGER",
+  cached_write_tokens: "INTEGER",
+  thought_tokens: "INTEGER",
+};
+
+export function turnColumns(db: DatabaseSync) {
+  return new Set(
+    db
+      .prepare("PRAGMA table_info(turns)")
+      .all()
+      .map((row) => row.name),
+  );
+}
+
+export interface SessionRow {
+  id: number;
+  bot: string;
+  chat_id: string;
+  session_id: string;
+  created_at: number;
+  last_used_at: number;
+  turns: number;
+  active: number;
+  context_used: number | null;
+  context_size: number | null;
+}
+
+export interface TurnRecord {
+  bot: string;
+  chatId: string;
+  sessionId?: string;
+  kind: "turn" | "handoff";
+  startedAt: number;
+  durationMs: number;
+  promptChars: number;
+  replyChars: number;
+  usageSource?: string;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  contextUsed?: number;
+  contextSize?: number;
+  stopReason?: string;
+  error?: string;
+}
+
+/** kv key naming the harness that owned a bot's pre-profile rows. */
+export const legacyHarnessKey = (bot: string) => "harness-legacy:" + bot;
+/** kv key holding the time of a chat's last /new or /model reset. */
+const chatResetKey = (bot: string, chatId: string) =>
+  "chat-reset:" + JSON.stringify([bot, chatId]);
+/** Session end reasons that start a chat over on every account. */
+const CHAT_RESETS = ["/new", "preferences reset"];
+
+export function transaction<T>(db: DatabaseSync, work: () => T) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = work();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export class Store {
+  readonly db: DatabaseSync;
+
+  constructor(readonly file: string) {
+    if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
+    this.db = new DatabaseSync(file);
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    this.db.exec(SCHEMA);
+    for (const [column, type] of Object.entries({
+      kind: "TEXT NOT NULL DEFAULT 'reminder' CHECK(kind IN ('agent','reminder'))",
+      model: "TEXT",
+      effort: "TEXT",
+    }))
+      if (
+        !this.get(
+          "SELECT 1 FROM pragma_table_info('schedules') WHERE name=?",
+          column,
+        )
+      )
+        this.db.exec(`ALTER TABLE schedules ADD COLUMN ${column} ${type}`);
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('schedules') WHERE name='paused'",
+      )
+    )
+      this.db.exec(
+        "ALTER TABLE schedules ADD COLUMN paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1))",
+      );
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='schedule_id'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN schedule_id INTEGER");
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='telegram_sender_ids'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN telegram_sender_ids TEXT");
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='channel'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN channel TEXT");
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='thread_id'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN thread_id INTEGER");
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS outbox_schedule ON outbox(schedule_id,state) WHERE schedule_id IS NOT NULL",
+    );
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='agent_run_id'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN agent_run_id INTEGER");
+    // Keep agent Markdown distinct from menus after restart. Legacy rows stay literal.
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='wa_format'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN wa_format TEXT");
+    const columns = turnColumns(this.db);
+    for (const [name, type] of Object.entries(TELEMETRY_COLUMNS))
+      if (!columns.has(name))
+        this.db.exec(`ALTER TABLE turns ADD COLUMN ${name} ${type}`);
+    // A row caught mid-send by a crash may have reached the chat: never resend it.
+    this.run(
+      "UPDATE outbox SET state='uncertain', result='interrupted while sending' WHERE state='sending' AND schedule_id IS NULL",
+    );
+    // An approval cannot outlive the agent process that asked for it.
+    this.run("UPDATE approvals SET state='expired' WHERE state='pending'");
+    // Sessions and chat choices belong to one harness profile ('' = legacy).
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('sessions') WHERE name='harness'",
+      )
+    )
+      this.db.exec(
+        "ALTER TABLE sessions ADD COLUMN harness TEXT NOT NULL DEFAULT ''",
+      );
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('chat_preferences') WHERE name='harness'",
+      )
+    )
+      transaction(this.db, () =>
+        this.db
+          .exec(`ALTER TABLE chat_preferences RENAME TO chat_preferences_legacy;
+          CREATE TABLE chat_preferences (bot TEXT NOT NULL, chat_id TEXT NOT NULL,
+            harness TEXT NOT NULL DEFAULT '', model TEXT, effort TEXT,
+            PRIMARY KEY (bot, chat_id, harness));
+          INSERT INTO chat_preferences (bot, chat_id, model, effort)
+            SELECT bot, chat_id, model, effort FROM chat_preferences_legacy;
+          DROP TABLE chat_preferences_legacy;`),
+      );
+  }
+
+  private readonly harnesses = new Map<string, string>();
+
+  /** Scopes this bot's sessions and chat choices to one harness profile.
+   * Rows from before profile tracking belong to the profile recorded by the
+   * first offline switch, otherwise to the first bound profile. */
+  bindHarness(bot: string, harness: string) {
+    if (!harness) throw new Error("Invalid harness key.");
+    transaction(this.db, () => {
+      const owner =
+        this.get<{ value: string }>(
+          "SELECT value FROM kv WHERE key=?",
+          legacyHarnessKey(bot),
+        )?.value || harness;
+      this.run(
+        "UPDATE sessions SET harness=? WHERE bot=? AND harness=''",
+        owner,
+        bot,
+      );
+      this.run(
+        "INSERT OR IGNORE INTO chat_preferences (bot, chat_id, harness, model, effort) SELECT bot, chat_id, ?, model, effort FROM chat_preferences WHERE bot=? AND harness=''",
+        owner,
+        bot,
+      );
+      this.run("DELETE FROM chat_preferences WHERE bot=? AND harness=''", bot);
+      this.run("DELETE FROM kv WHERE key=?", legacyHarnessKey(bot));
+    });
+    this.harnesses.set(bot, harness);
+  }
+
+  private harnessOf(bot: string) {
+    return this.harnesses.get(bot) ?? "";
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  run(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).run(...args);
+  }
+
+  get<T>(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).get(...args) as T | undefined;
+  }
+
+  all<T>(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).all(...args) as T[];
+  }
+
+  getKv(key: string) {
+    return this.get<{ value: string }>("SELECT value FROM kv WHERE key=?", key)
+      ?.value;
+  }
+
+  setKv(key: string, value: string) {
+    this.run(
+      "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      key,
+      value,
+    );
+  }
+
+  /** Records an inbound id. False when it was already seen. */
+  markInbound(bot: string, chatId: string, messageId: string, now: number) {
+    const result = this.run(
+      "INSERT OR IGNORE INTO inbound (bot, chat_id, message_id, received_at) VALUES (?, ?, ?, ?)",
+      bot,
+      chatId,
+      messageId,
+      now,
+    );
+    return result.changes > 0;
+  }
+
+  touchChat(bot: string, chatId: string, channel: string, now: number) {
+    this.run(
+      `INSERT INTO chats (bot, chat_id, channel, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(bot, chat_id) DO UPDATE SET last_seen_at=excluded.last_seen_at`,
+      bot,
+      chatId,
+      channel,
+      now,
+      now,
+    );
+  }
+
+  enqueue(
+    bot: string,
+    chatId: string,
+    text: string,
+    replyTo?: string,
+    now = Date.now(),
+    scheduleId?: number,
+    telegramSenderIds?: string[],
+    channel?: ChannelId,
+    threadId?: number,
+    waFormat?: "markdown" | "approval",
+  ) {
+    const result = this.run(
+      "INSERT INTO outbox (bot, chat_id, text, reply_to, created_at, updated_at, schedule_id, telegram_sender_ids, channel, thread_id, wa_format) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      bot,
+      chatId,
+      text,
+      replyTo ?? null,
+      now,
+      now,
+      scheduleId ?? null,
+      telegramSenderIds?.join(",") ?? null,
+      scheduleId !== undefined && bot.startsWith("wa:")
+        ? "whatsapp"
+        : scheduleId !== undefined || telegramSenderIds
+          ? "telegram"
+          : (channel ?? null),
+      threadId ?? null,
+      waFormat ?? null,
+    );
+    return Number(result.lastInsertRowid);
+  }
+
+  /** Unbound readers (tools, tests) see the latest row of any profile. */
+  private scope(bot: string) {
+    const harness = this.harnesses.get(bot);
+    return harness === undefined
+      ? { sql: "", args: [] as string[] }
+      : { sql: " AND harness=?", args: [harness] };
+  }
+
+  preferences(bot: string, chatId: string): Choices {
+    const scope = this.scope(bot);
+    const row = this.get<{ model: string | null; effort: string | null }>(
+      `SELECT model, effort FROM chat_preferences WHERE bot=? AND chat_id=?${scope.sql} ORDER BY rowid DESC LIMIT 1`,
+      bot,
+      chatId,
+      ...scope.args,
+    );
+    return {
+      ...(row?.model ? { model: row.model } : {}),
+      ...(row?.effort ? { effort: row.effort } : {}),
+    };
+  }
+
+  savePreferences(bot: string, chatId: string, choices: Choices) {
+    this.run(
+      `INSERT INTO chat_preferences(bot,chat_id,harness,model,effort) VALUES(?,?,?,?,?)
+       ON CONFLICT(bot,chat_id,harness) DO UPDATE SET model=excluded.model, effort=excluded.effort`,
+      bot,
+      chatId,
+      this.harnessOf(bot),
+      choices.model ?? null,
+      choices.effort ?? null,
+    );
+  }
+
+  resetPreferences(bot: string, chatId: string, now: number) {
+    // A resumed adapter session may itself retain its last model and effort.
+    transaction(this.db, () => {
+      this.run(
+        "DELETE FROM chat_preferences WHERE bot=? AND chat_id=? AND harness=?",
+        bot,
+        chatId,
+        this.harnessOf(bot),
+      );
+      this.endChat(bot, chatId, "preferences reset", now);
+    });
+  }
+
+  /** Starts a chat over on every account: ends each account's active session
+   * for this chat, so switching back cannot resume history from before it. */
+  resetChat(bot: string, chatId: string, reason: string, now: number) {
+    transaction(this.db, () => this.endChat(bot, chatId, reason, now));
+  }
+
+  private endChat(bot: string, chatId: string, reason: string, now: number) {
+    this.run(
+      "UPDATE sessions SET active=0, ended_at=?, end_reason=? WHERE bot=? AND chat_id=? AND active=1",
+      now,
+      reason,
+      bot,
+      chatId,
+    );
+    this.setKv(chatResetKey(bot, chatId), String(now));
+  }
+
+  /**
+   * After a harness switch: the time after which this chat's messages are new
+   * to the bound account. Undefined unless another account has completed a
+   * turn in this chat since the bound account last did and since the chat's
+   * last /new or /model reset.
+   */
+  continuitySince(bot: string, chatId: string): number | undefined {
+    const harness = this.harnesses.get(bot);
+    if (!harness) return;
+    const own = this.get<{ at: number | null }>(
+      "SELECT max(last_used_at) at FROM sessions WHERE bot=? AND chat_id=? AND harness=? AND turns>0",
+      bot,
+      chatId,
+      harness,
+    )?.at;
+    const ended = this.get<{ at: number | null }>(
+      `SELECT max(ended_at) at FROM sessions WHERE bot=? AND chat_id=? AND end_reason IN (${CHAT_RESETS.map(() => "?").join(",")})`,
+      bot,
+      chatId,
+      ...CHAT_RESETS,
+    )?.at;
+    const since = Math.max(
+      own ?? 0,
+      ended ?? 0,
+      Number(this.getKv(chatResetKey(bot, chatId)) ?? 0) || 0,
+    );
+    const other = this.get(
+      "SELECT 1 FROM sessions WHERE bot=? AND chat_id=? AND harness<>? AND turns>0 AND last_used_at>? LIMIT 1",
+      bot,
+      chatId,
+      harness,
+      since,
+    );
+    return other ? since : undefined;
+  }
+
+  activeSession(bot: string, chatId: string) {
+    const scope = this.scope(bot);
+    return this.get<SessionRow>(
+      `SELECT id, bot, chat_id, session_id, created_at, last_used_at, turns, active, context_used, context_size, ended_at, end_reason
+       FROM sessions WHERE bot=? AND chat_id=? AND active=1${scope.sql} ORDER BY id DESC LIMIT 1`,
+      bot,
+      chatId,
+      ...scope.args,
+    );
+  }
+
+  startSession(bot: string, chatId: string, sessionId: string, now: number) {
+    const harness = this.harnessOf(bot);
+    // Another profile keeps its active session for when the bot switches back.
+    this.run(
+      "UPDATE sessions SET active=0, ended_at=?, end_reason=COALESCE(end_reason, 'replaced') WHERE bot=? AND chat_id=? AND active=1 AND harness=?",
+      now,
+      bot,
+      chatId,
+      harness,
+    );
+    this.run(
+      "INSERT INTO sessions (bot, chat_id, session_id, created_at, last_used_at, harness) VALUES (?, ?, ?, ?, ?, ?)",
+      bot,
+      chatId,
+      sessionId,
+      now,
+      now,
+      harness,
+    );
+    return this.activeSession(bot, chatId)!;
+  }
+
+  endSession(id: number, reason: string, now: number) {
+    this.run(
+      "UPDATE sessions SET active=0, ended_at=?, end_reason=? WHERE id=?",
+      now,
+      reason,
+      id,
+    );
+  }
+
+  countTurn(id: number, now: number, context?: { used: number; size: number }) {
+    this.run(
+      "UPDATE sessions SET turns=turns+1, last_used_at=?, context_used=COALESCE(?, context_used), context_size=COALESCE(?, context_size) WHERE id=?",
+      now,
+      context?.used ?? null,
+      context?.size ?? null,
+      id,
+    );
+  }
+
+  saveHandoff(
+    bot: string,
+    chatId: string,
+    sessionId: string,
+    path: string,
+    text: string,
+    now: number,
+  ) {
+    this.run(
+      "INSERT INTO handoffs (bot, chat_id, session_id, path, text, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      bot,
+      chatId,
+      sessionId,
+      path,
+      text,
+      now,
+    );
+  }
+
+  /** The newest handoff summary written for this chat. */
+  latestHandoff(bot: string, chatId: string) {
+    return this.get<{ text: string; path: string }>(
+      "SELECT text, path FROM handoffs WHERE bot=? AND chat_id=? ORDER BY id DESC LIMIT 1",
+      bot,
+      chatId,
+    );
+  }
+
+  recordTurn(turn: TurnRecord) {
+    this.run(
+      `INSERT INTO turns (bot, chat_id, session_id, kind, started_at, duration_ms, prompt_chars, reply_chars,
+        input_tokens, output_tokens, total_tokens, context_used, context_size, stop_reason, error,
+        usage_source, cached_read_tokens, cached_write_tokens, thought_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      turn.bot,
+      turn.chatId,
+      turn.sessionId ?? null,
+      turn.kind,
+      turn.startedAt,
+      turn.durationMs,
+      turn.promptChars,
+      turn.replyChars,
+      turn.inputTokens ?? null,
+      turn.outputTokens ?? null,
+      turn.totalTokens ?? null,
+      turn.contextUsed ?? null,
+      turn.contextSize ?? null,
+      turn.stopReason ?? null,
+      turn.error ?? null,
+      turn.usageSource ?? null,
+      turn.cachedReadTokens ?? null,
+      turn.cachedWriteTokens ?? null,
+      turn.thoughtTokens ?? null,
+    );
+  }
+
+  // Turns have no harness column. If adapters reuse a native ID in this
+  // chat, omit ambiguous metrics rather than crediting the wrong account.
+  lastTurn(bot: string, chatId: string, sessionId: string) {
+    return this.get<{
+      prompt_chars: number;
+      reply_chars: number;
+      duration_ms: number;
+      usage_source: string | null;
+      input_tokens: number | null;
+      output_tokens: number | null;
+      total_tokens: number | null;
+    }>(
+      `SELECT * FROM turns WHERE bot=? AND chat_id=? AND session_id=? AND kind='turn'
+       AND (SELECT count(*) FROM sessions WHERE bot=? AND chat_id=? AND session_id=?)=1
+       ORDER BY id DESC LIMIT 1`,
+      bot,
+      chatId,
+      sessionId,
+      bot,
+      chatId,
+      sessionId,
+    );
+  }
+
+  createApproval(
+    bot: string,
+    chatId: string,
+    sessionId: string,
+    title: string,
+    options: unknown,
+    now: number,
+  ) {
+    return Number(
+      this.run(
+        "INSERT INTO approvals (bot, chat_id, session_id, title, options, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        bot,
+        chatId,
+        sessionId,
+        title,
+        JSON.stringify(options),
+        now,
+      ).lastInsertRowid,
+    );
+  }
+
+  resolveApproval(
+    id: number,
+    state: "selected" | "timeout" | "cancelled",
+    choice: string | null,
+    now: number,
+  ) {
+    this.run(
+      "UPDATE approvals SET state=?, choice=?, resolved_at=? WHERE id=? AND state='pending'",
+      state,
+      choice,
+      now,
+      id,
+    );
+  }
+}

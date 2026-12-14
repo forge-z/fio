@@ -1,0 +1,4 @@
+title = "Fio secret scanning"
+
+[extend]
+useDefault = true

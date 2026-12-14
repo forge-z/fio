@@ -1,0 +1,22 @@
+{
+  "name": "fio-pi-acp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fio's ACP adapter for Pi: @openma/pi-acp with fail-closed MCP approvals and a fixed Pi installation.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "bin": {
+    "fio-pi-acp": "bin.js"
+  },
+  "files": [
+    "bin.js",
+    "lib"
+  ],
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@openma/pi-acp": "0.1.9"
+  }
+}

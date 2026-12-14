@@ -1,0 +1,384 @@
+import { Store } from "../src/store.js";
+import { openScheduler } from "../src/schedule/schedules.js";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import {
+  listenRestart,
+  requestRestart,
+  RestartBusy,
+  RestartUnknown,
+} from "../src/restart.js";
+import { TSX, withDir } from "./helpers.js";
+
+test("restart targets only the matching run and validates before reloading", async () => {
+  await withDir("fio-restart-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    const data = join(dir, "data");
+    const save = (name: string) =>
+      writeFileSync(
+        file,
+        JSON.stringify({
+          bots: [
+            {
+              name,
+              channel: { type: "console" },
+              agent: { command: "unused" },
+            },
+          ],
+        }),
+      );
+    save("first");
+    await assert.rejects(requestRestart(file, data));
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        TSX,
+        fileURLToPath(new URL("../src/main.ts", import.meta.url)),
+        "run",
+      ],
+      { cwd: dir, env: { HOME: dir, PATH: process.env.PATH } },
+    );
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    try {
+      const socket = join(data, ".restart", "run.sock");
+      for (
+        let i = 0;
+        i < 200 && !existsSync(socket) && child.exitCode === null;
+        i++
+      )
+        await delay(25);
+      assert.ok(existsSync(socket), output);
+      assert.equal(statSync(join(data, ".restart")).mode & 0o777, 0o700);
+      save("second");
+      await assert.rejects(requestRestart(join(dir, "other.yaml"), data));
+      assert.ok(!existsSync(join(data, "bots", "second")));
+      writeFileSync(file, "bots: [");
+      await assert.rejects(requestRestart(file, data));
+      save("second");
+      // Setup restarts only after applying changes; request the reload directly.
+      await requestRestart(file, data);
+      assert.ok(existsSync(join(data, "bots", "second", "workspace")), output);
+    } finally {
+      child.stdin.end();
+      assert.equal((await closed)[0], 0, output);
+    }
+    await assert.rejects(requestRestart(file, data));
+  });
+});
+
+test("restart rejects overlapping requests, bad keys and a competing listener", async () => {
+  await withDir("fio-lock-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let count = 0;
+    const server = await listenRestart(file, dir, async () => {
+      count++;
+      entered();
+      await wait;
+    });
+    try {
+      await assert.rejects(listenRestart(file, dir, async () => {}));
+      const first = requestRestart(file, dir);
+      await ready;
+      await assert.rejects(requestRestart(file, dir));
+      release();
+      await first;
+      writeFileSync(join(dir, ".restart", "key"), Buffer.alloc(32));
+      await assert.rejects(requestRestart(file, dir));
+      assert.equal(count, 1);
+    } finally {
+      release();
+      server.close();
+    }
+  });
+});
+
+test("console reload drains, handles startup rollback and accepts later changes without socket transport", async () => {
+  await withDir("fio-reload-", async (dir) => {
+    const run = new URL("../src/main.ts", import.meta.url).href;
+    const config = new URL("../src/config.ts", import.meta.url).href;
+    const script = `
+ import {run} from "${run}";
+ import {loadConfig} from "${config}";
+ import {writeFileSync} from "node:fs";
+ import assert from "node:assert/strict";
+ const file=process.cwd()+"/fio.yaml";
+ const save=(name,cwd=name,enabled=true)=>writeFileSync(file,JSON.stringify({bots:[{name,enabled,channel:{type:"console"},agent:{command:"unused",cwd}}]}));
+ save("first");
+ const logs=[];
+ console.log=line=>logs.push(line);
+ let restart, parked=false;
+ const config=loadConfig(file);
+ await run(config,config.bots,file,async(_path,_dir,reload)=>{restart=reload;return {close(){},ref(){parked=true},unref(){parked=false}};});
+ writeFileSync(file,"bots: [");
+ await assert.rejects(restart);
+ writeFileSync("blocked","file");
+ save("broken","blocked");
+ await assert.rejects(restart);
+ save("disabled","disabled",false);
+ await restart();
+ assert.ok(parked);
+ save("second");
+ await restart();
+ assert.ok(!parked);
+ assert.equal(logs.filter(line=>line.includes("[first] started")).length,2);
+ assert.ok(logs.some(line=>line.includes("[second] started")));
+ writeFileSync("verified","ok");
+ `;
+    const child = spawnSync(
+      process.execPath,
+      ["--import", TSX, "--input-type=module", "-e", script],
+      {
+        cwd: dir,
+        env: { HOME: dir, PATH: process.env.PATH },
+        input: "",
+        encoding: "utf8",
+        timeout: 10000,
+      },
+    );
+    const output = child.stdout + child.stderr;
+    assert.equal(child.status, 0, output);
+    assert.ok(existsSync(join(dir, "verified")));
+  });
+});
+
+test("a restart lost after dispatch is unknown; a failure reply is not", async () => {
+  await withDir("fio-unknown-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    const failing = await listenRestart(file, dir, async () => {
+      throw new Error("reload failed");
+    });
+    try {
+      await assert.rejects(requestRestart(file, dir), (error) => {
+        assert.ok(!(error instanceof RestartUnknown));
+        return true;
+      });
+    } finally {
+      failing.close();
+    }
+    // A server that receives the request, then drops the connection.
+    const { createServer } = await import("node:http");
+    const { unlinkSync } = await import("node:fs");
+    const socket = join(dir, ".restart", "run.sock");
+    if (existsSync(socket)) unlinkSync(socket);
+    const dropping = createServer((req) => req.socket.destroy());
+    dropping.listen(socket);
+    await once(dropping, "listening");
+    try {
+      await assert.rejects(requestRestart(file, dir), RestartUnknown);
+    } finally {
+      dropping.close();
+    }
+  });
+});
+
+test("restart rejects shared directories and unsafe authentication files", async () => {
+  await withDir("fio-private-", async (dir) => {
+    const { mkdirSync, symlinkSync, chmodSync } = await import("node:fs");
+    const path = join(dir, ".restart");
+    const file = join(dir, "fio.yaml");
+    mkdirSync(path, { mode: 0o700 });
+    chmodSync(path, 0o755);
+    await assert.rejects(requestRestart(file, dir), /owner-only/);
+    chmodSync(path, 0o700);
+    symlinkSync("absent", join(path, "key"));
+    await assert.rejects(requestRestart(file, dir), /authentication/);
+  });
+});
+
+test("concurrent in-process and socket restarts return 409 as RestartBusy (RestartUnknown)", async () => {
+  await withDir("fio-busy-status-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    let busy = true;
+    const server = await listenRestart(file, dir, async () => {
+      if (busy) throw new RestartBusy("Restart already running.");
+    });
+    try {
+      await assert.rejects(requestRestart(file, dir), (error) => {
+        assert.ok(error instanceof RestartBusy);
+        assert.ok(error instanceof RestartUnknown);
+        assert.match(error.message, /already running/i);
+        return true;
+      });
+      busy = false;
+      await requestRestart(file, dir);
+    } finally {
+      server.close();
+    }
+  });
+  await withDir("fio-concurrent-restart-", async (dir) => {
+    const run = new URL("../src/main.ts", import.meta.url).href;
+    const config = new URL("../src/config.ts", import.meta.url).href;
+    const restart = new URL("../src/restart.ts", import.meta.url).href;
+    const consoleChannel = new URL(
+      "../src/channels/console.ts",
+      import.meta.url,
+    ).href;
+    const script = `
+ import {run} from "${run}";
+ import {loadConfig} from "${config}";
+ import {listenRestart, requestRestart, RestartBusy, RestartUnknown} from "${restart}";
+ import {ConsoleChannel} from "${consoleChannel}";
+ import {writeFileSync} from "node:fs";
+ import assert from "node:assert/strict";
+ const file=process.cwd()+"/fio.yaml";
+ const save=(name)=>writeFileSync(file,JSON.stringify({bots:[{name,channel:{type:"console"},agent:{command:"unused",cwd:name}}]}));
+ save("first");
+ const errors=[];
+ console.error=(...args)=>errors.push(args.join(" "));
+ const logs=[];
+ console.log=(...args)=>logs.push(args.join(" "));
+ let inProcess;
+ let control;
+ let entered=()=>{};
+ let release=()=>{};
+ let gate=Promise.resolve();
+ let arm=false;
+ const armPause=()=>{
+   let onEnter;
+   const inFlight=new Promise((resolve)=>{onEnter=resolve;});
+   gate=new Promise((resolve)=>{release=resolve;});
+   entered=onEnter;
+   arm=true;
+   return inFlight;
+ };
+ const originalStop=ConsoleChannel.prototype.stop;
+ ConsoleChannel.prototype.stop=async function(){
+   if(arm){
+     arm=false;
+     entered();
+     await gate;
+   }
+   return originalStop.call(this);
+ };
+ const cfg=loadConfig(file);
+ await run(cfg,cfg.bots,file,async(path,dataDir,reload)=>{
+   inProcess=reload;
+   control=await listenRestart(path,dataDir,reload);
+   return control;
+ });
+ let first;
+ let second;
+ try {
+   const firstInFlight=armPause();
+   first=inProcess();
+   await firstInFlight;
+   await assert.rejects(inProcess(),(error)=>{
+     assert.ok(error instanceof RestartBusy,String(error));
+     assert.ok(error instanceof RestartUnknown,String(error));
+     return true;
+   });
+   await assert.rejects(requestRestart(file,cfg.dataDir),(error)=>{
+     assert.ok(error instanceof RestartBusy,String(error));
+     assert.ok(error instanceof RestartUnknown,String(error));
+     assert.match(error.message,/already running/i);
+     return true;
+   });
+   assert.equal(errors.length,0,errors.join("\\n"));
+   release();
+   await first;
+   save("second");
+   const secondInFlight=armPause();
+   second=requestRestart(file,cfg.dataDir);
+   await secondInFlight;
+   await assert.rejects(inProcess(),(error)=>{
+     assert.ok(error instanceof RestartBusy,String(error));
+     assert.ok(error instanceof RestartUnknown,String(error));
+     return true;
+   });
+   assert.equal(errors.length,0,errors.join("\\n"));
+   release();
+   await second;
+   assert.ok(logs.some((line)=>line.includes("[second] started")));
+   writeFileSync("verified","ok");
+ } finally {
+   release();
+   await first?.catch(()=>undefined);
+   await second?.catch(()=>undefined);
+   control?.close();
+ }
+ `;
+    const child = spawnSync(
+      process.execPath,
+      ["--import", TSX, "--input-type=module", "-e", script],
+      {
+        cwd: dir,
+        env: { HOME: dir, PATH: process.env.PATH },
+        input: "",
+        encoding: "utf8",
+        timeout: 10000,
+      },
+    );
+    const output = child.stdout + child.stderr;
+    assert.equal(child.status, 0, output);
+    assert.ok(existsSync(join(dir, "verified")));
+  });
+});
+
+test("scheduler ownership conflict gives safe guidance to a second run", async () =>
+  withDir("fio-lock-", async (dir) => {
+    mkdirSync(join(dir, "data"));
+    const store = new Store(join(dir, "data/fio.sqlite"));
+    const release = openScheduler(store, "teste");
+    try {
+      writeFileSync(
+        join(dir, "fio.yaml"),
+        JSON.stringify({
+          bots: [
+            {
+              name: "teste",
+              channel: {
+                type: "telegram",
+                token_env: "BOT_TEST",
+                allowed_user_ids: [42],
+              },
+              agent: { command: "unused" },
+            },
+          ],
+        }),
+      );
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "data:text/javascript,globalThis.fetch=async()=>{throw Error()}",
+          "--no-warnings",
+          "--import",
+          TSX,
+          fileURLToPath(new URL("../src/main.ts", import.meta.url)),
+          "run",
+        ],
+        {
+          cwd: dir,
+          env: { HOME: dir, PATH: process.env.PATH, BOT_TEST: "123:synthetic" },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      assert.equal(child.status, 1);
+      const log = child.stdout + child.stderr;
+      assert.match(log, /No bot started/);
+      assert.doesNotMatch(log, /synthetic|SQLITE_BUSY|database is locked/);
+      assert.match(log, /Telegram scheduler.*another fio run/);
+    } finally {
+      release();
+      store.close();
+    }
+  }));

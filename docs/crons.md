@@ -1,0 +1,27 @@
+# Reminders and scheduled agent tasks
+
+For WhatsApp, use the [text commands](#whatsapp-text-commands) below.
+
+## Telegram menu
+
+Open `/crons` in an authorized **private Telegram chat outside a topic**. Choose a task type, select a delay or recurring time, use Telegram's **Reply** on the prompt and review the destination, schedule and text before confirming. Reopen `/crons` for a fresh menu if a button expires.
+
+- **Create reminder** sends literal text without asking the model. For example, `/crons once 10 Check the draft` schedules a reminder ten minutes from now. Even the word `NOTHING` is delivered literally.
+- **Create agent task** runs instructions in a fresh session with the bot's workspace and available tools. Example: “Read briefing.txt. Report only unresolved items. If there are none, reply exactly NOTHING.” Ensure the file exists and the account can read it first. Do not assume the current chat is available. Tasks cannot ask for interactive approval, but tools may still change external data.
+
+## Check the schedule
+
+Use `/crons list` to find the ID and next time (UTC). `/crons cron Europe/Lisbon 0 9 * * MON-FRI | Review the draft` creates a weekday reminder at 09:00 Lisbon time. An explicit bot `timezone` overrides the process zone for new recurring reminders without a supplied zone. Changing the default does not rewrite saved schedules. To cancel, use `/crons cancel 1` only if the listed ID is `1`.
+
+## WhatsApp text commands
+
+Read the [owner restrictions and live compatibility warning](whatsapp-agent.md#chat-controls) first. The relay scopes schedules to the bot, agent key and private owner. Changing keys does not transfer jobs, even for the same chat ID. A Telegram schedule is not a WhatsApp schedule.
+
+- `/crons` or `/crons list` shows only schedules in this chat, or `No schedules in this chat.` Each entry shows its ID, a short preview and the next time in the schedule’s timezone (the bot’s timezone for one-off reminders and tasks). Paused entries show their stored time, not a promised delivery. Use `/crons help` for syntax. The `once`, `cron` and `cancel` reminder examples above also apply here.
+- `/crons agent once 10 Summarize briefing.txt` schedules a model task after ten minutes. `/crons agent cron UTC 0 9 * * * | Summarize briefing.txt` schedules it daily. Confirm workspace access first.
+- Replace `<id>` with a listed ID. Use `/crons pause <id>`, `/crons resume <id>`, `/crons edit <id> <text>` or `/crons time <id> <minutes>`. The last command sets a one-time delay, not a new recurring interval.
+- `/crons run <id>` queues a run. `/crons history` shows recent agent runs; `/crons history <id>` checks a specific schedule. Queued work may still run after cancellation.
+
+## Why no message arrived
+
+Check **History** in the Telegram menu or `/crons history <id>` on WhatsApp. A successful agent task whose final answer is exactly `NOTHING` after trimming whitespace is recorded as `silent`. Progress is not a final answer. A reported failed, denied or unfinished tool prevents that marker from counting as silent success. An empty reply is not the marker. Silence alone does not prove a check ran or that an external action succeeded. Inspect the result before using **Run now**; another run can repeat side effects.

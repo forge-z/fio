@@ -1,0 +1,401 @@
+// Regression tests for the sectioned setup: root s applies everything once.
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { stringify } from "yaml";
+import { withDir, fakeBot, readAgentLog } from "./helpers.js";
+import { administer } from "../src/bots.js";
+import { loadConfig } from "../src/config.js";
+import { listenRestart } from "../src/restart.js";
+import { readSecret } from "../src/secrets.js";
+
+const ROOT =
+  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\ns - Save and restart";
+const SECTION = "b - Back without saving\ns - Save and back";
+
+async function isolated(prefix: string, fn: (dir: string) => Promise<void>) {
+  const old = process.env;
+  process.env = { PATH: "/usr/bin:/bin" };
+  try {
+    await withDir(prefix, fn);
+  } finally {
+    process.env = old;
+  }
+}
+
+function capture(t: TestContext) {
+  const output: string[] = [];
+  t.mock.method(console, "log", (v: unknown) => output.push(String(v)));
+  return output;
+}
+
+function drive(
+  file: string,
+  answers: string[],
+  onPrompt: (prompt: string) => void = () => {},
+) {
+  const prompts: string[] = [];
+  const hidden: string[] = [];
+  async function ask(prompt: string, fallback = "") {
+    prompts.push(prompt);
+    onPrompt(prompt);
+    assert.ok(answers.length, "Missing input for " + prompt);
+    return answers.shift()! || fallback;
+  }
+  return administer(file, ask, async (prompt, secret) => {
+    const value = await ask(prompt);
+    if (secret) hidden.push(value);
+    return value;
+  }).then(() => {
+    assert.deepEqual(answers, []);
+    return { prompts, hidden };
+  });
+}
+
+async function restarts(file: string) {
+  const state = { calls: 0, close: () => {} };
+  const server = await listenRestart(file, join(dirname(file), "data"), () => {
+    state.calls++;
+    return Promise.resolve();
+  });
+  state.close = () => server.close();
+  return state;
+}
+
+function fixture(dir: string) {
+  const file = join(dir, "fio.yaml");
+  const bin = join(dir, "data/harnesses/claude/node_modules/.bin");
+  mkdirSync(bin, { recursive: true });
+  for (const name of ["claude", "claude-agent-acp"])
+    writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  return file;
+}
+const account = ["1", "1", "2", "work", "s"];
+const newBot = (name: string, token: string) => [
+  "1",
+  "1",
+  name,
+  "2",
+  "1",
+  "3",
+  "1",
+  token,
+  "42",
+  "s",
+];
+
+test("root and sections offer only the save contract, never q", async (t) =>
+  isolated("fio-sections-", async (dir) => {
+    const output = capture(t);
+    const file = join(dir, "fio.yaml");
+    await drive(file, ["q", "1", "b", "2", "b", "3", "b", "s"]);
+    const text = output.join("\n");
+    assert.ok(text.includes(ROOT), text);
+    assert.ok(text.includes(SECTION));
+    assert.doesNotMatch(text, /^q - |Save, quit|quit and restart/m);
+    assert.match(text, /Invalid choice/);
+    assert.match(text, /1 - New\n/);
+    assert.doesNotMatch(
+      text,
+      /Add account|Remove account|Rename tag|Uninstall harness|Edit bot|Delete bot/,
+    );
+    assert.match(text, /1 - New bot/);
+    assert.match(text, /Primary provider\s+None/);
+    assert.match(text, /Fallback provider\s+None/);
+    assert.match(text, /Nothing to save\. Fio was not restarted\./);
+    assert.ok(!existsSync(file));
+  }));
+
+test("harness actions appear only when applicable; New and Add account save and guide login now", async (t) =>
+  isolated("fio-sections-harness-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const menus: string[] = [];
+    let mark = 0;
+    await drive(
+      file,
+      ["1", "1", "2", "work", "2", "1", "personal", "s", "s"],
+      (prompt) => {
+        if (prompt === "Choice") menus.push(output.slice(mark).join("\n"));
+        mark = output.length;
+      },
+    );
+    const harness = menus.filter((menu) => menu.includes("1 - New\n"));
+    assert.match(
+      harness[0],
+      /1 - New\n2 - Add account\n3 - Uninstall harness\n/,
+    );
+    assert.match(
+      harness[1],
+      /1 - New\n2 - Add account\n3 - Rename tag\n4 - Uninstall harness\n/,
+    );
+    assert.match(
+      harness[2],
+      /1 - New\n2 - Add account\n3 - Remove account\n4 - Rename tag\n5 - Uninstall harness\n/,
+    );
+    const text = output.join("\n");
+    assert.match(text, /fio login work/);
+    assert.match(text, /fio login personal/);
+    const index = JSON.parse(
+      readFileSync(join(dir, "data/profiles/index.json"), "utf8"),
+    ) as Array<{ name: string }>;
+    assert.deepEqual(index.map((p) => p.name).sort(), ["personal", "work"]);
+  }));
+
+test("bot drafts survive reopen, only root s publishes once and restarts", async (t) =>
+  isolated("fio-sections-bots-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    await drive(file, [...account, "s"]);
+    const server = await restarts(file);
+    try {
+      let roots = 0;
+      await drive(
+        file,
+        ["2", ...newBot("one", "123:synthetic"), "s", "2", "s", "s"],
+        () => {
+          if (output.at(-1)?.endsWith("s - Save and restart")) {
+            roots++;
+            if (roots < 3) assert.ok(!existsSync(file), "published early");
+          }
+        },
+      );
+      assert.equal(roots, 3);
+      assert.equal(server.calls, 1);
+      const config = loadConfig(file);
+      assert.equal(config.bots[0].name, "one");
+      assert.equal(
+        readSecret(config.dataDir, config.bots[0].channel.tokenEnv!),
+        "123:synthetic",
+      );
+      const text = output.join("\n");
+      assert.match(text, /Unsaved changes: Bots/);
+      assert.match(text, /1 - Name\s+Required/);
+      assert.match(text, /2 - Harness\s+Required/);
+      assert.match(text, /3 - Gateway\s+Required/);
+      assert.match(text, /4 - MCP\s+None/);
+      assert.match(text, /Fio restarted\./);
+      assert.doesNotMatch(text, /synthetic/);
+    } finally {
+      server.close();
+    }
+  }));
+
+test("b discards only its own edits and credentials", async (t) =>
+  isolated("fio-sections-discard-", async (dir) => {
+    capture(t);
+    const file = fixture(dir);
+    await drive(file, [...account, "s"]);
+    const server = await restarts(file);
+    try {
+      const second = newBot("two", "456:other");
+      second[second.length - 1] = "b";
+      await drive(file, [
+        "2",
+        ...newBot("one", "123:synthetic"),
+        ...second,
+        "s",
+        "s",
+      ]);
+      const config = loadConfig(file);
+      assert.deepEqual(
+        config.bots.map((bot) => bot.name),
+        ["one"],
+      );
+      assert.equal(readdirSync(join(dir, "data/credentials")).length, 1);
+      const before = readFileSync(file, "utf8");
+      // A section b discards the edits staged inside it.
+      await drive(file, [
+        "2",
+        "2",
+        "1",
+        "3",
+        "1",
+        "123:rotated",
+        "7",
+        "s",
+        "b",
+        "s",
+      ]);
+      assert.equal(readFileSync(file, "utf8"), before);
+      assert.equal(readdirSync(join(dir, "data/credentials")).length, 1);
+      assert.equal(server.calls, 1);
+    } finally {
+      server.close();
+    }
+  }));
+
+test("existing bot shows values, keeps its name and refuses a gateway change with history before secrets", async (t) =>
+  isolated("fio-sections-history-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "keep",
+            channel: {
+              type: "telegram",
+              token_env: "KEEP_TOKEN",
+              allowed_user_ids: [42],
+            },
+            agent: {
+              command: join(
+                dir,
+                "data/harnesses/claude/node_modules/.bin/claude-agent-acp",
+              ),
+            },
+          },
+        ],
+      }),
+    );
+    mkdirSync(join(dir, "data/bots/keep"), { recursive: true });
+    writeFileSync(join(dir, "data/bots/keep/history"), "keep");
+    const before = readFileSync(file, "utf8");
+    const { hidden } = await drive(file, [
+      "2",
+      "2",
+      "1",
+      "1",
+      "3",
+      "2",
+      "b",
+      "b",
+      "s",
+    ]);
+    assert.deepEqual(hidden, []);
+    const text = output.join("\n");
+    assert.match(text, /1 - Name\s+keep/);
+    assert.match(text, /3 - Gateway\s+Telegram · 42/);
+    assert.match(text, /names are permanent/i);
+    assert.match(text, /history[\s\S]*new bot/i);
+    assert.match(text, /Edit bot\n3 - Delete bot/);
+    assert.equal(readFileSync(file, "utf8"), before);
+  }));
+
+test("a saved WhatsApp bot with history refuses token replacement before asking for it", async (t) =>
+  isolated("fio-sections-wa-history-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "luna",
+            channel: { type: "whatsapp_agent", token_env: "LUNA_KEY" },
+            agent: {
+              command: join(
+                dir,
+                "data/harnesses/claude/node_modules/.bin/claude-agent-acp",
+              ),
+            },
+          },
+        ],
+      }),
+    );
+    mkdirSync(join(dir, "data/bots/luna"), { recursive: true });
+    writeFileSync(join(dir, "data/bots/luna/history"), "keep");
+    const before = readFileSync(file, "utf8");
+    const { prompts, hidden } = await drive(file, [
+      "2",
+      "2",
+      "1",
+      "3",
+      "2",
+      "b",
+      "b",
+      "s",
+    ]);
+    assert.deepEqual(hidden, []);
+    assert.ok(!prompts.some((p) => /WhatsApp agent token/.test(p)));
+    assert.match(output.join("\n"), /history[\s\S]*new bot/i);
+    assert.equal(readFileSync(file, "utf8"), before);
+  }));
+
+test("Harness goes straight into model and thinking from a fresh ACP without a consent question", async (t) =>
+  isolated("fio-sections-model-", async (dir) => {
+    capture(t);
+    const file = join(dir, "fio.yaml");
+    const cwd = join(dir, "agent");
+    mkdirSync(cwd);
+    const { command, args, env } = fakeBot(
+      cwd,
+      {},
+      { FAKE_OPTIONS: "yes" },
+    ).agent;
+    writeFileSync(
+      file,
+      "# preserved\n" +
+        stringify({
+          bots: [
+            {
+              name: "fixture",
+              channel: { type: "console" },
+              agent: { command, args, env, cwd },
+            },
+          ],
+        }),
+    );
+    const server = await restarts(file);
+    try {
+      const { prompts } = await drive(file, [
+        "2",
+        "2",
+        "1",
+        "2",
+        "",
+        "2",
+        "2",
+        "s",
+        "s",
+        "s",
+      ]);
+      assert.ok(!prompts.some((p) => /Start the installed ACP/.test(p)));
+      const [bot] = loadConfig(file).bots;
+      assert.equal(bot.agent.model, "deep");
+      assert.equal(bot.agent.effort, "high");
+      assert.match(readFileSync(file, "utf8"), /^# preserved/);
+      assert.ok(!readAgentLog(cwd).some((e) => e.method === "session/prompt"));
+      assert.equal(server.calls, 1);
+    } finally {
+      server.close();
+    }
+  }));
+
+test("search & extract stages until root s and discards on b", async (t) =>
+  isolated("fio-sections-web-", async (dir) => {
+    capture(t);
+    const file = join(dir, "fio.yaml");
+    const web = join(dir, "data/web.json");
+    await drive(file, ["3", "1", "exa", "fake-key", "b", "s"]);
+    assert.ok(!existsSync(web));
+    let seen = false;
+    await drive(file, ["3", "1", "exa", "fake-key", "s", "s"], (prompt) => {
+      if (prompt === "Choice" && !seen && existsSync(join(dir, "data"))) {
+        seen = existsSync(web);
+      }
+    });
+    assert.ok(!seen, "web settings published before root s");
+    assert.match(readFileSync(web, "utf8"), /exa/);
+  }));
+
+test("a new bot cannot be staged without its required fields", async (t) =>
+  isolated("fio-sections-required-", async (dir) => {
+    const output = capture(t);
+    const file = join(dir, "fio.yaml");
+    await drive(file, ["2", "1", "s", "b", "b", "s"]);
+    assert.match(
+      output.join("\n"),
+      /Choose a name, harness and gateway before saving\./,
+    );
+    assert.ok(!existsSync(file));
+  }));

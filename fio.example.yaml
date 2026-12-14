@@ -1,0 +1,56 @@
+# fio.example.yaml: copy to fio.yaml and edit.
+#
+# Secrets never go in this file. A channel names the environment variable
+# that holds its token (token_env). In agent/MCP `env`, a variable whose name
+# looks like a secret (KEY, TOKEN, SECRET, PASSWORD) must be a ${VAR}
+# reference. Only basic process variables and explicit agent.env entries are forwarded.
+#
+# Data (SQLite, memory, WhatsApp cursor) lives in FIO_DATA_DIR, default
+# ./data next to this file. Relative paths resolve against this file.
+
+# Leave agent.cwd unset for a separate workspace per bot:
+# FIO_DATA_DIR/bots/<name>/workspace (place CLAUDE.md or AGENTS.md there).
+bots:
+  # Claude Code through its ACP adapter, on Telegram.
+  - name: claude
+    timezone: Europe/Lisbon
+    channel:
+      type: telegram
+      token_env: TELEGRAM_BOT_TOKEN
+      # Your numeric Telegram user id. Empty refuses everyone and logs the
+      # sender id, so you can start empty, message the bot, and copy it.
+      allowed_user_ids: []
+    agent:
+      command: npx
+      args: ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"]
+      env:
+        # Optional: Claude Code can also use its own login.
+        ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      idle_exit_minutes: 15
+    session:
+      idle_rotate_hours: 6
+      max_turns: 40
+      # Used only if the agent reports context usage (ACP usage_update).
+      max_context_tokens: 100000
+    approvals:
+      timeout_minutes: 10
+    progress_messages: false
+    # Extra stdio or native HTTP MCP servers for session/new and session/load.
+    # fio setup mcp --bot claude --add docs --url https://tools.example/mcp --bearer-env DOCS_TOKEN
+    mcp_servers: []
+
+  # Codex through its ACP adapter, on the WhatsApp Agent Platform.
+  - name: codex
+    channel:
+      type: whatsapp_agent
+      token_env: WA_AGENT_TOKEN
+      # user:<id> senders. Empty pairs with the first sender.
+      allowed_users: []
+      read_receipts: true
+      retry_ambiguous_sends: false
+    agent:
+      command: npx
+      args: ["-y", "@agentclientprotocol/codex-acp@2.14.1"]
+      env:
+        # Optional: Codex can also use its own login.
+        OPENAI_API_KEY: ${OPENAI_API_KEY}

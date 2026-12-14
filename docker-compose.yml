@@ -1,0 +1,39 @@
+services:
+  fio:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+    healthcheck:
+      # Verify the running relay, not the shell waiting for first-time setup.
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const fs = require('node:fs');
+          const children = fs.readFileSync('/proc/1/task/1/children', 'utf8').trim().split(/\s+/);
+          process.exit(children.some((pid) => {
+            if (!pid) return false;
+            try {
+              const args = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0');
+              return args[0] === 'node' && args[1] === '/usr/local/bin/fio' && args[2] === 'run';
+            } catch { return false; }
+          }) ? 0 : 1);
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - fio_data:/data
+
+volumes:
+  fio_data:

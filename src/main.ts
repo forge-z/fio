@@ -1,0 +1,548 @@
+#!/usr/bin/env node
+import { SchedulerBusy } from "./schedule/schedules.js";
+import { hash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { prefixed, type Channel, type Logger } from "./channels/channel.js";
+import { ConsoleChannel } from "./channels/console.js";
+import { localTranscriber } from "./files/transcribe.js";
+import { TelegramChannel } from "./channels/telegram.js";
+import { checkAgentKey } from "./channels/whatsapp-agent-api.js";
+import { WhatsAppAgentGateway } from "./channels/whatsapp-agent.js";
+import {
+  configPath,
+  inspectConfig,
+  loadConfig,
+  parseConfig,
+  type BotConfig,
+  type FioConfig,
+} from "./config.js";
+import { harnessKey } from "./harness-switch.js";
+import { readSecret } from "./secrets.js";
+import {
+  listenRestart,
+  RestartBusy,
+  SwitchBusy,
+  type HarnessSwitchRequest,
+} from "./restart.js";
+import { Relay } from "./relay.js";
+import { Store } from "./store.js";
+import { telemetryHours, telemetryReport } from "./telemetry.js";
+
+const USAGE = `Usage:
+  fio setup [--config fio.yaml]              Configure harnesses, bots, and search & extract.
+  fio login <profile> [--config fio.yaml]    Sign in by tag or add an installed harness account.
+  fio run [--config fio.yaml]                Run enabled bots.
+  fio chat --bot <name> [--config fio.yaml]  Talk to one bot in this terminal.
+  fio telemetry --bot <name> [--hours N]     Show bot usage (1-168h, default 24).
+  fio check-whatsapp --bot <name>            Check a WhatsApp Agent API key.
+
+Scripted setup: fio setup agent | mcp | harness (see README).
+Config: --config, then FIO_CONFIG, then ./fio.yaml.
+Data dir: FIO_DATA_DIR, default ./data next to the config.`;
+
+function stamp(): Logger {
+  const at = () => new Date().toISOString();
+  return {
+    info: (line) => console.log(`${at()} ${line}`),
+    warn: (line) => console.warn(`${at()} WARN ${line}`),
+    error: (line) => console.error(`${at()} ERROR ${line}`),
+  };
+}
+
+function flag(argv: string[], name: string) {
+  const index = argv.indexOf(name);
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
+function token(bot: BotConfig, config: FioConfig) {
+  if (bot.channel.type === "console") return "";
+  return (
+    (
+      readSecret(config.dataDir, bot.channel.tokenEnv) ??
+      process.env[bot.channel.tokenEnv]
+    )?.trim() ?? ""
+  );
+}
+
+function channelFor(
+  bot: BotConfig,
+  config: FioConfig,
+  store: Store,
+  log: Logger,
+  credential: string,
+): Channel {
+  switch (bot.channel.type) {
+    case "telegram":
+      return new TelegramChannel({
+        botName: bot.name,
+        token: credential,
+        tokenEnv: bot.channel.tokenEnv,
+        allowedUserIds: bot.channel.allowedUserIds,
+        transcribe: localTranscriber(process.env.FIO_TRANSCRIBE_COMMAND),
+        store,
+        log,
+      });
+    case "whatsapp_agent":
+      return new WhatsAppAgentGateway({
+        stateDir: join(config.dataDir, "bots", bot.name, "whatsapp-agent"),
+        token: credential,
+        config: bot.channel,
+        log,
+      });
+    case "console":
+      return new ConsoleChannel();
+  }
+}
+
+function checkPersona(bot: BotConfig, log: Logger) {
+  if (
+    !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].some((name) =>
+      existsSync(join(bot.agent.cwd, name)),
+    )
+  )
+    log.warn(
+      `no AGENTS.md or CLAUDE.md in ${bot.agent.cwd}; the agent runs without a persona file.`,
+    );
+}
+
+function sameBot(a: BotConfig, b: BotConfig, ignoreHarness = false) {
+  const left = ignoreHarness
+    ? {
+        ...a,
+        agent: {
+          ...b.agent,
+          cwd: a.agent.cwd,
+          idleExitMinutes: a.agent.idleExitMinutes,
+        },
+      }
+    : a;
+  return (
+    isDeepStrictEqual(left, b) &&
+    isDeepStrictEqual(a.reservedTokenEnvs, b.reservedTokenEnvs)
+  );
+}
+
+export async function run(
+  config: FioConfig,
+  bots: BotConfig[],
+  file?: string,
+  listen = listenRestart,
+) {
+  if (!bots.length) throw new Error("No runnable bot.");
+  const { startWeb } = await import("./web/server.js");
+  const store = new Store(join(config.dataDir, "fio.sqlite"));
+  let control: Awaited<ReturnType<typeof listenRestart>> | undefined;
+  let restarting: Promise<void> | undefined;
+  let switching: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
+  function shutdown(code: number) {
+    stopping ??= (async () => {
+      control?.close();
+      await restarting?.catch(() => undefined);
+      await switching?.catch(() => undefined);
+      await stop();
+      active.web?.close();
+      store.close();
+      process.exit(code);
+    })();
+    return stopping;
+  }
+  const parseOpts = (path: string) => ({
+    baseDir: dirname(path),
+    env: process.env,
+    configFile: path,
+  });
+  function snapshot(
+    path: string,
+    current: FioConfig,
+    raw?: string,
+  ): { yamlDigest?: string; reservedPaths?: string[] } {
+    try {
+      const yaml = raw ?? readFileSync(path, "utf8");
+      const parsed = inspectConfig(yaml, parseOpts(path));
+      if (
+        !parsed.errors.flat().length &&
+        parsed.dataDir === current.dataDir &&
+        parsed.bots.length === current.bots.length &&
+        parsed.bots.every((bot, i) => sameBot(bot, current.bots[i]!))
+      )
+        return {
+          yamlDigest: hash("sha256", yaml),
+          reservedPaths: parsed.reservedPaths,
+        };
+    } catch {
+      // Disk does not match runtime config; targeted switches fail closed.
+    }
+    return {};
+  }
+  async function prepare(
+    config: FioConfig,
+    bots: BotConfig[],
+    meta: { yamlDigest?: string; reservedPaths?: string[] } = {},
+  ) {
+    const credentials = bots.map((bot) => (file ? token(bot, config) : ""));
+    if (
+      file &&
+      bots.some((bot, i) => bot.channel.type !== "console" && !credentials[i])
+    )
+      throw new Error("Missing channel token.");
+    const web = bots.length
+      ? await startWeb(config.dataDir, process.env)
+      : undefined;
+    return { config, bots, credentials, web, ...meta };
+  }
+  const relays: Relay[] = [];
+  async function stop() {
+    await Promise.all(
+      relays.splice(0).map((relay) => relay.stop().catch(() => undefined)),
+    );
+  }
+  async function start({
+    config,
+    bots,
+    credentials,
+    web,
+  }: Awaited<ReturnType<typeof prepare>>) {
+    for (const [index, bot] of bots.entries()) {
+      const log = prefixed(stamp(), `[${bot.name}]`);
+      let relay: Relay | undefined;
+      try {
+        checkPersona(bot, log);
+        const channel = !file
+          ? new ConsoleChannel(process.stdin, process.stdout, () => {
+              // Ctrl-D: let running turns and deliveries finish, then exit.
+              void relays[0]!.idle().then(() => shutdown(0));
+            })
+          : channelFor(bot, config, store, log, credentials[index]!);
+        relay = new Relay({
+          bot,
+          channel,
+          store,
+          log,
+          allBots: config.bots,
+          webSocket: web?.path,
+          harness: file
+            ? { configFile: file, restart: applyTargetedSwitch }
+            : undefined,
+        });
+        await relay.start();
+        relays.push(relay);
+        log.info(`started (${channel.id} channel).`);
+      } catch (error) {
+        await relay?.stop().catch(() => undefined);
+        log.error(
+          error instanceof SchedulerBusy
+            ? "Startup failed. Telegram scheduler is busy. Check whether another fio run is already active."
+            : "Startup failed. Check the workspace, memory and channel configuration.",
+        );
+      }
+    }
+  }
+  let active: Awaited<ReturnType<typeof prepare>>;
+  try {
+    active = await prepare(config, bots, file ? snapshot(file, config) : {});
+    await start(active);
+    if (!relays.length) {
+      active.web?.close();
+      throw new Error("No bot started.");
+    }
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+  // Targeted harness switch: swap only the affected bot's ACP child/session.
+  async function applyTargetedSwitch(request: HarnessSwitchRequest) {
+    if (!file || stopping) throw new Error("Shutting down.");
+    if (restarting) throw new RestartBusy("Restart already running.");
+    if (switching) throw new SwitchBusy("Harness switch already in progress.");
+    let done!: () => void;
+    switching = new Promise<void>((r) => {
+      done = r;
+    });
+    try {
+      const yaml = readFileSync(file, "utf8");
+      if (hash("sha256", yaml) !== request.afterDigest)
+        throw new Error("Configuration drifted after publish.");
+      if (
+        !active.yamlDigest ||
+        !active.reservedPaths ||
+        request.beforeDigest !== active.yamlDigest
+      )
+        throw new Error(
+          "Runtime configuration does not match disk before switch.",
+        );
+      const next = inspectConfig(yaml, parseOpts(file));
+      const index = active.config.bots.findIndex(
+        (item) => item.name === request.bot,
+      );
+      const relay = relays.find((item) => item.botName === request.bot);
+      if (index < 0 || !relay) throw new Error("Target bot is not running.");
+      const activeBot = active.config.bots[index]!;
+      const runningBot = relay.botConfig;
+      const nextBot = next.bots[index];
+      if (
+        next.errors.flat().length ||
+        next.dataDir !== active.config.dataDir ||
+        !isDeepStrictEqual(next.reservedPaths, active.reservedPaths) ||
+        next.bots.length !== active.config.bots.length ||
+        !nextBot ||
+        nextBot.name !== request.bot ||
+        !nextBot.enabled ||
+        next.bots.some(
+          (bot, i) => i !== index && !sameBot(bot, active.config.bots[i]!),
+        ) ||
+        (runningBot !== activeBot && !sameBot(runningBot, activeBot)) ||
+        !sameBot(runningBot, nextBot, true)
+      )
+        throw new Error("Unrelated configuration changes detected.");
+      const nextKey = harnessKey(nextBot.agent, next.dataDir);
+      if (nextKey === harnessKey(runningBot.agent, active.config.dataDir))
+        throw new Error("Target harness unchanged.");
+      const closing = relay.switchHarness(nextBot.agent, nextKey, request);
+      activeBot.agent = nextBot.agent;
+      active.yamlDigest = request.afterDigest;
+      await closing;
+    } finally {
+      switching = undefined;
+      done();
+    }
+  }
+  // Explicit setup reload reloads every bot.
+  async function applyRestart() {
+    if (!file || stopping) throw new Error("Shutting down.");
+    if (restarting || switching)
+      throw new RestartBusy("Restart already running.");
+    restarting = reload(file);
+    try {
+      await restarting;
+    } finally {
+      restarting = undefined;
+    }
+  }
+  async function reload(path: string) {
+    const yaml = readFileSync(path, "utf8");
+    const next = parseConfig(yaml, parseOpts(path));
+    const enabled = next.bots.filter((bot) => bot.enabled);
+    if (next.dataDir !== config.dataDir)
+      throw new Error("Changed data directory.");
+    const candidate = await prepare(next, enabled, snapshot(path, next, yaml));
+    // Keep the old web listener and credentials until every replacement starts.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Bots are still busy.")),
+          45_000,
+        );
+      });
+      while (!relays.every((relay) => relay.isIdle)) {
+        await Promise.race([
+          Promise.all(relays.map((relay) => relay.idle())),
+          timeout,
+        ]);
+      }
+      if (stopping || readFileSync(path, "utf8") !== yaml)
+        throw new Error("Restart interrupted.");
+    } catch (error) {
+      candidate.web?.close();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    await stop();
+    await start(candidate);
+    if (relays.length !== enabled.length) {
+      await stop();
+      candidate.web?.close();
+      await start(active);
+      throw new Error("Could not start all bots.");
+    }
+    active.web?.close();
+    active = candidate;
+    // Keep the control socket alive after the last bot is disabled or retired.
+    if (!enabled.length) {
+      control?.ref();
+      stamp().info("No enabled bots. Waiting for setup to reload.");
+    } else control?.unref();
+  }
+  if (file) {
+    try {
+      control = await listen(
+        file,
+        config.dataDir,
+        applyRestart,
+        applyTargetedSwitch,
+      );
+    } catch {
+      stamp().warn(
+        "Setup restart unavailable. Check data directory permissions, path length and other running instances.",
+      );
+    }
+  }
+  process.once("SIGINT", () => void shutdown(0));
+  process.once("SIGTERM", () => void shutdown(0));
+}
+
+function telemetry(args: string[]) {
+  const string = { type: "string" } as const;
+  const { values, tokens } = parseArgs({
+    args,
+    tokens: true,
+    options: { bot: string, hours: string, config: string },
+  });
+  if (tokens.length !== Object.keys(values).length) throw new Error(USAGE);
+  const hours = telemetryHours(values.hours);
+  if (!hours) throw new Error("--hours must be a whole number from 1 to 168");
+  if (!values.bot) throw new Error("--bot is required");
+  const file = configPath(
+    values.config === undefined ? [] : ["--config", values.config],
+    process.env,
+    process.cwd(),
+  );
+  const config = loadConfig(file);
+  const bot = config.bots.find((item) => item.name === values.bot);
+  if (!bot) throw new Error("--bot must name a bot in the config");
+  // Store startup migrates the database and recovers interrupted deliveries.
+  const db = new DatabaseSync(join(config.dataDir, "fio.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    console.log(telemetryReport(db, bot.name, null, hours, Date.now()));
+  } finally {
+    db.close();
+  }
+}
+
+function loginConfig(file: string): ReturnType<typeof inspectConfig> {
+  const baseDir = dirname(file);
+  try {
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    // Setup can save profiles before the first bot creates the config.
+    if (!stat)
+      return {
+        configFile: file,
+        dataDir: resolve(baseDir, process.env.FIO_DATA_DIR ?? "data"),
+        bots: [],
+        errors: [],
+        reservedPaths: [],
+      };
+    if (stat.isFile())
+      return inspectConfig(readFileSync(file, "utf8"), {
+        baseDir,
+        configFile: file,
+        env: process.env,
+        editing: true,
+      });
+  } catch {
+    // Config diagnostics may include private data.
+  }
+  throw new Error("Cannot read login configuration. Check the config file.");
+}
+
+export async function main(argv: string[]) {
+  const [command, ...rest] = argv;
+  if (
+    !command ||
+    command === "help" ||
+    command === "--help" ||
+    command === "-h"
+  ) {
+    console.log(USAGE);
+    return;
+  }
+  if (command === "telemetry") return telemetry(rest);
+  const file = configPath(rest, process.env, process.cwd());
+  if (command === "login") {
+    const [name, option, path] = rest;
+    if (!name?.trim() || name.startsWith("-")) throw new Error(USAGE);
+    if (
+      rest.length !== 1 &&
+      (rest.length !== 3 ||
+        option !== "--config" ||
+        !path.trim() ||
+        path.startsWith("-"))
+    )
+      throw new Error(USAGE);
+    return (await import("./profiles.js")).loginCommand(
+      loginConfig(file),
+      name,
+    );
+  }
+  if (command === "setup") {
+    if (rest[0] === "web")
+      return (await import("./web/setup.js")).setupWeb(file, rest.slice(1));
+    if (rest[0] === "harness")
+      return (await import("./harness-switch.js")).harnessCli(
+        file,
+        rest.slice(1),
+      );
+    if (rest[0] === "mcp" || rest[0] === "agent")
+      return (await import("./manage.js")).manage(file, rest[0], rest.slice(1));
+    if (rest.length && !(rest.length === 2 && rest[0] === "--config"))
+      throw new Error(USAGE);
+    return (await import("./setup.js")).setup(file);
+  }
+  const config = inspectConfig(readFileSync(file, "utf8"), {
+    env: process.env,
+    baseDir: dirname(file),
+    configFile: file,
+  });
+  // Keep the entire list for agentEnv's channel-token denylist.
+  const available = config.bots.filter((bot, index) => {
+    const errors = config.errors[index];
+    if (errors.length)
+      stamp().error(`[${bot.name}] skipped: ${errors.join(", ")}`);
+    if (!bot.enabled || errors.length) return false;
+    if (
+      command === "run" &&
+      bot.channel.type !== "console" &&
+      !token(bot, config)
+    ) {
+      stamp().error(
+        `[${bot.name}] skipped: ${bot.channel.tokenEnv} is not set.`,
+      );
+      return false;
+    }
+    return true;
+  });
+  if (command === "run") return run(config, available, file);
+  const name = flag(rest, "--bot");
+  const bot = available.find((item) => item.name === name);
+  if (!bot)
+    throw new Error(
+      `--bot must name a bot in the config (${available.map((item) => item.name).join(", ")})`,
+    );
+  if (command === "chat") return run(config, [bot]);
+  if (command === "check-whatsapp") {
+    if (bot.channel.type !== "whatsapp_agent")
+      throw new Error(`${bot.name} is not a whatsapp_agent bot`);
+    const key = token(bot, config);
+    if (!key) throw new Error(`${bot.channel.tokenEnv} is not set`);
+    const check = await checkAgentKey(key);
+    console.log(`${check.result}${check.detail ? `: ${check.detail}` : ""}`);
+    process.exitCode = check.result === "ok" ? 0 : 1;
+    return;
+  }
+  throw new Error(`unknown command "${command}"\n\n${USAGE}`);
+}
+
+function invokedDirectly() {
+  try {
+    return (
+      import.meta.url ===
+      pathToFileURL(realpathSync(process.argv[1] ?? "")).href
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly())
+  main(process.argv.slice(2)).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });

@@ -1,0 +1,37 @@
+{
+  "name": "fio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Relay between chat channels (Telegram, WhatsApp Agent Platform) and ACP coding agents.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "fio": "dist/main.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test --test-concurrency=4 test/*.test.ts",
+    "smoke:harness-switch": "node --import tsx test/smoke/harness-switch-live.ts",
+    "smoke:pi-mcp": "node --import tsx test/smoke/pi-mcp-live.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "cron-parser": "5.10.7",
+    "htmlparser2": "10.1.0",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "prettier": "^3.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

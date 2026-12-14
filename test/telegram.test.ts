@@ -1,0 +1,923 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { join } from "node:path";
+import {
+  ChannelNotSent,
+  ChannelOffline,
+  type InboundMessage,
+} from "../src/channels/channel.js";
+import {
+  parseUpdate,
+  TelegramChannel,
+  TELEGRAM_TEXT_LIMIT,
+} from "../src/channels/telegram.js";
+import { Store } from "../src/store.js";
+import { Relay } from "../src/relay.js";
+import { fakeBot, prompts, readAgentLog, T0, withDir } from "./helpers.js";
+
+/** Fake bot token, assembled at runtime. */
+const TOKEN = ["123456", "TESTTOKEN"].join(":");
+const OWNER = 1001;
+
+interface Call {
+  method: string;
+  body: Record<string, unknown>;
+  url: string;
+}
+
+function fakeTelegram(handler: (call: Call) => Response | Promise<Response>) {
+  const calls: Call[] = [];
+  const fetchImpl = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const method = url.replace(`https://api.telegram.org/bot${TOKEN}/`, "");
+    let body: Record<string, unknown> = {};
+    if (typeof init?.body === "string") body = JSON.parse(init.body);
+    else if (init?.body instanceof FormData)
+      body = Object.fromEntries(
+        [...init.body.entries()].map(([key, value]) => [
+          key,
+          typeof value === "string" ? value : "<file>",
+        ]),
+      );
+    const call = { method, body, url };
+    calls.push(call);
+    return handler(call);
+  }) as typeof fetch;
+  return { calls, fetchImpl };
+}
+
+function ok(result: unknown) {
+  return new Response(JSON.stringify({ ok: true, result }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function fail(status: number, description: string, retryAfter?: number) {
+  return new Response(
+    JSON.stringify({
+      ok: false,
+      error_code: status,
+      description,
+      ...(retryAfter ? { parameters: { retry_after: retryAfter } } : {}),
+    }),
+    { status, headers: { "content-type": "application/json" } },
+  );
+}
+
+function message(id: number, fields: Record<string, unknown>, from = OWNER) {
+  return {
+    update_id: 500 + id,
+    message: {
+      message_id: id,
+      date: 1_800_000_000,
+      chat: { id: from, type: "private" },
+      from: { id: from, is_bot: false, first_name: "Ana" },
+      ...fields,
+    },
+  };
+}
+
+test("updates parse into inbound messages; photos and voice become attachments to fetch", () => {
+  const text = parseUpdate(message(7, { text: "hi" }), [OWNER]);
+  assert.deepEqual(text, {
+    kind: "message",
+    message: {
+      channel: "telegram",
+      chatId: String(OWNER),
+      senderId: String(OWNER),
+      messageId: "7",
+      text: "hi",
+    },
+  });
+  const photo = parseUpdate(
+    message(8, {
+      caption: "look",
+      photo: [
+        { file_id: "small", width: 90, height: 90, file_size: 1000 },
+        { file_id: "big", width: 1280, height: 960, file_size: 90000 },
+      ],
+    }),
+    [OWNER],
+  );
+  assert.equal(photo.kind, "message");
+  if (photo.kind === "message") {
+    assert.equal(photo.message.text, "look");
+    assert.deepEqual(photo.file, { id: "big", kind: "image", size: 90000 });
+  }
+  const voice = parseUpdate(
+    message(9, {
+      voice: { file_id: "v1", mime_type: "audio/ogg", file_size: 2000 },
+    }),
+    [OWNER],
+  );
+  assert.equal(voice.kind, "message");
+  if (voice.kind === "message")
+    assert.deepEqual(voice.file, {
+      id: "v1",
+      kind: "audio",
+      size: 2000,
+      mimeType: "audio/ogg",
+    });
+  const sticker = parseUpdate(message(10, { sticker: { file_id: "s" } }), [
+    OWNER,
+  ]);
+  assert.equal(sticker.kind, "message");
+  if (sticker.kind === "message") {
+    assert.equal(sticker.message.unsupported, true);
+    assert.match(sticker.message.text, /text, photos and voice messages/);
+  }
+  assert.deepEqual(
+    parseUpdate({ update_id: 1, edited_message: { message_id: 1 } }, [OWNER]),
+    { kind: "ignored" },
+  );
+});
+
+test("the allowlist refuses everyone else; an empty list refuses everyone", () => {
+  assert.deepEqual(parseUpdate(message(1, { text: "x" }, 2002), [OWNER]), {
+    kind: "refused",
+    senderId: 2002,
+  });
+  assert.deepEqual(parseUpdate(message(1, { text: "x" }), []), {
+    kind: "refused",
+    senderId: OWNER,
+  });
+});
+
+test("polling persists the offset in SQLite, logs refused senders, and downloads photos", async () => {
+  await withDir("fio-tg-poll-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    let round = 0;
+    const tg = fakeTelegram((call) => {
+      if (call.method.startsWith("getUpdates")) {
+        round += 1;
+        if (round === 1)
+          return ok([
+            message(1, { text: "hello" }),
+            message(2, { text: "/telemetry" }, 3003),
+            message(3, {
+              caption: "pic",
+              photo: [{ file_id: "p1", width: 10, height: 10, file_size: 4 }],
+            }),
+          ]);
+        return ok([]);
+      }
+      if (call.method === "getFile")
+        return ok({ file_id: "p1", file_path: "photos/p1.jpg", file_size: 4 });
+      if (call.url.endsWith("/photos/p1.jpg"))
+        return new Response(Buffer.from([1, 2, 3, 4]));
+      return ok(true);
+    });
+    const received: InboundMessage[] = [];
+    const logs: string[] = [];
+    const make = () =>
+      new TelegramChannel({
+        botName: "tg",
+        token: TOKEN,
+        allowedUserIds: [OWNER],
+        store,
+        fetchImpl: tg.fetchImpl,
+        autoPoll: false,
+        log: {
+          info: (line: string) => logs.push(line),
+          warn: (line: string) => logs.push(line),
+          error: (line: string) => logs.push(line),
+        },
+      });
+    try {
+      const first = make();
+      await first.start(async (item) => {
+        received.push(item);
+      });
+      assert.equal(await first.pollOnce(), 0);
+      assert.deepEqual(
+        received.map((item) => item.text),
+        ["hello", "pic"],
+      );
+      assert.deepEqual(received[1]!.image, {
+        data: Buffer.from([1, 2, 3, 4]).toString("base64"),
+        mimeType: "image/jpeg",
+      });
+      assert.ok(
+        logs.some((line) =>
+          /refused .*user id 3003.*allowed_user_ids/.test(line),
+        ),
+      );
+      assert.ok(!logs.some((line) => line.includes(TOKEN)));
+      assert.equal(store.getKv("telegram:offset:tg"), "504");
+      await first.stop();
+      const second = make();
+      await second.start(async () => {});
+      await second.pollOnce();
+      const polls = tg.calls.filter((call) =>
+        call.method.startsWith("getUpdates"),
+      );
+      assert.equal(polls.at(-1)!.body.offset, 504);
+      await second.stop();
+    } finally {
+      store.close();
+    }
+  });
+});
+
+test("sendText splits at 4096, replies only with the first part, and maps errors", async () => {
+  await withDir("fio-tg-send-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const replies: Array<() => Response> = [];
+    let id = 0;
+    const tg = fakeTelegram((call) => {
+      if (call.method === "sendMessage") {
+        const next = replies.shift();
+        if (next) return next();
+        return ok({ message_id: ++id });
+      }
+      return ok(true);
+    });
+    const channel = new TelegramChannel({
+      botName: "tg",
+      token: TOKEN,
+      allowedUserIds: [OWNER],
+      store,
+      fetchImpl: tg.fetchImpl,
+      autoPoll: false,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    try {
+      await channel.start(async () => {});
+      const text = `${"word ".repeat(1800)}end`;
+      const result = await channel.sendText(String(OWNER), text, {
+        replyTo: "77",
+      });
+      assert.equal(result.messageId, "1");
+      const sends = tg.calls.filter((call) => call.method === "sendMessage");
+      assert.equal(sends.length, 3);
+      assert.ok(
+        sends.every(
+          (call) => String(call.body.text).length <= TELEGRAM_TEXT_LIMIT,
+        ),
+      );
+      assert.equal(sends.map((call) => call.body.text).join(""), text);
+      assert.deepEqual(sends[0]!.body.reply_parameters, {
+        message_id: 77,
+        allow_sending_without_reply: true,
+      });
+      assert.equal(sends[1]!.body.reply_parameters, undefined);
+      assert.equal(sends[0]!.body.parse_mode, undefined, "plain text");
+
+      replies.push(() => fail(400, "Bad Request: chat not found"));
+      await assert.rejects(channel.sendText("5", "x"), ChannelNotSent);
+      replies.push(() => fail(502, "Bad Gateway"));
+      await assert.rejects(
+        channel.sendText(String(OWNER), "x"),
+        (error: Error) =>
+          !(error instanceof ChannelNotSent) &&
+          !(error instanceof ChannelOffline) &&
+          /outcome unknown/.test(error.message),
+      );
+      replies.push(() => fail(429, "Too Many Requests", 3));
+      await assert.rejects(
+        channel.sendText(String(OWNER), "x"),
+        ChannelOffline,
+      );
+      const before = tg.calls.length;
+      await assert.rejects(
+        channel.sendText(String(OWNER), "y"),
+        ChannelOffline,
+        "paused for retry_after: nothing is sent",
+      );
+      assert.equal(tg.calls.length, before);
+      await channel.typing(String(OWNER));
+      const typing = tg.calls.find((call) => call.method === "sendChatAction");
+      assert.deepEqual(typing?.body, {
+        chat_id: String(OWNER),
+        action: "typing",
+      });
+    } finally {
+      await channel.stop();
+      store.close();
+    }
+  });
+});
+
+test("a rejected bot token stops polling without crashing", async () => {
+  await withDir("fio-tg-auth-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const tg = fakeTelegram(() => fail(401, "Unauthorized"));
+    const logs: string[] = [];
+    const channel = new TelegramChannel({
+      botName: "tg",
+      token: TOKEN,
+      allowedUserIds: [OWNER],
+      store,
+      fetchImpl: tg.fetchImpl,
+      autoPoll: false,
+      log: {
+        info: (line: string) => logs.push(line),
+        warn: (line: string) => logs.push(line),
+        error: (line: string) => logs.push(line),
+      },
+    });
+    try {
+      await channel.start(async () => {});
+      assert.equal(await channel.pollOnce(), "stop");
+      assert.match(channel.stoppedReason ?? "", /token was rejected/);
+      const calls = tg.calls.length;
+      assert.equal(await channel.pollOnce(), "stop");
+      assert.equal(tg.calls.length, calls);
+      await assert.rejects(
+        channel.sendText(String(OWNER), "x"),
+        ChannelOffline,
+      );
+      assert.ok(!logs.some((line) => line.includes(TOKEN)));
+    } finally {
+      await channel.stop();
+      store.close();
+    }
+  });
+});
+
+test("startup replaces the recycled bot's default and private command menu", async () => {
+  await withDir("fio-tg-menu-", async (dir) => {
+    const store = new Store(join(dir, "test.sqlite"));
+    const tg = fakeTelegram(() => ok(true));
+    const channel = new TelegramChannel({
+      token: TOKEN,
+      botName: "menu",
+      allowedUserIds: [OWNER],
+      store,
+      fetchImpl: tg.fetchImpl,
+      autoPoll: false,
+    });
+    try {
+      await channel.start(async () => {});
+      const updates = tg.calls.filter(
+        (c) =>
+          c.method === "setMyCommands" &&
+          ["default", "all_private_chats"].includes(
+            (c.body.scope as { type: string }).type,
+          ),
+      );
+      assert.equal(updates.length, 2);
+      for (const update of updates) {
+        const names = (update.body.commands as { command: string }[]).map(
+          (item) => item.command,
+        );
+        assert.ok(
+          names.includes("model") &&
+            names.includes("thinking") &&
+            names.includes("harness") &&
+            names.includes("telemetry") &&
+            names.includes("crons") &&
+            names.includes("help"),
+        );
+        assert.match(
+          JSON.stringify(update.body.commands),
+          /reminders and agent tasks/i,
+        );
+        assert.ok(
+          !names.includes("resume") &&
+            !names.includes("compact") &&
+            !names.includes("effort") &&
+            !names.includes("start"),
+        );
+      }
+      const groupUpdate = tg.calls.find(
+        (c) =>
+          c.method === "setMyCommands" &&
+          (c.body.scope as { type: string }).type === "all_group_chats",
+      );
+      const groupNames = (
+        groupUpdate?.body.commands as { command: string }[]
+      ).map((item) => item.command);
+      assert.ok(!groupNames.includes("harness"));
+    } finally {
+      await channel.stop();
+      store.close();
+    }
+  });
+});
+
+function callback(
+  id: number,
+  data: string,
+  messageId: number,
+  sender = OWNER,
+  chat = OWNER,
+  type = "private",
+) {
+  return {
+    update_id: 500 + id,
+    callback_query: {
+      id: String(id),
+      from: { id: sender, is_bot: false },
+      message: {
+        message_id: messageId,
+        chat: { id: chat, type },
+        from: { id: 123456, is_bot: true },
+        text: "never a prompt",
+      },
+      data,
+    },
+  };
+}
+
+test("polling answers callbacks before dispatch, rejects non-private callbacks and still admits normal messages", async () => {
+  const store = new Store(":memory:");
+  const tg = fakeTelegram(({ method }) =>
+    method === "getUpdates"
+      ? ok([
+          callback(1, "unknown", 80, 999, 999),
+          callback(2, "wrong-chat", 80, OWNER, 2002),
+          callback(3, "group", 80, OWNER, OWNER, "group"),
+          callback(4, "valid", 80),
+          message(5, {
+            text: "group message",
+            chat: { id: -10, type: "group" },
+          }),
+        ])
+      : ok(true),
+  );
+  const channel = new TelegramChannel({
+    botName: "test",
+    token: TOKEN,
+    allowedUserIds: [OWNER, 2002],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+  });
+  const acks = () =>
+    tg.calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => c.body.callback_query_id);
+  const received: unknown[] = [];
+  try {
+    await channel.start(async (item) => {
+      received.push({ item, acks: acks() });
+    });
+    await channel.pollOnce();
+    assert.deepEqual(
+      tg.calls.find((c) => c.method === "getUpdates")?.body.allowed_updates,
+      ["message", "callback_query"],
+    );
+    assert.deepEqual(received, [
+      {
+        item: {
+          channel: "telegram",
+          chatId: "1001",
+          senderId: "1001",
+          messageId: "80",
+          text: "",
+          callbackData: "valid",
+        },
+        acks: ["1", "2", "3", "4"],
+      },
+      {
+        item: {
+          channel: "telegram",
+          chatId: "-10",
+          senderId: "1001",
+          messageId: "5",
+          text: "group message",
+        },
+        acks: ["1", "2", "3", "4"],
+      },
+    ]);
+    assert.equal(store.getKv("telegram:offset:test"), "506");
+  } finally {
+    await channel.stop();
+    store.close();
+  }
+});
+
+async function menuChat(dir: string, mode = "many") {
+  const store = new Store(":memory:");
+  const clock = { now: T0 };
+  let update: unknown;
+  let sent = 0;
+  let menuId = 0;
+  let inbound = 0;
+  const tg = fakeTelegram(({ method, body }) => {
+    if (method === "getUpdates") return ok([update]);
+    if (method === "sendMessage") {
+      sent++;
+      if (body.reply_markup) menuId = sent;
+      return ok({ message_id: sent });
+    }
+    return ok(true);
+  });
+  const channel = new TelegramChannel({
+    botName: "test",
+    token: TOKEN,
+    allowedUserIds: [OWNER, 2002],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+  });
+  const relay = new Relay({
+    bot: fakeBot(dir, {}, { FAKE_OPTIONS: mode }),
+    channel,
+    store,
+    now: () => clock.now,
+  });
+  await relay.start();
+  async function poll(item: unknown) {
+    update = item;
+    await channel.pollOnce();
+    await relay.idle();
+  }
+  const last = () =>
+    tg.calls.findLast((c) =>
+      ["sendMessage", "editMessageText"].includes(c.method),
+    )!.body;
+  function button(label: RegExp) {
+    const markup = last().reply_markup as {
+      inline_keyboard: { text: string; callback_data: string }[][];
+    };
+    assert.ok(markup?.inline_keyboard, JSON.stringify(last()));
+    const found = markup.inline_keyboard.flat().find((b) => label.test(b.text));
+    assert.ok(found, `missing ${label} in ${JSON.stringify(markup)}`);
+    assert.ok(Buffer.byteLength(found.callback_data) <= 64);
+    return found.callback_data;
+  }
+  return {
+    clock,
+    relay,
+    store,
+    button,
+    last,
+    calls: tg.calls,
+    send: (text: string) => poll(message(++inbound, { text })),
+    click: (data: string, id = menuId, sender = OWNER, chat = sender) =>
+      poll(callback(++inbound, data, id, sender, chat)),
+    changes: () =>
+      readAgentLog(dir)
+        .filter((l) => l.method === "session/set_config_option")
+        .map((l) => [l.params.configId, l.params.value]),
+    async close() {
+      await relay.stop();
+      store.close();
+    },
+  };
+}
+
+test("inline model and thinking menus use live ACP labels, current marks and refreshed effort choices", async () => {
+  await withDir("fio-inline-", async (dir) => {
+    const h = await menuChat(dir);
+    try {
+      await h.send("/model");
+      assert.ok(
+        h.calls.find((c) => c.method === "sendMessage")?.body.reply_markup,
+      );
+      h.button(/✓ tiny/);
+      const deep = h.button(/Deep reasoning.*deep/);
+      assert.doesNotMatch(deep, /deep/);
+      assert.doesNotMatch(JSON.stringify(h.last()), /autopilot/);
+      await h.click(deep);
+      assert.match(String(h.last().text), /Model set to deep/);
+      h.button(/✓ low/);
+      await h.click(h.button(/high/));
+      assert.match(String(h.last().text), /Effort set to high/);
+      assert.deepEqual(h.store.preferences("test", String(OWNER)), {
+        model: "deep",
+        effort: "high",
+      });
+      await h.send("/thinking");
+      h.button(/✓ high/);
+      await h.click(h.button(/low/));
+      await h.send("/thinking@test");
+      h.button(/✓ low/);
+      await h.send("/thinking high");
+      assert.match(String(h.last().text), /Effort set to high/);
+      assert.deepEqual(h.changes(), [
+        ["engine", "deep"],
+        ["reasoning", "high"],
+        ["reasoning", "low"],
+        ["reasoning", "high"],
+      ]);
+      assert.deepEqual(prompts(dir), []);
+      assert.ok(h.calls.every((c) => !("reply_parameters" in c.body)));
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("only the owner's current page works, once, before cancellation or expiry", async () => {
+  await withDir("fio-page-", async (dir) => {
+    const h = await menuChat(dir);
+    try {
+      await h.send("/model");
+      const deep = h.button(/Deep reasoning/);
+      await h.click(deep, 1, 2002);
+      await h.click(deep, 1, 999, OWNER);
+      await h.click(deep, 99);
+      await h.click("/thinking low");
+      assert.deepEqual(h.changes(), []);
+      await h.click(deep);
+      await h.click(deep);
+      assert.deepEqual(h.changes(), [["engine", "deep"]]);
+      await h.send("/model");
+      const old = h.button(/tiny/);
+      await h.click(h.button(/Next/));
+      h.button(/Previous/);
+      const long = h.button(/Model 10/);
+      assert.doesNotMatch(long, /provider|long-/);
+      await h.click(old);
+      await h.click(long);
+      assert.deepEqual(h.changes().at(-1), [
+        "engine",
+        "provider/" + "long-".repeat(16) + "10",
+      ]);
+      await h.send("/model");
+      const cancelled = h.button(/tiny/);
+      await h.click(h.button(/Cancel/));
+      assert.match(String(h.last().text), /cancel/i);
+      await h.click(cancelled);
+      await h.send("/model");
+      const stale = h.button(/tiny/);
+      h.clock.now += 16 * 60_000;
+      await h.click(stale);
+      assert.match(String(h.last().text), /expired/i);
+      assert.equal(h.changes().length, 2);
+      assert.deepEqual(prompts(dir), []);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("old buttons cannot load an agent or change a replacement session", async () => {
+  await withDir("fio-stale-", async (dir) => {
+    const h = await menuChat(dir);
+    try {
+      await h.send("/model");
+      const first = h.button(/Deep reasoning/);
+      await h.relay.closeAgents();
+      await h.click(first);
+      assert.equal(h.relay.liveAgents(), 0);
+      await h.send("/model");
+      const second = h.button(/Deep reasoning/);
+      await h.send("/new");
+      await h.send("ordinary message");
+      const before = readAgentLog(dir);
+      await h.click(second);
+      assert.deepEqual(readAgentLog(dir), before);
+      assert.deepEqual(h.changes(), []);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("unconfirmed ACP selections never produce success or reusable buttons", async () => {
+  await withDir("fio-unconfirmed-", async (dir) => {
+    const h = await menuChat(dir, "ignore");
+    try {
+      await h.send("/model");
+      const deep = h.button(/deep/);
+      await h.click(deep);
+      assert.match(String(h.last().text), /not confirmed/i);
+      await h.click(deep, 1);
+      assert.deepEqual(h.changes(), [["engine", "deep"]]);
+      assert.deepEqual(prompts(dir), []);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("unsupported selectors and multi-word /thinking arguments never reach session/prompt", async () => {
+  await withDir("fio-unsupported-", async (dir) => {
+    const h = await menuChat(dir, "none");
+    try {
+      for (const command of [
+        "/thinking",
+        "/thinking high",
+        "/thinking two words",
+        "/model",
+      ]) {
+        await h.send(command);
+        assert.match(String(h.last().text), /not advertised/i);
+      }
+      assert.deepEqual(prompts(dir), []);
+      assert.deepEqual(h.changes(), []);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("cron callbacks require an accessible private menu from this bot", async () => {
+  const store = new Store(":memory:");
+  const updates = [
+    { from: { id: 123456, is_bot: false } },
+    { from: { id: 123457, is_bot: true } },
+    { from: undefined },
+    { date: 0 },
+    { date: undefined },
+    { message_id: 0 },
+    { message_thread_id: 2 },
+    { is_topic_message: true },
+    {},
+  ].map((fields, index) => {
+    const update = callback(index + 1, "cron:" + index, 80);
+    Object.assign(update.callback_query.message, { date: 1 }, fields);
+    return update;
+  });
+  const tg = fakeTelegram(({ method }) =>
+    method === "getUpdates" ? ok(updates) : ok(true),
+  );
+  const channel = new TelegramChannel({
+    botName: "test",
+    token: TOKEN,
+    allowedUserIds: [OWNER],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+  });
+  const received: InboundMessage[] = [];
+  try {
+    await channel.start(async (item) => {
+      received.push(item);
+    });
+    await channel.pollOnce();
+    assert.deepEqual(
+      received.map((m) => [m.callbackData, m.telegramCallbackBotId]),
+      [["cron:8", "123456"]],
+    );
+    assert.equal(channel.telegramBotId, "123456");
+  } finally {
+    await channel.stop();
+    store.close();
+  }
+});
+
+test("private reply metadata preserves prompt identity and distinguishes captions before download", () => {
+  const reply_to_message = {
+    message_id: 45,
+    from: { id: 123457, is_bot: true },
+  };
+  for (const [fields, expected] of [
+    [
+      { text: "hi", reply_to_message },
+      { messageId: "45", botId: "123457", text: true },
+    ],
+    [
+      { caption: "hi", photo: [{ file_id: "pic" }], reply_to_message },
+      { messageId: "45", botId: "123457", text: false },
+    ],
+    [
+      {
+        text: "hi",
+        reply_to_message: {
+          message_id: 45,
+          from: { id: 123456, is_bot: false },
+        },
+      },
+      { messageId: "45", text: true },
+    ],
+  ] as const) {
+    const parsed = parseUpdate(message(7, fields), [OWNER]);
+    assert.equal(parsed.kind, "message");
+    assert.deepEqual(parsed.message.telegramReply, expected);
+  }
+});
+
+test("spoofed private contexts cannot open crons or answer prompts", () => {
+  const reply_to_message = {
+    message_id: 45,
+    from: { id: 123456, is_bot: true },
+  };
+  for (const fields of [
+    { text: " /CRONS@bot list " },
+    { text: "hi", reply_to_message },
+  ]) {
+    for (const override of [
+      { chat: { id: OWNER, type: "group" } },
+      { chat: { id: 12, type: "private" } },
+      { message_thread_id: 2 },
+    ]) {
+      assert.equal(
+        parseUpdate(message(7, { ...fields, ...override }), [OWNER]).kind,
+        "ignored",
+      );
+    }
+  }
+  assert.equal(
+    parseUpdate(
+      message(7, {
+        text: "hi",
+        reply_to_message: {
+          ...reply_to_message,
+          chat: { id: 12, type: "private" },
+        },
+      }),
+      [OWNER],
+    ).kind,
+    "ignored",
+  );
+});
+
+test("ordinary private topic replies keep working outside /crons", () => {
+  const parsed = parseUpdate(
+    message(7, {
+      text: "/help",
+      message_thread_id: 2,
+      reply_to_message: {
+        message_id: 4,
+        message_thread_id: 2,
+        from: { id: 123456, is_bot: true },
+      },
+    }),
+    [OWNER],
+  );
+  assert.equal(parsed.kind, "message");
+  assert.equal(parsed.message.text, "/help");
+});
+
+test("compaction notice uses exact silent Telegram text and deletes a late send in its own topic", async () => {
+  const store = new Store(":memory:");
+  const abort = new AbortController();
+  const tg = fakeTelegram(({ method }) => {
+    if (method === "sendMessage") {
+      abort.abort();
+      return ok({ message_id: 81 });
+    }
+    return ok(true);
+  });
+  const channel = new TelegramChannel({
+    botName: "test",
+    token: TOKEN,
+    allowedUserIds: [OWNER],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+  });
+  try {
+    await channel.showCompaction("1001", abort.signal, 9);
+    assert.deepEqual(
+      tg.calls.map(({ method, body }) => ({ method, body })),
+      [
+        {
+          method: "sendMessage",
+          body: {
+            chat_id: "1001",
+            message_thread_id: 9,
+            text: "Compacting context…",
+            disable_notification: true,
+          },
+        },
+        { method: "deleteMessage", body: { chat_id: "1001", message_id: 81 } },
+      ],
+    );
+  } finally {
+    await channel.stop();
+    store.close();
+  }
+});
+
+for (const status of ["completed", "cancelled", "failed", undefined])
+  test(`compaction notice is single and dismissed on ${status ?? "turn exit"}`, async () => {
+    await withDir("notice-", async (dir) => {
+      const { harness } = await import("./helpers.js");
+      const h = await harness(
+        dir,
+        fakeBot(
+          dir,
+          {},
+          {
+            FAKE_SCRIPT: JSON.stringify([
+              { compact: "in_progress" },
+              { compact: "in_progress" },
+              ...(status ? [{ compact: status }] : []),
+              "answer",
+            ]),
+          },
+        ),
+      );
+      const seen: AbortSignal[] = [];
+      Object.assign(h.channel, {
+        async showCompaction(_: string, signal: AbortSignal) {
+          seen.push(signal);
+          await new Promise<void>((r) =>
+            signal.addEventListener("abort", () => r(), { once: true }),
+          );
+        },
+      });
+      try {
+        await h.channel.push("hello");
+        await h.relay.idle();
+        assert.equal(seen.length, 1);
+        assert(seen[0].aborted);
+        assert.deepEqual(h.channel.texts(), ["answer"]);
+        await h.channel.push("/new");
+        await h.relay.idle();
+        assert.equal(seen.length, 1);
+      } finally {
+        await h.close();
+      }
+    });
+  });
