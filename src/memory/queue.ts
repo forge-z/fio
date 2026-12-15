@@ -6,7 +6,12 @@ export interface Evidence {
   text: string;
 }
 
+const BACKLOG = 24;
+/** Static per-bot budget. Shared by every owner, so never reported as usage. */
+export const DAILY_CALLS = 24;
+
 export class SemanticQueue {
+  private lastOwner?: number;
   private closed = false;
   private generation = 0;
   private active?: { owner: number; controller: AbortController };
@@ -22,7 +27,7 @@ export class SemanticQueue {
     private readonly prepare: (
       owner: number,
       inputs: Evidence[],
-    ) => { prompt: string; apply: (output: string) => void },
+    ) => { prompt: string; apply: (output: string) => boolean | void },
     private readonly warn: (line: string) => void,
   ) {
     store.db.exec(`
@@ -41,6 +46,17 @@ export class SemanticQueue {
       owner,
       this.bot,
     );
+    // Bounded backlog per owner: the newest evidence wins.
+    this.store.run(
+      `DELETE FROM semantic_inbox WHERE owner=? AND id NOT IN (
+        SELECT id FROM semantic_inbox WHERE owner=? ORDER BY id DESC LIMIT ${BACKLOG})`,
+      owner,
+      owner,
+    );
+  }
+
+  get available() {
+    return !this.closed && Boolean(this.run);
   }
 
   schedule() {
@@ -132,36 +148,61 @@ export class SemanticQueue {
       this.bot,
     )!;
     if (
-      budget.calls >= 24 ||
+      budget.calls >= DAILY_CALLS ||
       (budget.last !== null && now - budget.last < 15_000)
     )
       return;
+    // Alternate owners: the owner served last waits behind any other.
     const first = this.store.get<{ owner: number }>(
-      "SELECT i.owner FROM semantic_inbox i JOIN memory_owners o ON o.id=i.owner WHERE o.bot=? ORDER BY i.id LIMIT 1",
+      "SELECT i.owner FROM semantic_inbox i JOIN memory_owners o ON o.id=i.owner WHERE o.bot=? ORDER BY i.owner=?, i.id LIMIT 1",
       this.bot,
+      this.lastOwner ?? -1,
     );
     if (!first) return;
     const rows = this.store.all<{ id: number; revision: number }>(
       "SELECT id,revision FROM semantic_inbox WHERE owner=? ORDER BY id LIMIT 6",
       first.owner,
     );
-    const inputs: Evidence[] = [];
-    let bytes = 0,
-      revision = 0;
+    const inputs: (Evidence & { revision: number })[] = [];
+    let bytes = 0;
     for (const row of rows) {
       const input = this.evidence(first.owner, row.revision, row.id);
-      if (input) {
-        bytes += Buffer.byteLength(input.text);
-        if (bytes > 3_000) break;
-        inputs.push(input);
-        revision = row.revision;
+      if (!input) {
+        this.store.run("DELETE FROM semantic_inbox WHERE id=?", row.id);
+        continue;
       }
-      this.store.run("DELETE FROM semantic_inbox WHERE id=?", row.id);
+      bytes += Buffer.byteLength(input.text);
+      if (bytes > 3_000) break;
+      inputs.push({ ...input, revision: row.revision });
     }
-    if (!inputs.length) return;
+    // Serialize before consuming anything. Shrink the batch until it fits;
+    // drop a single input that never can, without spending a call.
+    let prepared: ReturnType<typeof this.prepare> | undefined;
+    while (inputs.length) {
+      prepared = this.prepare(
+        first.owner,
+        inputs.map(({ id, text }) => ({ id, text })),
+      );
+      if (Buffer.byteLength(prepared.prompt) <= 8_000) break;
+      prepared = undefined;
+      if (inputs.length > 1) inputs.pop();
+      else {
+        this.store.run("DELETE FROM semantic_inbox WHERE id=?", inputs[0].id);
+        inputs.pop();
+      }
+    }
+    if (!prepared || !inputs.length) return;
+    for (const { id } of inputs)
+      this.store.run("DELETE FROM semantic_inbox WHERE id=?", id);
     // Reserve before dispatch. A crash or failure still counts and is never retried.
     this.store.run("INSERT INTO semantic_calls VALUES(?,?)", this.bot, now);
-    return { ...first, inputs, revision };
+    this.lastOwner = first.owner;
+    return {
+      ...first,
+      inputs: inputs.map(({ id, text }) => ({ id, text })),
+      revision: inputs.at(-1)!.revision,
+      prepared,
+    };
   }
 
   private async process() {
@@ -170,9 +211,7 @@ export class SemanticQueue {
     const generation = this.generation;
     const batch = transaction(this.store.db, () => this.claim());
     if (!batch) return;
-    const { prompt, apply } = this.prepare(batch.owner, batch.inputs);
-
-    if (Buffer.byteLength(prompt) > 8_000) return;
+    const { prompt, apply } = batch.prepared;
     const controller = new AbortController();
     const { signal } = controller;
     this.active = { owner: batch.owner, controller };
@@ -192,12 +231,14 @@ export class SemanticQueue {
         return;
       transaction(this.store.db, () => {
         if (
-          batch.inputs.every(
+          !batch.inputs.every(
             ({ id, text }) =>
               this.evidence(batch.owner, batch.revision, id)?.text === text,
           )
         )
-          apply(output);
+          return;
+        // A storage error rolls the whole transaction back and propagates.
+        apply(output);
       });
     } finally {
       clearTimeout(timeout);

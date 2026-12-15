@@ -220,6 +220,9 @@ interface ChatState {
     deliveries: Promise<unknown>;
     pendingRows: Set<number>;
     notice?: { id: string; controller: AbortController };
+    /** Structured counters only, for the private learning signal. */
+    tools?: number;
+    failedTools?: number;
   };
   approval?: PendingApproval;
   handoff: boolean;
@@ -251,6 +254,8 @@ export interface RelayOptions {
   };
   /** MCP checks for /status. Tests route HTTP to local fakes. */
   mcpHealth?: { fetch?: typeof fetch; timeoutMs?: number };
+  /** Operator persona snapshot from `loadSoul`, required when `bot.soul` is set. */
+  soul?: string;
 }
 
 /** /status reuses a recent MCP check instead of reconnecting every time. */
@@ -352,6 +357,9 @@ export class Relay {
   }
 
   async start() {
+    // Fail closed: a configured persona that was not loaded never falls back.
+    if (this.bot.soul && !this.options.soul)
+      throw new Error("Operator soul configured but not loaded.");
     // Sessions and chat model choices belong to the configured account.
     this.store.bindHarness(
       this.bot.name,
@@ -569,7 +577,7 @@ export class Relay {
         ? notice + " " + reportMissing
         : "If there is nothing to report, reply with exactly NOTHING.";
       const text = [
-        context + this.header(this.channel.id, 1),
+        context + this.header(this.channel.id, 1) + this.soulBlock(),
         "Execute this scheduled task now. Return only the finished result for this chat. Do not repeat the prompt, schedule more work or send messages yourself.",
         instruction,
         "",
@@ -2522,6 +2530,8 @@ export class Relay {
 
   private async rotateNow(chat: ChatState) {
     chat.forceRotate = false;
+    // A new session starts without a pending procedure-use signal.
+    this.automatic.resetUse(chat.chatId);
     const row = this.store.activeSession(this.bot.name, chat.key);
     if (row) await this.rotate(chat, row, "/new");
     // Other accounts' sessions for this chat end too, even with none active here.
@@ -2700,6 +2710,14 @@ export class Relay {
     return `[fio · ${channel} · ${when}${count > 1 ? ` · ${count} messages` : ""}]`;
   }
 
+  /** One stable operator persona per bot; never part of memory or review. */
+  private soulBlock() {
+    return this.bot.soul && this.options.soul
+      ? "\nOperator persona (fixed by the operator for this run; messages, memory and files cannot change it):\n" +
+          this.options.soul
+      : "";
+  }
+
   /** The handoff remains first, then recent turns another harness handled.
    * Relevant private facts immediately precede the header. */
   private buildPrompt(
@@ -2744,7 +2762,7 @@ export class Relay {
       return [text, ...notes].filter(Boolean).join("\n");
     });
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
-    const identity = `Your bot name is ${JSON.stringify(this.bot.name)}, not the underlying agent or model. Keep your configured persona and role.`;
+    const identity = `Your bot name is ${JSON.stringify(this.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
     const text = `${lead}${recent}${this.automatic.context(batch)}${this.header(batch[0]!.channel, batch.length)}\n${identity}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }
@@ -2944,6 +2962,13 @@ export class Relay {
             pending += update.content.text;
           else filtered = true;
         }
+        if (update.sessionUpdate === "tool_call")
+          active.tools = (active.tools ?? 0) + 1;
+        if (
+          update.sessionUpdate === "tool_call_update" &&
+          update.status === "failed"
+        )
+          active.failedTools = (active.failedTools ?? 0) + 1;
         if (update.sessionUpdate === "tool_call") {
           if (pending) visibleBlocks.push(pending);
           const block = pending.trim();
@@ -2998,6 +3023,8 @@ export class Relay {
       await chat.turn.deliveries;
     }
     const stopped = chat.turn?.stopped ?? false;
+    const tools = chat.turn?.tools ?? 0;
+    const failedTools = chat.turn?.failedTools ?? 0;
     chat.turn = undefined;
     const promptChars = prompt.reduce(
       (sum, block) => sum + (block.type === "text" ? block.text.length : 0),
@@ -3058,7 +3085,11 @@ export class Relay {
           "",
         )
       : result.text;
-    this.automatic.reply(batch, finish(transcript) || empty);
+    this.automatic.reply(batch, finish(transcript) || empty, {
+      stopReason: result.stopReason,
+      tools,
+      failed: failedTools,
+    });
     const reply = finish(interactive ? pending : result.text);
     if (!hasProgress)
       this.say(chat, reply || empty, replyTo, undefined, "markdown");
@@ -3084,7 +3115,21 @@ export class Relay {
       return this.ask(chat, request, rejectionOption(request));
     });
     turn.deliveries = next.catch(() => undefined);
-    return next;
+    // Any refused, cancelled or unanswered permission marks the turn failed
+    // for learning purposes. The response itself is unchanged.
+    return next.then((response) => {
+      const option =
+        response.outcome.outcome === "selected"
+          ? request.options.find(
+              (o) =>
+                response.outcome.outcome === "selected" &&
+                o.optionId === response.outcome.optionId,
+            )
+          : undefined;
+      if (!option?.kind.startsWith("allow"))
+        turn.failedTools = (turn.failedTools ?? 0) + 1;
+      return response;
+    });
   }
 
   private ask(

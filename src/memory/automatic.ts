@@ -1,9 +1,10 @@
 import type { InboundMessage } from "../channels/channel.js";
 import { type Store, transaction } from "../store.js";
-import { SemanticQueue } from "./queue.js";
+import { DAILY_CALLS, SemanticQueue, type Evidence } from "./queue.js";
 import { eligibleEvidence, extractMemory, safeMemoryText } from "./extract.js";
 import { Curator, type Owner } from "./curator.js";
 import { Transcript, type MemoryScope } from "./transcript.js";
+import { wordCount } from "./procedure.js";
 
 /** Opens the bounded block of recent turns a switched harness receives once. */
 export const CONTINUITY_INTRO =
@@ -36,6 +37,13 @@ export class AutomaticMemory {
     InboundMessage,
     { source: number; owner: Owner; recorded: boolean }
   >();
+  /** RAM only: the procedure a batch received, then a one-shot structured
+   * signal for the owner's next review. Never text, arguments or output. */
+  private readonly exposed = new WeakMap<InboundMessage, number>();
+  private readonly uses = new Map<
+    number,
+    { source: number; tools: number; revision: number; chatId: string }
+  >();
 
   constructor(
     private readonly store: Store,
@@ -53,9 +61,41 @@ export class AutomaticMemory {
         bot,
         now,
         classify,
-        (owner, inputs) => this.curator.prepare(owner, inputs),
+        (owner, inputs) => this.review(owner, inputs),
         warn,
       );
+  }
+
+  /** The prompt may be rebuilt while a batch shrinks, so the one-shot use
+   * signal is only peeked here. It is consumed once the review returns
+   * output, whether or not that output parses and applies. */
+  private review(owner: number, inputs: Evidence[]) {
+    const use = this.peekUse(owner);
+    const prepared = this.curator.prepare(owner, inputs, use);
+    return {
+      prompt: prepared.prompt,
+      apply: (output: string) => {
+        if (use && this.uses.get(owner)?.source === use.source)
+          this.uses.delete(owner);
+        return prepared.apply(output);
+      },
+    };
+  }
+
+  private peekUse(owner: number) {
+    const use = this.uses.get(owner);
+    const current = this.store.get<{ revision: number; enabled: number }>(
+      "SELECT revision,enabled FROM memory_owners WHERE id=?",
+      owner,
+    );
+    if (use && current?.enabled === 1 && current.revision === use.revision)
+      return { source: use.source, tools: use.tools };
+  }
+
+  /** /new: the next session starts without a pending use signal. */
+  resetUse(chatId: string) {
+    for (const [owner, use] of this.uses)
+      if (use.chatId === chatId) this.uses.delete(owner);
   }
 
   start() {
@@ -81,7 +121,7 @@ export class AutomaticMemory {
             this.bot,
             this.now,
             classify,
-            (owner, inputs) => this.curator.prepare(owner, inputs),
+            (owner, inputs) => this.review(owner, inputs),
             this.warn,
           )
         : undefined;
@@ -164,10 +204,9 @@ export class AutomaticMemory {
         }
         if (!input.hasBlockquote && eligibleEvidence(input.text)) {
           this.curator.enqueue(owner.id, source);
-          if (
-            input.text.trim().length >= 10 &&
-            /\p{L}\s+\p{L}/u.test(input.text)
-          )
+          // Language-neutral: at least two words by Unicode segmentation.
+          const trimmed = input.text.trim();
+          if (Buffer.byteLength(trimmed) >= 10 && wordCount(trimmed) >= 2)
             this.semantic?.enqueue(owner.id, source);
         }
         return { source, owner, recorded: true };
@@ -218,6 +257,10 @@ export class AutomaticMemory {
               .map((m) => m.text)
               .join(" ")
               .slice(0, 8000),
+        {
+          procedures: true,
+          used: (source) => this.exposed.set(batch[0], source),
+        },
       );
     } catch {
       this.warn("Automatic recall unavailable.");
@@ -274,11 +317,31 @@ export class AutomaticMemory {
     }
   }
 
-  reply(batch: InboundMessage[], text: string) {
+  reply(
+    batch: InboundMessage[],
+    text: string,
+    outcome?: { stopReason: string; tools: number; failed: number },
+  ) {
     try {
       const current = this.current(batch);
       if (current && batch.every((input) => this.admitted.get(input)?.recorded))
         this.transcript.append(current.scope, "assistant", text, this.now());
+      const source = this.exposed.get(batch[0]);
+      this.exposed.delete(batch[0]);
+      // Failure, cancellation or a denied/failed tool teaches nothing.
+      if (
+        current &&
+        source !== undefined &&
+        outcome?.stopReason === "end_turn" &&
+        outcome.failed === 0 &&
+        this.curator.markUsed(current.owner.id, source, this.now())
+      )
+        this.uses.set(current.owner.id, {
+          source,
+          tools: Math.min(Math.max(outcome.tools, 0), 100),
+          revision: current.owner.revision,
+          chatId: current.scope.chatId,
+        });
     } catch {
       this.warn("Transcript skipped this reply.");
     }
@@ -326,6 +389,7 @@ export class AutomaticMemory {
           );
           this.store.run("DELETE FROM memory_inbox WHERE owner=?", owner.id);
           this.semantic?.invalidate(owner.id);
+          this.uses.delete(owner.id);
         });
         return option === "off"
           ? "Automatic memory and transcript paused. Existing data kept. Use /forget all to delete it."
@@ -356,6 +420,7 @@ export class AutomaticMemory {
             owner.id,
             query ? owner.revision : undefined,
           );
+          this.uses.delete(owner.id);
           return `Removed ${facts} automatic facts and ${entries} transcript entries.`;
         });
       }
@@ -366,12 +431,21 @@ export class AutomaticMemory {
       this.curator.curate(owner.id);
       return (
         "Automatic memory on. Total Recall keeps up to 2,000 messages for 90 days.\n" +
-        (option === "status" ? USAGE : this.curator.show(owner.id, option))
+        (option === "status"
+          ? USAGE + "\n" + this.reviewStatus()
+          : this.curator.show(owner.id, option))
       );
     } catch {
       this.warn("Memory command failed.");
       return "Could not complete the memory command.";
     }
+  }
+
+  /** Availability and static limits only: the queue is shared by every owner of this bot. */
+  private reviewStatus() {
+    if (!this.semantic?.available)
+      return "Learning review: unavailable (no isolated classifier runner). Only explicit local wording becomes facts; procedures are not learned.";
+    return `Learning review: on, at most ${DAILY_CALLS} calls per 24h for this bot, shared by all its private chats.`;
   }
 
   private search(scope: MemoryScope, arg: string) {

@@ -176,6 +176,7 @@ export async function harness(
     store?: Store;
     clock?: { now: number };
     env?: Record<string, string>;
+    soul?: string;
   } = {},
 ): Promise<Harness> {
   const store = options.store ?? new Store(join(dir, "fio.sqlite"));
@@ -191,6 +192,7 @@ export async function harness(
     store,
     now: () => clock.now,
     env: options.env,
+    soul: options.soul,
     log: { info: line, warn: line, error: line },
   });
   await relay.start();
