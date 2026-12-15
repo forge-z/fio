@@ -12,6 +12,7 @@ import {
   recallQuery,
   subjectTerms,
 } from "./extract.js";
+import type { Turn } from "./episode.js";
 import type { Evidence } from "./queue.js";
 import { MEMORY_LIMIT, PROFILE_LIMIT } from "./files.js";
 import { type MemoryScope, transcriptMatcher } from "./transcript.js";
@@ -368,11 +369,16 @@ export class Curator {
     });
   }
 
-  prepare(owner: number, inputs: Evidence[], use?: Use) {
-    const { prompt, parse } = classification(inputs, this.facts(owner), use);
+  prepare(owner: number, inputs: Evidence[], use?: Use, episode?: Turn[]) {
+    const { prompt, parse } = classification(
+      inputs,
+      this.facts(owner),
+      use,
+      episode,
+    );
     return {
       prompt,
-      apply: (output: string) => {
+      apply: (output: string, episodeCurrent = true) => {
         let chosen: ReturnType<typeof parse>;
         try {
           chosen = parse(output);
@@ -385,10 +391,24 @@ export class Curator {
           const choice = chosen.get(row.id);
           if (!choice) continue;
           const { kind, replaces } = choice;
+          // Validate against the original prompt, then skip stale dependencies.
+          if (
+            !episodeCurrent &&
+            episode?.some(({ id }) => id === row.id || id === replaces)
+          )
+            continue;
           const local = localFact(row.text);
           if (choice.procedure) {
             // One writer per source: a local fact already owns this evidence.
-            if (!local && this.learn(owner, row, choice.procedure, replaces))
+            if (
+              !local &&
+              this.learn(
+                owner,
+                choice.assembled ? { id: row.id, text: choice.assembled } : row,
+                choice.procedure,
+                replaces,
+              )
+            )
               learned.add(row.id);
             continue;
           }
@@ -697,9 +717,29 @@ export class Curator {
     });
   }
 
-  /** The single procedure whose whole trigger appears in the request, if it
-   * is unambiguous. Local lexical lookup only, not semantic retrieval. */
-  private match(owner: number, before: number, query: string) {
+  // Only trigger names leave the catalog for selection. Resolve the body
+  // against the active source again after the asynchronous call.
+  candidates(owner: number, before: number, query: string) {
+    const projects = projectNames(query);
+    return this.procedures(owner).flatMap((f) => {
+      if (!f.spans || f.source >= before || !eligibleEvidence(f.text))
+        return [];
+      const names = projectNames(f.text);
+      if (
+        names.length &&
+        (projects.length !== 1 || names.some((p) => p !== projects[0]))
+      )
+        return [];
+      return [{ id: f.source, trigger: f.text.slice(...f.spans.trigger) }];
+    });
+  }
+
+  private match(
+    owner: number,
+    before: number,
+    query: string,
+    selected?: number,
+  ) {
     const asked = new Set(lookupTerms(query));
     let best: { source: number; body: ReturnType<typeof procedureBody> }[] = [];
     let size = 0;
@@ -707,7 +747,12 @@ export class Curator {
       if (!fact.spans || fact.source >= before || !eligibleEvidence(fact.text))
         continue;
       const terms = lookupTerms(fact.text.slice(...fact.spans.trigger));
-      if (!terms.length || !terms.every((term) => asked.has(term))) continue;
+      if (
+        selected !== undefined
+          ? fact.source !== selected
+          : !terms.length || !terms.every((term) => asked.has(term))
+      )
+        continue;
       const found = {
         source: fact.source,
         body: procedureBody(fact.text, fact.spans),
@@ -724,7 +769,11 @@ export class Curator {
     owner: number,
     before: number,
     query: string,
-    options: { procedures?: boolean; used?: (source: number) => void } = {},
+    options: {
+      selected?: number;
+      procedures?: boolean;
+      used?: (source: number) => void;
+    } = {},
   ) {
     const facts = this.facts(owner).filter(
       (f) =>
@@ -739,7 +788,7 @@ export class Curator {
     if (!query) return rules;
     let procedure = "";
     const found = options.procedures
-      ? this.match(owner, before, query)
+      ? this.match(owner, before, query, options.selected)
       : undefined;
     if (found) {
       const body = JSON.stringify({ id: "P" + found.source, ...found.body });

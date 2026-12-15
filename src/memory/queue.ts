@@ -27,7 +27,8 @@ export class SemanticQueue {
     private readonly prepare: (
       owner: number,
       inputs: Evidence[],
-    ) => { prompt: string; apply: (output: string) => boolean | void },
+    ) =>
+      { prompt: string; apply: (output: string) => boolean | void } | undefined,
     private readonly warn: (line: string) => void,
   ) {
     store.db.exec(`
@@ -183,7 +184,7 @@ export class SemanticQueue {
         first.owner,
         inputs.map(({ id, text }) => ({ id, text })),
       );
-      if (Buffer.byteLength(prepared.prompt) <= 8_000) break;
+      if (!prepared || Buffer.byteLength(prepared.prompt) <= 8_000) break;
       prepared = undefined;
       if (inputs.length > 1) inputs.pop();
       else {
@@ -191,9 +192,10 @@ export class SemanticQueue {
         inputs.pop();
       }
     }
-    if (!prepared || !inputs.length) return;
     for (const { id } of inputs)
       this.store.run("DELETE FROM semantic_inbox WHERE id=?", id);
+    // Preparation can discard every remaining input, even after shrinking.
+    if (!prepared) return;
     // Reserve before dispatch. A crash or failure still counts and is never retried.
     this.store.run("INSERT INTO semantic_calls VALUES(?,?)", this.bot, now);
     this.lastOwner = first.owner;
