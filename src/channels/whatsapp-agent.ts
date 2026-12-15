@@ -15,6 +15,7 @@ import {
   type InboundMessage,
   type Logger,
   type OutboundMedia,
+  type WhatsAppFormat,
 } from "./channel.js";
 import {
   AgentApi,
@@ -291,7 +292,8 @@ export class WhatsAppAgentGateway implements Channel {
       replyTo?: string;
       scheduled?: boolean;
       literal?: boolean;
-      waFormat?: "markdown" | "approval";
+      waFormat?: WhatsAppFormat;
+      active?: () => boolean;
     },
   ): Promise<ChannelSendResult> {
     const to = this.recipient(chatId);
@@ -303,9 +305,10 @@ export class WhatsAppAgentGateway implements Channel {
         ? undefined
         : "markdown"
       : context?.waFormat;
-    const parts = format
-      ? splitWhatsApp(body, AGENT_TEXT_LIMIT, format === "approval")
-      : splitAgentText(body);
+    const parts =
+      format && format !== "plain"
+        ? splitWhatsApp(body, AGENT_TEXT_LIMIT, format === "approval")
+        : splitAgentText(body);
     for (let index = 0; index < parts.length; index++) {
       try {
         const sent = await this.deliver(
@@ -314,10 +317,17 @@ export class WhatsAppAgentGateway implements Channel {
             type: "text",
             text: { body: parts[index] },
           },
-          context?.scheduled,
+          {
+            scheduled: context?.scheduled,
+            active: context?.active,
+            // Agent blocks include plain previews as well as formatted text.
+            agentBlock: context?.waFormat !== undefined,
+          },
         );
         first ??= sent.id;
       } catch (error) {
+        if (index > 0 && context?.active && error instanceof ChannelNotSent)
+          throw new Error("part of the reply was sent before cancellation");
         throw this.sendFailure(error, index > 0);
       }
     }
@@ -707,17 +717,28 @@ export class WhatsAppAgentGateway implements Channel {
       this.seen.delete(this.seen.keys().next().value!);
   }
 
-  private async deliver(payload: Record<string, unknown>, scheduled = false) {
+  private async deliver(
+    payload: Record<string, unknown>,
+    context?: {
+      scheduled?: boolean;
+      agentBlock?: boolean;
+      active?: () => boolean;
+    },
+  ) {
     if (this.sendPausedUntil > this.now()) throw new ChannelOffline();
     return this.withRetry(
       "send",
       () => {
         // Recheck after pacing/backoff, including every part of a long result.
-        if (scheduled && !this.isPrivateOwner(String(payload.to)))
+        if (context?.active && !context.active())
+          throw new ChannelNotSent("No longer active");
+        if (context?.scheduled && !this.isPrivateOwner(String(payload.to)))
           throw new ChannelNotSent("Schedule owner unavailable.");
         return this.api.sendMessage(payload);
       },
-      !scheduled && this.options.config.retryAmbiguousSends,
+      !context?.scheduled &&
+        !context?.agentBlock &&
+        this.options.config.retryAmbiguousSends,
     );
   }
 

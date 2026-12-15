@@ -2,6 +2,12 @@
 
 Create a dedicated bot with Telegram's BotFather. In [setup](../README.md#get-your-first-reply), use the bot token and a comma-separated list of **user IDs**, not usernames or group IDs. Start with just your own ID. The wizard requires an ID for a new Telegram gateway. If you manage YAML directly, an empty `allowed_user_ids` refuses everyone. In that case, message the running bot privately and inspect the rejected sender in your private logs. Verify the ID before adding it.
 
+## Replies during tool use
+
+When the agent starts a tool, Fio sends the user-facing text it has written so far as one formatted message in the same chat or topic. You can read it while the tool runs, before any approval request. The final message contains only the remaining text. If there is none, a successful turn ends quietly.
+
+This works with `progress_messages` off. That setting controls extra tool-title previews. Fio does not send thoughts, tool inputs or tool results as progress. `/stop` drops unsent progress. A message already in transit may still arrive.
+
 ## Private chat commands
 
 | Send                                                                              | Result                                                                                |

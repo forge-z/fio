@@ -23,6 +23,7 @@ import {
   type InboundMessage,
   type InlineKeyboard,
   type Logger,
+  type WhatsAppFormat,
 } from "./channels/channel.js";
 import {
   cronMenu,
@@ -173,8 +174,16 @@ interface PendingApproval {
   buttons: Map<string, string>;
   /** The private Telegram card the buttons belong to. */
   cardId?: string;
+  outboxId?: number;
+  delivered: boolean;
   expiresAt: number;
   answer(outcome: acp.RequestPermissionOutcome): void;
+}
+
+interface InteractiveDelivery {
+  literal?: boolean;
+  active(): boolean;
+  done(id: number, sent: boolean): void;
 }
 
 const APPROVAL_BUTTON = /^a[0-9a-f]{32}$/;
@@ -207,10 +216,12 @@ interface ChatState {
   turn?: {
     sessionId: string;
     stopped: boolean;
+    finished: boolean;
+    deliveries: Promise<unknown>;
+    pendingRows: Set<number>;
     notice?: { id: string; controller: AbortController };
   };
   approval?: PendingApproval;
-  approvals: Promise<unknown>;
   handoff: boolean;
   forceRotate: boolean;
   effortWarning?: string;
@@ -281,6 +292,7 @@ export class Relay {
   private waHarnessConfirm?: WhatsAppHarnessConfirm;
   private waHarnessConfirmGen = 0;
   private flushing?: Promise<void>;
+  private readonly deliveries = new Map<number, InteractiveDelivery>();
   private scheduleWorker?: Promise<void>;
   private releaseScheduler?: () => void;
   private taskAbort?: AbortController;
@@ -671,6 +683,7 @@ export class Relay {
     clearInterval(this.cleanupTimer);
     for (const chat of this.chats.values()) {
       chat.files?.tool.end();
+      this.withdrawProgress(chat);
       chat.turn?.notice?.controller.abort();
       chat.stopTyping?.();
       this.revokeScheduleGrant(chat);
@@ -1203,6 +1216,12 @@ export class Relay {
         chat.approval.actors.includes(message.senderId) &&
         parseNumberedReply(answer?.[2] ?? text, chat.approval.options.length);
       if (choice) {
+        if (!chat.approval.delivered || chat.approval.expiresAt <= now) {
+          replyToSender(
+            "That reply was ignored. The request had not arrived or had expired.",
+          );
+          return;
+        }
         const option = chat.approval.options[choice - 1]!;
         this.store.resolveApproval(
           chat.approval.id,
@@ -1251,6 +1270,7 @@ export class Relay {
           this.channel,
           this.log,
           this.isTelegram || this.isWhatsApp ? this.allowedSchedule : undefined,
+          this.deliveries,
         );
         if (result.offline && !this.stopped) {
           clearTimeout(this.retryTimer);
@@ -1281,7 +1301,6 @@ export class Relay {
         queue: [],
         chain: Promise.resolve(),
         draining: false,
-        approvals: Promise.resolve(),
         handoff: false,
         forceRotate: false,
         lastTyping: 0,
@@ -1372,9 +1391,10 @@ export class Relay {
     text: string,
     replyTo?: string,
     senders = chat.batchSenders,
-    waFormat?: "markdown" | "approval",
+    waFormat?: WhatsAppFormat,
+    delivery?: InteractiveDelivery,
   ) {
-    this.store.enqueue(
+    const id = this.store.enqueue(
       this.bot.name,
       chat.chatId,
       text,
@@ -1386,7 +1406,9 @@ export class Relay {
       chat.threadId,
       this.isWhatsApp ? waFormat : undefined,
     );
-    void this.flush();
+    if (delivery) this.deliveries.set(id, delivery);
+    if (!this.stopped) void this.flush();
+    return id;
   }
 
   private async click(chat: ChatState, messageId: string, token: string) {
@@ -2265,17 +2287,10 @@ export class Relay {
         chat.files?.tool.end();
         chat.queue.length = 0;
         chat.stopTyping?.();
-        if (chat.approval) {
-          this.store.resolveApproval(
-            chat.approval.id,
-            "cancelled",
-            null,
-            this.now(),
-          );
-          chat.approval.answer({ outcome: "cancelled" });
-        }
+        this.cancelApproval(chat);
         if (chat.turn) {
           chat.turn.stopped = true;
+          this.withdrawProgress(chat);
           chat.turn.notice?.controller.abort();
           this.revokeScheduleGrant(chat);
           await chat.agent?.cancel(chat.turn.sessionId);
@@ -2765,6 +2780,52 @@ export class Relay {
     pulse();
   }
 
+  // Withdraw only pending rows. An in-flight send must keep its real outcome.
+  private withdraw(id: number) {
+    withdrawPending(this.store, this.deliveries, id, this.now());
+  }
+
+  private withdrawProgress(chat: ChatState) {
+    if (!chat.turn) return;
+    for (const id of chat.turn.pendingRows) this.withdraw(id);
+  }
+
+  // The outbox owns retries and multipart outcomes. Never put a block back
+  // into the reply, even if the transport could only confirm part of it.
+  private async sendBlock(chat: ChatState, text: string, format?: "markdown") {
+    const turn = chat.turn;
+    const senders = chat.batchSenders;
+    const id = this.say(chat, text, undefined, senders, format ?? "plain", {
+      // The completed final is queued after chat.turn is cleared and survives shutdown.
+      active: () => !turn || (!this.stopped && !turn.stopped),
+      done: (id, sent) => {
+        turn?.pendingRows.delete(id);
+        if (!sent && !this.stopped)
+          this.say(
+            chat,
+            "A message may not have been delivered in full. It won't be resent automatically.",
+            undefined,
+            senders,
+          );
+      },
+    });
+    if (this.deliveries.has(id)) turn?.pendingRows.add(id);
+    await this.flushing;
+  }
+
+  // Telegram cards bypass the outbox. Sequence them with complete text blocks
+  // without making the ACP notification handler wait on network I/O.
+  private progress(chat: ChatState, text: string, format?: "markdown") {
+    const turn = chat.turn;
+    if (!turn) return;
+    turn.deliveries = turn.deliveries
+      .then(() => {
+        if (this.stopped || turn.stopped || chat.turn !== turn) return;
+        return this.sendBlock(chat, text, format);
+      })
+      .catch(() => this.log.error("Progress delivery failed."));
+  }
+
   private async turn(chat: ChatState, batch: InboundMessage[]) {
     const started = this.now();
     const clock = Date.now();
@@ -2774,6 +2835,13 @@ export class Relay {
     if (this.channel.id === "telegram") this.startTelegramTyping(chat);
     else this.typing(chat);
     let prompt: acp.ContentBlock[] = [];
+    // Keep the ACP aggregate for telemetry. Rebuild recall only if a chunk
+    // was hidden, preserving the original whitespace around tool boundaries.
+    const interactive = this.isTelegram || this.isWhatsApp;
+    let pending = "";
+    const visibleBlocks: string[] = [];
+    let filtered = false;
+    let hasProgress = false;
     let sessionId: string | undefined;
     let result: PromptResult | undefined;
     let failure: unknown;
@@ -2792,7 +2860,13 @@ export class Relay {
         handoff,
         since === undefined ? "" : this.automatic.continuity(batch, since),
       );
-      chat.turn = { sessionId, stopped: false };
+      chat.turn = {
+        sessionId,
+        stopped: false,
+        finished: false,
+        deliveries: Promise.resolve(),
+        pendingRows: new Set(),
+      };
       if (
         chat.scheduleKey &&
         !this.stopped &&
@@ -2853,10 +2927,37 @@ export class Relay {
       const active = chat.turn;
       result = await agent.prompt(sessionId, prompt, (update) => {
         if (
+          this.stopped ||
+          active.stopped ||
+          active.finished ||
+          chat.turn !== active ||
+          chat.agent !== agent
+        )
+          return;
+        if (
+          interactive &&
+          update.sessionUpdate === "agent_message_chunk" &&
+          update.content.type === "text"
+        ) {
+          const audience = update.content.annotations?.audience;
+          if (!audience || audience.includes("user"))
+            pending += update.content.text;
+          else filtered = true;
+        }
+        if (update.sessionUpdate === "tool_call") {
+          if (pending) visibleBlocks.push(pending);
+          const block = pending.trim();
+          pending = "";
+          if (block) {
+            hasProgress = true;
+            this.progress(chat, block, "markdown");
+          }
+          if (this.bot.progressMessages && update.title)
+            this.progress(chat, `… ${update.title}`);
+        }
+        if (
           update.sessionUpdate === "compaction_update" &&
-          this.channel.showCompaction &&
-          !active.stopped &&
-          !this.stopped
+          this.channel.showCompaction
         ) {
           if (update.status === "in_progress" && !active.notice) {
             const controller = new AbortController();
@@ -2870,23 +2971,31 @@ export class Relay {
           )
             active.notice.controller.abort();
         }
-        if (this.channel.id !== "telegram" && !chat.turn?.stopped)
-          this.typing(chat);
-        if (
-          this.bot.progressMessages &&
-          update.sessionUpdate === "tool_call" &&
-          update.title
-        )
-          this.say(chat, `… ${update.title}`);
+        if (this.channel.id !== "telegram") this.typing(chat);
       });
       this.store.countTurn(row.id, this.now(), result.context);
     } catch (error) {
-      failure = error;
+      // A prompt error can echo tool arguments or credentials.
+      failure =
+        interactive && sessionId && !(error instanceof AgentExited)
+          ? new Error("Agent prompt failed.")
+          : error;
     } finally {
       chat.turn?.notice?.controller.abort();
       chat.files?.tool.end();
       chat.stopTyping?.();
       this.revokeScheduleGrant(chat);
+    }
+    const completedBeforeShutdown = interactive && !this.stopped;
+    const durationMs = Date.now() - clock;
+    if (chat.turn) {
+      chat.turn.finished = true;
+      if (result?.stopReason === "cancelled") {
+        chat.turn.stopped = true;
+        this.withdrawProgress(chat);
+      }
+      this.cancelApproval(chat);
+      await chat.turn.deliveries;
     }
     const stopped = chat.turn?.stopped ?? false;
     chat.turn = undefined;
@@ -2900,7 +3009,7 @@ export class Relay {
       sessionId,
       kind: "turn",
       startedAt: started,
-      durationMs: Date.now() - clock,
+      durationMs,
       promptChars,
       replyChars: result?.text.length ?? 0,
       ...turnMetrics(result),
@@ -2926,25 +3035,55 @@ export class Relay {
       this.say(chat, message, replyTo);
       return;
     }
-    if (!result || stopped || result.stopReason === "cancelled") return;
-    let reply = result.text.trim();
-    if (result.stopReason !== "end_turn")
-      reply = `${reply}${reply ? "\n\n" : ""}(The agent stopped: ${result.stopReason}.)`;
-    reply ||= "(The agent finished without a reply.)";
-    this.automatic.reply(batch, reply);
-    this.say(chat, reply, replyTo, undefined, "markdown");
+    if (!result || stopped) return;
+    const finish = (text: string) => {
+      const reply = text.trim();
+      if (result.stopReason === "end_turn") return reply;
+      return `${reply}${reply ? "\n\n" : ""}(The agent stopped: ${result.stopReason}.)`;
+    };
+    // Shutdown can interrupt progress pacing after ACP already finished.
+    // Persist only the remaining answer; do not restart the stopped channel.
+    if (this.stopped) {
+      const final = completedBeforeShutdown ? finish(pending) : "";
+      if (final) this.say(chat, final, replyTo, undefined, "markdown");
+      return;
+    }
+    const empty = "(The agent finished without a reply.)";
+    const transcript = filtered
+      ? [...visibleBlocks, pending].reduce(
+          (text, block) =>
+            /\S$/.test(text) && /^\S/.test(block)
+              ? text + "\n\n" + block
+              : text + block,
+          "",
+        )
+      : result.text;
+    this.automatic.reply(batch, finish(transcript) || empty);
+    const reply = finish(interactive ? pending : result.text);
+    if (!hasProgress)
+      this.say(chat, reply || empty, replyTo, undefined, "markdown");
+    else if (reply) await this.sendBlock(chat, reply, "markdown");
+  }
+
+  private cancelApproval(chat: ChatState) {
+    if (!chat.approval) return;
+    this.store.resolveApproval(chat.approval.id, "cancelled", null, this.now());
+    chat.approval.answer({ outcome: "cancelled" });
   }
 
   private permission(
     chat: ChatState,
     request: acp.RequestPermissionRequest,
   ): Promise<acp.RequestPermissionResponse> {
-    if (chat.handoff || this.stopped)
+    const turn = chat.turn;
+    if (chat.handoff || !turn || request.sessionId !== turn.sessionId)
       return Promise.resolve(denyPermission(request));
-    const reject = rejectionOption(request);
-    // One approval on screen at a time; a second request waits for the first.
-    const next = chat.approvals.then(() => this.ask(chat, request, reject));
-    chat.approvals = next.catch(() => undefined);
+    const next = turn.deliveries.then(() => {
+      if (this.stopped || turn.stopped || turn.finished || chat.turn !== turn)
+        return denyPermission(request);
+      return this.ask(chat, request, rejectionOption(request));
+    });
+    turn.deliveries = next.catch(() => undefined);
     return next;
   }
 
@@ -2994,20 +3133,21 @@ export class Relay {
           reject?.optionId ?? null,
           this.now(),
         );
-        this.say(
-          chat,
-          `The approval timed out; ${reject ? "rejected" : "cancelled"}.`,
-        );
         answer(
           reject
             ? { outcome: "selected", optionId: reject.optionId }
             : { outcome: "cancelled" },
+        );
+        this.say(
+          chat,
+          `The approval timed out; ${reject ? "rejected" : "cancelled"}.`,
         );
       }, this.bot.approvals.timeoutMinutes * 60_000);
       const answer = (outcome: acp.RequestPermissionOutcome) => {
         clearTimeout(timer);
         buttons.clear();
         if (chat.approval === approval) chat.approval = undefined;
+        if (approval.outboxId) this.withdraw(approval.outboxId);
         if (approval.cardId) {
           const choice =
             outcome.outcome === "selected" &&
@@ -3024,6 +3164,7 @@ export class Relay {
         resolve({ outcome });
       };
       const approval: PendingApproval = {
+        delivered: false,
         code,
         id,
         options: request.options,
@@ -3047,10 +3188,11 @@ export class Relay {
     text: string,
     rows: InlineKeyboard,
   ) {
+    const privateTelegram = this.isTelegram && !chat.chatId.startsWith("-");
     if (
-      this.isTelegram &&
+      privateTelegram &&
       this.channel.showMenu &&
-      !chat.chatId.startsWith("-")
+      !chat.turn?.pendingRows.size
     ) {
       try {
         const id = await this.channel.showMenu(
@@ -3060,7 +3202,10 @@ export class Relay {
           undefined,
           chat.threadId,
         );
-        if (approval.buttons.size) approval.cardId = id;
+        if (approval.buttons.size) {
+          approval.cardId = id;
+          approval.delivered = true;
+        }
         // Answered while the card was on its way.
         else await this.channel.showMenu(chat.chatId, text, [], id);
         return;
@@ -3069,7 +3214,23 @@ export class Relay {
       }
     }
     if (chat.approval === approval)
-      this.say(chat, text, undefined, undefined, "approval");
+      approval.outboxId = this.say(
+        chat,
+        text,
+        undefined,
+        undefined,
+        "approval",
+        {
+          literal: privateTelegram,
+          active: () =>
+            !this.stopped &&
+            chat.approval === approval &&
+            this.now() < approval.expiresAt,
+          done: (_, sent) => {
+            approval.delivered = sent;
+          },
+        },
+      );
   }
 
   /** One button press. Bound to its card, chat, topic, senders and expiry. */
@@ -3089,10 +3250,7 @@ export class Relay {
       return;
     }
     if (approval.expiresAt <= this.now()) {
-      this.say(
-        chat,
-        "This approval button expired. Reply with the option number, or /stop.",
-      );
+      this.say(chat, "This approval button expired. Use /stop to cancel.");
       return;
     }
     approval.buttons.clear();
@@ -3264,12 +3422,6 @@ function legacyChannel(chatId: string) {
   if (/^-?[1-9]\d*$/.test(chatId)) return "telegram";
 }
 
-/**
- * Sends a bot's pending outbox rows in order. Same state machine as pi-bot's
- * delivery flush: pending is claimed as sending; ChannelOffline puts the row
- * back and stops the flush; ChannelNotSent fails it; any other error after
- * the send started is uncertain and never resent automatically.
- */
 // Colons are forbidden in configured bot names. Keep legacy Telegram rows
 // intact and scope WhatsApp jobs and deliveries to the paired agent key.
 function scheduleNamespace(bot: string, channel: Channel) {
@@ -3277,19 +3429,39 @@ function scheduleNamespace(bot: string, channel: Channel) {
     ? `wa:${channel.whatsappScope}:${bot}`
     : bot;
 }
+
+function withdrawPending(
+  store: Store,
+  deliveries: Map<number, InteractiveDelivery>,
+  id: number,
+  now: number,
+) {
+  const { changes } = store.run(
+    "UPDATE outbox SET state='failed', result='No longer active', updated_at=? WHERE id=? AND state='pending'",
+    now,
+    id,
+  );
+  if (changes) deliveries.delete(id);
+}
+
+/**
+ * Sends pending rows in order. Only ChannelOffline allows a retry.
+ * Interactive deliveries stay tracked until withdrawal or a terminal result.
+ */
 export async function flushOutbox(
   store: Store,
   bot: string,
   channel: Channel,
   log: Logger,
   allowed?: (id: string) => boolean,
+  deliveries = new Map<number, InteractiveDelivery>(),
 ) {
   const rows = store.all<{
     id: number;
     chat_id: string;
     text: string;
     reply_to: string | null;
-    wa_format: "markdown" | "approval" | null;
+    wa_format: WhatsAppFormat | null;
     schedule_id: number | null;
     agent_run_id: number | null;
     bot: string;
@@ -3314,12 +3486,18 @@ export async function flushOutbox(
           ? "telegram"
           : (row.channel ?? legacyChannel(row.chat_id));
     if (origin !== channel.id) continue;
+    const delivery = deliveries.get(row.id);
+    if (delivery && !delivery.active()) {
+      withdrawPending(store, deliveries, row.id, Date.now());
+      continue;
+    }
     const claimed = store.run(
       "UPDATE outbox SET state='sending', attempts=attempts+1, updated_at=? WHERE id=? AND state='pending'",
       Date.now(),
       row.id,
     ).changes;
     if (!claimed) continue;
+    let delivered = false;
     try {
       // A group ID cannot identify the users who triggered a reply.
       // Legacy group rows have no sender evidence and must fail closed.
@@ -3337,6 +3515,9 @@ export async function flushOutbox(
       if (!authorized)
         throw new ChannelNotSent("Telegram destination no longer authorized.");
       const sent = await channel.sendText(row.chat_id, row.text, {
+        ...(delivery?.literal && { literal: true }),
+        ...(channel.id === "whatsapp" &&
+          delivery && { active: delivery.active }),
         ...(channel.id === "whatsapp" &&
           row.wa_format && { waFormat: row.wa_format }),
         ...((channel.id === "telegram" || channel.id === "whatsapp") &&
@@ -3356,6 +3537,7 @@ export async function flushOutbox(
         Date.now(),
         row.id,
       );
+      delivered = true;
     } catch (error) {
       if (error instanceof ChannelOffline) {
         store.run(
@@ -3363,6 +3545,9 @@ export async function flushOutbox(
           Date.now(),
           row.id,
         );
+        // Cancellation may have raced a retry while the row was sending.
+        if (delivery && !delivery.active())
+          withdrawPending(store, deliveries, row.id, Date.now());
         return { offline: true };
       }
       const notSent = error instanceof ChannelNotSent;
@@ -3377,6 +3562,10 @@ export async function flushOutbox(
         Date.now(),
         row.id,
       );
+    }
+    if (delivery) {
+      deliveries.delete(row.id);
+      if (delivery.active()) delivery.done(row.id, delivered);
     }
   }
   return { offline: false };

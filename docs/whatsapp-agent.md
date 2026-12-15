@@ -29,7 +29,11 @@ Use plain text in the private owner's chat. Controls require either the paired o
 
 To switch, wait until the bot is idle and send `/harness use <name>` with the listed selector. Review the destination. Send `/harness confirm <code>` within **60 seconds** or `/harness cancel`. An intervening message can invalidate the request. This code is not a tool approval. Check `/harness current` before trying again.
 
-Images, stickers and audio depend on adapter support. Do not rely on video or document input. Keep progress messages off to conserve API calls.
+Images, stickers and audio depend on adapter support. Do not rely on video or document input.
+
+## Replies during tool use
+
+When the agent starts a tool, Fio sends the user-facing text accumulated since the previous tool call. This lets you see progress while the tool runs, before any approval request. Only new text follows at the end of a successful turn. Each message counts toward the send budget. Leave `progress_messages` off to skip additional tool-title previews.
 
 ## Message formatting
 
@@ -41,4 +45,4 @@ Review the entire approval, including any continuation messages. Fio shows the t
 
 `fio check-whatsapp --bot desk` contacts the platform using the configured key. It is **not** an offline validator. A conflict can indicate another poller, not a confirmed login. Setup refuses to replace a WhatsApp token once the bot has history. Create a new bot for a different agent. Do not assume a new key inherits schedules. For rate limits, wait rather than starting a second instance.
 
-A timeout after sending can mean the message already arrived. The default `retry_ambiguous_sends: false` avoids automatic duplicate attempts in that case. Check the conversation before repeating a request with side effects. The [adapter](../src/channels/whatsapp-agent-api.ts) and [mock HTTP tests](../test/whatsapp-agent.test.ts) describe Fio's expected API shape, not a guarantee of live compatibility.
+A timeout after sending can mean the message already arrived. Fio does not retry an uncertain agent reply, progress block or approval, even with `retry_ambiguous_sends` enabled. The default `false` also protects other sends. Check the conversation before repeating a request with side effects. The [adapter](../src/channels/whatsapp-agent-api.ts) and [mock HTTP tests](../test/whatsapp-agent.test.ts) describe Fio's expected API shape, not a guarantee of live compatibility.
