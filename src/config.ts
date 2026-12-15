@@ -45,6 +45,7 @@ export type ChannelConfig =
 
 export type McpServerConfig =
   | McpStdioConfig
+  | McpExecutorConfig
   | {
       name: string;
       type: "http";
@@ -60,6 +61,19 @@ interface McpStdioConfig {
   args: string[];
   /** Values may hold `${VAR}` references, resolved when the session starts. */
   env: Record<string, string>;
+}
+
+export interface McpExecutorConfig {
+  name: string;
+  type: "executor";
+  /** The named sign-in profile this server uses. Never optional. */
+  connection: string;
+  /** Opaque id of the verified login profile; absent until one succeeds. */
+  profile?: string;
+  /** The CLI executable: "executor" on PATH or a private install path. */
+  command: string;
+  /** `<dataDir>/executor-cli/profiles/<bot>/<connection>/<profile|_unsigned>`, derived at parse time. */
+  profileDir: string;
 }
 
 export interface AgentConfig {
@@ -421,7 +435,13 @@ export function validMcpUrl(url: string) {
   );
 }
 
-function mcpServers(value: unknown, path: string, problems: Problems) {
+function mcpServers(
+  value: unknown,
+  path: string,
+  problems: Problems,
+  botName: string,
+  dataDir: string,
+) {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {
     problems.push(`${path} must be a list`);
@@ -485,6 +505,48 @@ function mcpServers(value: unknown, path: string, problems: Problems) {
           else headersEnv[key] = ref;
         }
       return [{ type: "http", name, url, bearerEnv, headersEnv }];
+    }
+    if (item.type === "executor") {
+      checkKeys(
+        item,
+        at,
+        ["name", "type", "connection", "command", "profile"],
+        problems,
+      );
+      const connection = str(item.connection, `${at}.connection`, problems);
+      if (connection && !MCP_NAME.test(connection))
+        problems.push(
+          `${at}.connection must start with a letter or digit, up to 64 letters, digits, dots, underscores or hyphens`,
+        );
+      const profile =
+        item.profile === undefined
+          ? undefined
+          : str(item.profile, `${at}.profile`, problems);
+      if (profile && !MCP_NAME.test(profile))
+        problems.push(
+          `${at}.profile must be an opaque profile id (letters, digits, dots, underscores or hyphens)`,
+        );
+      const command =
+        item.command === undefined
+          ? "executor"
+          : str(item.command, `${at}.command`, problems);
+      return [
+        {
+          type: "executor",
+          name,
+          connection,
+          command,
+          profile,
+          profileDir: join(
+            dataDir,
+            "executor-cli",
+            "profiles",
+            botName,
+            connection,
+            profile ?? "_unsigned",
+          ),
+        },
+      ];
     }
     checkKeys(item, at, ["name", "command", "args", "env"], problems);
     return [
@@ -720,6 +782,8 @@ export function inspectConfig(
         value.mcp_servers,
         `${path}.mcp_servers`,
         problems,
+        name,
+        dataDir,
       ),
       memoryDir: directory("memory_dir", value.memory_dir, defaults.memoryDir),
       session: {
@@ -896,7 +960,7 @@ export function inspectConfig(
         if (server.bearerEnv) checkRef("bearer_env", server.bearerEnv);
         for (const [entry, ref] of Object.values(server.headersEnv).entries())
           checkRef(`headers_env[${entry}]`, ref);
-      } else {
+      } else if (server.type !== "executor") {
         for (const [entry, value] of Object.values(server.env).entries())
           for (const ref of value.matchAll(ENV_REF))
             checkRef(`env[${entry}] reference at offset ${ref.index}`, ref[1]);
@@ -909,9 +973,13 @@ export function inspectConfig(
   );
   if (configFile && databaseFiles.some((file) => overlaps(configFile, file)))
     throw new Error("The config path conflicts with the database.");
-  const privatePaths = ["profiles", "credentials", ".restart", "web.json"].map(
-    (name) => join(canonicalPath(dataDir), name),
-  );
+  const privatePaths = [
+    "profiles",
+    "credentials",
+    ".restart",
+    "web.json",
+    "executor-cli",
+  ].map((name) => join(canonicalPath(dataDir), name));
   if (configFile && privatePaths.some((path) => overlaps(configFile, path)))
     throw new Error("Config path overlaps private Fio storage.");
   const paths = bots.map((bot, index) =>

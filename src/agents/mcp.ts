@@ -20,6 +20,7 @@ import {
 } from "../mcp-oauth.js";
 import type { McpOauthProxy } from "./mcp-proxy.js";
 import { SessionSetupError } from "./options.js";
+import { executorMcpSpec, executorReady } from "../executor-cli.js";
 
 /** A saved MCP credential is missing, unreadable or could not be refreshed. */
 export class McpCredentialError extends SessionSetupError {}
@@ -181,6 +182,7 @@ export function sessionServers(
       throw new SessionSetupError("MCP cannot reference web credentials");
   }
   return servers.map((server): acp.McpServer => {
+    if (server.type === "executor") return executorMcpSpec(server, env);
     if (server.type !== "http") {
       // Check every reference before treating a missing value as recoverable.
       let missing = false;
@@ -300,6 +302,16 @@ export async function runtimeServers(
         }
       }
       signal?.throwIfAborted();
+    }
+    if (server.type === "executor") {
+      try {
+        executorReady(server, env);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!onUnavailable) throw error;
+        onUnavailable(index);
+        continue serverLoop;
+      }
     }
     try {
       const [resolved] = sessionServers([spec], capabilities, scoped);

@@ -13,6 +13,19 @@ import {
   McpOauthError,
   type OauthOptions,
 } from "./mcp-oauth.js";
+import {
+  EXECUTOR_CLOUD_HOST,
+  ExecutorCliError,
+  executable,
+  executorInstallBinary,
+  executorProfileDir,
+  executorSignIn,
+  installExecutorCli,
+  newProfileId,
+  resolveExecutorCommand,
+  signInState,
+  type ExecutorCliOptions,
+} from "./executor-cli.js";
 
 interface Input {
   ask: (label: string, fallback?: string) => Promise<string>;
@@ -29,11 +42,26 @@ const providers = [
     name: "executor-oauth",
   },
   { kind: "custom", label: "Custom URL", name: "" },
+  { kind: "executor-cli", label: "Executor CLI", name: "executor" },
 ] as const;
 
 // A matching name alone could be a user's own server, including legacy env credentials.
 function managed(row: unknown) {
-  if (!isMap(row) || row.get("type") !== "http") return;
+  if (!isMap(row)) return;
+  if (row.get("type") === "executor") {
+    const connection = row.get("connection");
+    if (typeof connection !== "string" || !connection) return;
+    const command = row.get("command");
+    const profile = row.get("profile");
+    return {
+      kind: "executor-cli" as const,
+      connection,
+      command: typeof command === "string" ? command : "executor",
+      profile: typeof profile === "string" ? profile : undefined,
+      ref: undefined as string | undefined,
+    };
+  }
+  if (row.get("type") !== "http") return;
   const bearer = row.get("bearer_env");
   if (typeof bearer === "string" && secretKind(bearer) === "custom")
     return { kind: "custom" as const, ref: bearer };
@@ -96,6 +124,149 @@ async function signIn(io: Input, link: string, options: OauthOptions) {
   }
 }
 
+type MenuEntry = {
+  index: number;
+  name: unknown;
+  info: ReturnType<typeof managed>;
+};
+
+/**
+ * Executor CLI: name the per-bot connection, resolve the binary (PATH, then
+ * the private install, then an optional verified download), then run the
+ * device-code login into a fresh per-attempt profile. `whoami` must report
+ * the explicit cloud host and a scoped grant for exactly this connection —
+ * the YAML row gets the opaque profile id only after that succeeds.
+ */
+async function executorCliEntry(
+  io: Input,
+  servers: YAMLSeq,
+  entries: MenuEntry[],
+  options: OauthOptions & ExecutorCliOptions,
+  botName: string,
+) {
+  const { dataDir } = options;
+  if (!dataDir) {
+    console.log("Executor CLI needs a configured data directory.");
+    return false;
+  }
+  const connection = (
+    await io.ask("Executor connection name (a scoped sign-in for this bot)")
+  ).trim();
+  if (!connection || sectionAction(connection) === "back") return false;
+  if (
+    !MCP_NAME.test(connection) ||
+    RESERVED_MCP_NAMES.includes(connection.toLowerCase()) ||
+    !MCP_NAME.test(`executor-${connection}`)
+  ) {
+    console.log(
+      "Use up to 64 letters, digits, dots, underscores or hyphens. Start with a letter or digit and avoid reserved names, or choose a shorter connection name.",
+    );
+    return false;
+  }
+  const existing = entries.find(
+    (entry) =>
+      entry.info?.kind === "executor-cli" &&
+      entry.info.connection === connection,
+  );
+  const env = options.env ?? process.env;
+  const privateBinary = executorInstallBinary(dataDir);
+  let command =
+    (existing?.info?.kind === "executor-cli" ? existing.info.command : "") ||
+    (resolveExecutorCommand("executor", env.PATH) ? "executor" : "") ||
+    (executable(privateBinary) ? privateBinary : "");
+  if (!command) {
+    const install = (
+      await io.ask(
+        "No Executor CLI found. Download the verified official Linux build into the data directory? (y/n)",
+        "n",
+      )
+    ).trim();
+    if (!/^y(es)?$/i.test(install)) return false;
+    try {
+      command = await installExecutorCli({ ...options, dataDir, env });
+    } catch (error) {
+      console.log(
+        error instanceof ExecutorCliError
+          ? error.message
+          : "The Executor CLI install failed.",
+      );
+      return false;
+    }
+  }
+  const savedId =
+    existing?.info?.kind === "executor-cli" ? existing.info.profile : undefined;
+  const saved =
+    savedId !== undefined &&
+    signInState(
+      executorProfileDir(dataDir, botName, connection, savedId),
+      connection,
+    );
+  let profile = saved ? savedId : undefined;
+  const offer = await io.ask(
+    saved
+      ? `Connection '${connection}' is still signed in. Sign in again to ${EXECUTOR_CLOUD_HOST}? (y/n)`
+      : `Sign in to Executor Cloud (${EXECUTOR_CLOUD_HOST}) now? Approve connection '${connection}' on the device page. (y/n)`,
+    saved ? "n" : "y",
+  );
+  if (/^y(es)?$/i.test(offer.trim())) {
+    for (;;) {
+      // A fresh profile per attempt: a failed or wrong sign-in can never
+      // disturb the credentials this server already uses.
+      const id = newProfileId();
+      const profileDir = executorProfileDir(dataDir, botName, connection, id);
+      const result = executorSignIn(command, profileDir, connection, {
+        ...options,
+        env,
+      });
+      if (result.ok) {
+        profile = id;
+        console.log(
+          `Signed in to ${EXECUTOR_CLOUD_HOST} as connection '${connection}'.`,
+        );
+        break;
+      }
+      console.log(
+        result.reported
+          ? `Sign-in reached ${result.reported} — that does not match connection '${connection}'.`
+          : "Sign-in did not complete.",
+      );
+      const retry = (
+        await io.ask(
+          `Sign in again choosing connection '${connection}'? (y/n)`,
+          "y",
+        )
+      ).trim();
+      if (!/^y(es)?$/i.test(retry)) break;
+    }
+    if (!profile)
+      console.log("The server stays unavailable until this bot signs in here.");
+  } else if (!saved)
+    console.log(
+      "Skipped sign-in. The server stays unavailable until this bot signs in here.",
+    );
+  if (existing) {
+    const row = servers.items[existing.index] as YAMLMap;
+    if (command === "executor") row.delete("command");
+    else row.set("command", command);
+    if (profile) row.set("profile", profile);
+    return true;
+  }
+  const names = new Set(entries.map((entry) => String(entry.name ?? "")));
+  let unique = `executor-${connection}`;
+  for (let suffix = 2; names.has(unique); suffix++)
+    unique = `executor-${connection}-${suffix}`;
+  servers.add(
+    new Document().createNode({
+      name: unique,
+      type: "executor",
+      connection,
+      ...(command === "executor" ? {} : { command }),
+      ...(profile ? { profile } : {}),
+    }),
+  );
+  return true;
+}
+
 export function warnPiHttp(bot: YAMLMap, servers: unknown) {
   warnPiHttpMcp(
     bot.getIn(["agent", "command"]),
@@ -108,7 +279,7 @@ export async function mcpMenu(
   io: Input,
   bot: YAMLMap,
   secrets: Map<string, string>,
-  options: OauthOptions = {},
+  options: OauthOptions & ExecutorCliOptions = {},
   botName = String(bot.get("name") ?? ""),
 ): Promise<"back"> {
   const current = bot.get("mcp_servers");
@@ -170,7 +341,7 @@ export async function mcpMenu(
         continue;
       }
       servers.delete(target.index);
-      if (target.info) draft.delete(target.info.ref);
+      if (target.info?.ref) draft.delete(target.info.ref);
       changed = true;
       continue;
     }
@@ -178,8 +349,8 @@ export async function mcpMenu(
     if (!selected) {
       console.log(
         entries.length
-          ? "Choose 1, 2, 3, 4, r, b or s."
-          : "Choose 1, 2, 3, 4, b or s.",
+          ? "Choose 1, 2, 3, 4, 5, r, b or s."
+          : "Choose 1, 2, 3, 4, 5, b or s.",
       );
       continue;
     }
@@ -188,6 +359,19 @@ export async function mcpMenu(
       continue;
     }
     const { kind, label } = selected;
+    if (kind === "executor-cli") {
+      if (
+        await executorCliEntry(
+          io,
+          servers as YAMLSeq,
+          entries,
+          options,
+          botName,
+        )
+      )
+        changed = true;
+      continue;
+    }
     let name: string = selected.name;
     let url = kind === "composio" ? composioUrl : EXECUTOR_MCP_URL;
     let existing = entries.find((entry) => entry.info?.kind === kind);
@@ -285,7 +469,7 @@ export async function mcpMenu(
           ref,
         );
       else row.delete("bearer_env");
-      if (existing.info) draft.delete(existing.info.ref);
+      if (existing.info?.ref) draft.delete(existing.info.ref);
     } else {
       const names = new Set(entries.map((entry) => entry.name));
       let unique = name;

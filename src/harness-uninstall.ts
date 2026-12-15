@@ -106,6 +106,10 @@ function references(
         (path) => path && within(path),
       );
     }
+    // An Executor CLI server generates its own environment at runtime; only
+    // the configured CLI path can reference the harness root.
+    if ("type" in spec && spec.type === "executor")
+      return usesCommand(spec.command, agentPath);
     let path =
       spec === bot.agent || spec.env.PATH === undefined
         ? agentPath

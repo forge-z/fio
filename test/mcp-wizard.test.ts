@@ -337,7 +337,7 @@ test("explicit remove lists all configured servers and requires confirmation", a
   );
   assert.doesNotMatch(emptyLogs.join("\n"), /r - Remove MCP server/);
   assert.match(emptyLogs.join("\n"), /No MCP servers to remove\./);
-  assert.match(emptyLogs.join("\n"), /Choose 1, 2, 3, 4, b or s\./);
+  assert.match(emptyLogs.join("\n"), /Choose 1, 2, 3, 4, 5, b or s\./);
 
   const { doc, secrets, logs, prompts, fallbacks, run } = fixture(t);
   const before = String(doc);
@@ -345,7 +345,7 @@ test("explicit remove lists all configured servers and requires confirmation", a
   // Even with only custom and legacy servers, r is offered and lists both.
   await run("x", "r", "b", "b");
   assert.match(logs.join("\n"), /r - Remove MCP server/);
-  assert.match(logs.join("\n"), /Choose 1, 2, 3, 4, r, b or s\./);
+  assert.match(logs.join("\n"), /Choose 1, 2, 3, 4, 5, r, b or s\./);
   assert.match(
     logs.join("\n"),
     /Remove MCP server\n1 - executor \(custom\)\n2 - legacy \(custom\)\nb - Back/,
