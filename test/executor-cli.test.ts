@@ -210,7 +210,7 @@ test("Executor CLI provider adds a verified named connection and signs in agains
     const { doc, run, calls } = menu(t);
     const { bin } = fakeExecutor(dir);
     const dataDir = join(dir, "data");
-    await run({ dataDir, env: { PATH: bin } }, "5", "work", "y", "s");
+    await run({ dataDir, env: { PATH: bin } }, "3", "work", "y", "s");
     const [server] = doc.toJS().mcp_servers;
     assert.equal(server.name, "executor-work");
     assert.equal(server.type, "executor");
@@ -263,7 +263,7 @@ test("whoami must prove the exact named connection; all/missing/malformed/mismat
     ] as const) {
       const { doc, logs, run, whoami } = menu(t);
       whoami(body);
-      await run({ dataDir, env: { PATH: bin } }, "5", "work", "y", "n", "s");
+      await run({ dataDir, env: { PATH: bin } }, "3", "work", "y", "n", "s");
       const server = doc.toJS().mcp_servers[0];
       assert.equal(server.type, "executor", label);
       assert.equal(server.profile, undefined, label);
@@ -296,7 +296,7 @@ mcp_servers:
 `,
     );
     whoami({ access: { kind: "connection", name: "other", apps: 1 } });
-    await run({ dataDir, env: { PATH: bin } }, "5", "work", "y", "n", "s");
+    await run({ dataDir, env: { PATH: bin } }, "3", "work", "y", "n", "s");
     const server = doc.toJS().mcp_servers[0];
     assert.equal(server.profile, oldId);
     assert.ok(
@@ -311,11 +311,11 @@ test("the Executor CLI connection is required, validated, name-length checked an
     const { doc, logs, run } = menu(t);
     const { bin } = fakeExecutor(dir);
     const options = { dataDir: join(dir, "data"), env: { PATH: bin } };
-    await run(options, "5", "bad connection", "5", "x".repeat(56), "b");
+    await run(options, "3", "bad connection", "3", "x".repeat(56), "b");
     assert.deepEqual(doc.toJS().mcp_servers, []);
     assert.ok(logs.some((line) => /letters, digits, dots/.test(line)));
     assert.ok(logs.some((line) => /shorter connection/i.test(line)));
-    await run(options, "5", "personal", "n", "5", "work", "n", "s");
+    await run(options, "3", "personal", "n", "3", "work", "n", "s");
     const servers = doc.toJS().mcp_servers;
     assert.deepEqual(
       servers.map((s: { name: string }) => s.name),
@@ -343,7 +343,7 @@ mcp_servers:
 `;
     const { doc, run } = menu(t, yaml);
     // Discard a partially-configured CLI row: nothing is added.
-    await run({ dataDir, env: { PATH: bin } }, "5", "work", "y", "b");
+    await run({ dataDir, env: { PATH: bin } }, "3", "work", "y", "b");
     assert.equal(doc.toJS().mcp_servers.length, 1);
     // Remove OAuth, add CLI, save — then reopen and remove the CLI too.
     await run(
@@ -351,7 +351,7 @@ mcp_servers:
       "r",
       "1",
       "y",
-      "5",
+      "3",
       "work",
       "y",
       "s",
@@ -390,7 +390,7 @@ test("a missing CLI offers the verified private install via system tar, then sav
     const { fetchImpl, requests } = installFakes(VERSION, bytes);
     await run(
       { dataDir, env: { PATH: join(dir, "empty") }, fetchImpl },
-      "5",
+      "3",
       "work",
       "y",
       "n",
@@ -750,11 +750,17 @@ test("a fresh cron resolver reaches the same signed-in profile through the real 
     }
   }));
 
-test("provider numbering preserved: OAuth/API key/manual rows unaffected", async (t) => {
+test("MCP provider shortcuts follow the displayed order", async (t) => {
   const { doc, logs, run } = menu(t);
-  await run({}, "9", "5", "", "b");
+  await run({}, "9", "b");
   assert.ok(logs.some((line) => /Choose 1, 2, 3, 4, 5/.test(line)));
-  assert.ok(logs.some((line) => /Executor CLI/.test(line)));
+  assert.deepEqual(logs.filter((line) => /^\d - /.test(line)).slice(0, 5), [
+    "1 - Composio API key",
+    "2 - Executor API key",
+    "3 - Executor CLI",
+    "4 - Executor custom connection link + OAuth PKCE",
+    "5 - Custom URL",
+  ]);
   assert.deepEqual(doc.toJS().mcp_servers, []);
 });
 
@@ -805,7 +811,7 @@ test("fio setup configures the Executor CLI over a TTY with a synthetic CLI", as
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.stdin.end("2\n2\n1\n4\n5\nwork\ny\ns\ns\ns\ns\n");
+    child.stdin.end("2\n2\n1\n4\n3\nwork\ny\ns\ns\ns\ns\n");
     const status = await new Promise((r) => child.once("exit", r));
     assert.equal(status, 0, stderr + "\n" + stdout);
     const text = readFileSync(file, "utf8");

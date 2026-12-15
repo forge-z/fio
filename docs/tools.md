@@ -6,7 +6,7 @@ Start without integrations. Add one at a time and check the result in a new sess
 
 Model Context Protocol (MCP) servers expose tools to the agent. Open `fio setup` → **Bots**. Choose **New bot** and set its name, harness and gateway, or choose **Edit bot** and select an existing bot. Open **MCP**. For Executor OAuth, choose the connection link option and follow the browser prompts.
 
-To connect a custom server, choose **4 - Custom URL**.
+To connect a custom server, choose **5 - Custom URL**.
 
 1. Give it a short name such as `docs`. Use English letters, digits, dots, underscores or hyphens. Start with a letter or digit.
 2. Enter the trusted final HTTPS endpoint, such as `https://tools.example/mcp`. Use a URL that does not redirect, even to another path on the same host. Leave out credentials, query strings and fragments. The URL is saved in `fio.yaml`.

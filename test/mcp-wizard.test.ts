@@ -115,7 +115,7 @@ test("hidden keys and scoped OAuth coexist with custom and legacy servers", asyn
       "sample-composio",
       "2",
       "sample-executor",
-      "3",
+      "4",
       link,
       "callback",
       "s",
@@ -236,12 +236,12 @@ test("back discards edits and Enter keeps existing credentials", async (t) => {
 
 test("hidden credential prompt does not treat remove as a delete magic word", async (t) => {
   const { doc, secrets, prompts, run } = fixture(t);
-  await run("2", "executor-key", "3", link, "callback", "s");
+  await run("2", "executor-key", "4", link, "callback", "s");
   assert.equal(doc.toJS().mcp_servers.length, 4);
   assert.equal(secrets.size, 2);
   prompts.length = 0;
 
-  await run("2", "remove", "3", "remove", "s");
+  await run("2", "remove", "4", "remove", "s");
   assert.equal(doc.toJS().mcp_servers.length, 4);
   assert.equal(secrets.size, 2);
   assert.ok(
@@ -254,9 +254,9 @@ test("invalid link and unverified callback never stage credentials", async (t) =
   const { doc, secrets, run, requests } = fixture(t);
   const before = String(doc);
   await run(
-    "3",
+    "4",
     "https://bad.example/mcp?token=sample",
-    "3",
+    "4",
     link,
     "wrong",
     "s",
@@ -517,10 +517,10 @@ test("initial Executor OAuth URL prompt is visible without hidden label while ke
     "sample-composio",
     "2",
     "sample-executor",
-    "3",
+    "4",
     link,
     "callback",
-    "3",
+    "4",
     "",
     "s",
   );
@@ -541,7 +541,7 @@ test("initial Executor OAuth URL prompt is visible without hidden label while ke
 });
 
 const endpoint = "https://tools.example:8443/path/mcp";
-const custom = ["4", "docs", endpoint];
+const custom = ["5", "docs", endpoint];
 const token = "synthetic-private-key";
 const caps = { mcpCapabilities: { http: true } };
 
@@ -563,11 +563,11 @@ test("Custom URL discards replacement and confirmed removal of a saved token", a
 for (const [provider, choice, input] of [
   ["Composio", "1", ["new-composio"]],
   ["Executor", "2", ["new-executor"]],
-  ["Executor OAuth", "3", [link, "callback"]],
+  ["Executor OAuth", "4", [link, "callback"]],
 ] as const) {
   test(`${provider} refreshes credentials when a legacy server shares its URL`, async (t) => {
     const { doc, run, secrets, requests } = fixture(t);
-    await run(choice, ...(choice === "3" ? input : ["old-key"]), "s");
+    await run(choice, ...(choice === "4" ? input : ["old-key"]), "s");
     const [oldRef] = secrets.keys();
     const preset = doc.toJS().mcp_servers[2];
     doc.setIn(["mcp_servers", 1, "url"], preset.url);
@@ -581,7 +581,7 @@ for (const [provider, choice, input] of [
     assert.equal(secrets.has(oldRef), false);
     const ref =
       servers[2].bearer_env ?? servers[2].headers_env["x-consumer-api-key"];
-    if (choice === "3")
+    if (choice === "4")
       assert.equal(JSON.parse(secrets.get(ref)!).executorUrl, link);
     else assert.equal(secrets.get(ref), input[0]);
   });
@@ -590,9 +590,9 @@ for (const [provider, choice, input] of [
 test("Custom URL saves multiple servers alongside Executor OAuth and edits by name", async (t) => {
   const { doc, run, secrets, logs, reads } = fixture(t);
   const original = doc.toJS().mcp_servers;
-  const publicServer = ["4", "public", endpoint + "2", ""];
-  await run("3", link, "callback", ...custom, token, ...publicServer, "s");
-  assert.match(logs.join("\n"), /4 - Custom URL/);
+  const publicServer = ["5", "public", endpoint + "2", ""];
+  await run("4", link, "callback", ...custom, token, ...publicServer, "s");
+  assert.match(logs.join("\n"), /5 - Custom URL/);
   const saved = doc.toJS().mcp_servers;
   assert.deepEqual(saved.slice(0, 2), original);
   assert.equal(saved[2].url, EXECUTOR_MCP_URL);
@@ -613,7 +613,7 @@ test("Custom URL saves multiple servers alongside Executor OAuth and edits by na
   await run(...custom, "replacement-token", "s");
   assert.notEqual(doc.toJS().mcp_servers[3].bearer_env, saved[3].bearer_env);
   assert.equal(secrets.has(saved[3].bearer_env), false);
-  await run("4", "docs", endpoint + "/new", "", "s");
+  await run("5", "docs", endpoint + "/new", "", "s");
   assert.deepEqual(doc.toJS().mcp_servers[3], {
     name: "docs",
     type: "http",
@@ -643,7 +643,7 @@ test("Custom URL rejects invalid input, protects legacy rows and discards cancel
     "legacy",
     "executor",
   ])
-    await run("4", name, "s");
+    await run("5", name, "s");
   for (const url of [
     "b",
     "",
@@ -654,7 +654,7 @@ test("Custom URL rejects invalid input, protects legacy rows and discards cancel
     endpoint + "/sk-123456789",
     "https://legacy.example/mcp",
   ])
-    await run("4", "docs", url, "s");
+    await run("5", "docs", url, "s");
   for (const key of [
     "b",
     "invalid private",
@@ -674,9 +674,9 @@ test("Custom URL prevents duplicate endpoints in either order with presets", asy
   for (const [choice, url, credentials] of [
     ["1", "https://connect.composio.dev/mcp", [token]],
     ["2", EXECUTOR_MCP_URL, [token]],
-    ["3", EXECUTOR_MCP_URL, [link, "callback"]],
+    ["4", EXECUTOR_MCP_URL, [link, "callback"]],
   ] as const) {
-    const add = ["4", "docs", url.replace(/\/mcp$/, ":443/mcp")];
+    const add = ["5", "docs", url.replace(/\/mcp$/, ":443/mcp")];
     await run(...add, token, choice, "s");
     assert.equal(requests.length, 0);
     assert.equal(doc.toJS().mcp_servers.length, 3);
@@ -688,9 +688,9 @@ test("Custom URL prevents duplicate endpoints in either order with presets", asy
     assert.equal(secrets.size, 0);
   }
   const alias = endpoint.replace("tools", "TOOLS");
-  await run(...custom, "", "4", "alias", alias, "s");
+  await run(...custom, "", "5", "alias", alias, "s");
   assert.equal(doc.toJS().mcp_servers.length, 3);
-  await run("4", "docs", "https://legacy.example/mcp", "s");
+  await run("5", "docs", "https://legacy.example/mcp", "s");
   assert.equal(doc.toJS().mcp_servers[2].url, endpoint);
 });
 
@@ -863,6 +863,6 @@ test("Custom URL lists and calls a tool over real loopback with the saved Bearer
 
 test("Custom URL preserves distinct paths with a trailing slash", async (t) => {
   const { doc, run } = fixture(t);
-  await run(...custom, "", "4", "other", endpoint + "/", "", "s");
+  await run(...custom, "", "5", "other", endpoint + "/", "", "s");
   assert.equal(doc.toJS().mcp_servers[3]?.url, endpoint + "/");
 });
