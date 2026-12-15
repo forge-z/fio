@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { AgentExited, AgentTimeout } from "./errors.js";
+import { McpOauthProxy } from "./mcp-proxy.js";
 import { applyChoices, SessionSetupError, type Choices } from "./options.js";
 import type { Logger } from "../channels/channel.js";
 
@@ -56,6 +57,7 @@ interface Collector {
 const FIO_VERSION = "0.1.0";
 
 export class AcpAgent {
+  readonly mcpProxy = new McpOauthProxy();
   info?: { name: string; version: string };
   capabilities: acp.AgentCapabilities = {};
   /** Resolves with a short reason once the process is gone. */
@@ -76,6 +78,7 @@ export class AcpAgent {
     this.exited = new Promise((resolve) => {
       const done = (reason: string) => {
         if (this.exitReason) return;
+        this.mcpProxy.close();
         this.exitReason = reason;
         resolve(reason);
       };
@@ -102,6 +105,14 @@ export class AcpAgent {
           Readable.toWeb(this.child.stdout!) as ReadableStream<Uint8Array>,
         ),
       );
+    // The ACP stream can close while the child is still running.
+    this.connection.signal.addEventListener(
+      "abort",
+      () => this.mcpProxy.close(),
+      {
+        once: true,
+      },
+    );
     // A write to a dead pipe must not crash fio.
     this.child.stdin!.on("error", () => {});
   }
@@ -193,7 +204,11 @@ export class AcpAgent {
 
   private hasMcpSecrets = false;
 
-  private async openSession<T>(servers: acp.McpServer[], request: Promise<T>) {
+  private async openSession<T>(
+    servers: acp.McpServer[],
+    request: Promise<T>,
+    signal?: AbortSignal,
+  ) {
     // An adapter may echo the entire request in its diagnostics.
     this.hasMcpSecrets ||= servers.some(
       (server) =>
@@ -205,8 +220,16 @@ export class AcpAgent {
           : "env" in server && server.env.length > 0),
     );
     try {
-      return await this.guard(request, this.options.sessionTimeoutMs);
+      return await this.guard(request, this.options.sessionTimeoutMs, signal);
     } catch (error) {
+      // The guard only stops waiting. Disconnect to reject the outstanding
+      // RPC and prevent a late open from racing a retry in the same process.
+      if (signal && (signal.aborted || error instanceof AgentTimeout)) {
+        await this.close();
+        signal.throwIfAborted();
+        throw new SessionSetupError("Agent session setup timed out.");
+      }
+      this.mcpProxy.reset();
       // Preserve the relay's missing-session fallback without echoing
       // request arguments (including the private scheduling grant).
       if (error instanceof acp.RequestError && error.code === -32002)
@@ -219,13 +242,19 @@ export class AcpAgent {
     }
   }
 
-  async newSession(cwd: string, mcpServers: acp.McpServer[]) {
+  async newSession(
+    cwd: string,
+    mcpServers: acp.McpServer[],
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted();
     const response = await this.openSession(
       mcpServers,
       this.connection.agent.request(acp.methods.agent.session.new, {
         cwd,
         mcpServers,
       }),
+      signal,
     );
     const sessionId = response.sessionId;
     try {
@@ -245,7 +274,9 @@ export class AcpAgent {
     sessionId: string,
     cwd: string,
     mcpServers: acp.McpServer[],
+    signal?: AbortSignal,
   ) {
+    signal?.throwIfAborted();
     const response = await this.openSession(
       mcpServers,
       this.connection.agent.request(acp.methods.agent.session.load, {
@@ -253,6 +284,7 @@ export class AcpAgent {
         cwd,
         mcpServers,
       }),
+      signal,
     );
     try {
       await this.configure(sessionId, response.configOptions);
@@ -263,16 +295,22 @@ export class AcpAgent {
     }
   }
 
-  /** Best effort; only when the agent advertises `session/close`. */
-  async closeSession(sessionId: string) {
+  /** Best effort unless the relay may need to reload a retained binding. */
+  async closeSession(sessionId: string, { retireOnFailure = false } = {}) {
+    this.mcpProxy.reset();
     this.sessionOptions.delete(sessionId);
     if (!this.capabilities.sessionCapabilities?.close) return;
-    await this.guard(
-      this.connection.agent.request(acp.methods.agent.session.close, {
-        sessionId,
-      }),
-      5_000,
-    ).catch(() => undefined);
+    try {
+      await this.guard(
+        this.connection.agent.request(acp.methods.agent.session.close, {
+          sessionId,
+        }),
+        5_000,
+      );
+    } catch {
+      // A retained binding must only be reloaded into a fresh process.
+      if (retireOnFailure) await this.close();
+    }
   }
 
   async prompt(
@@ -282,6 +320,7 @@ export class AcpAgent {
   ): Promise<PromptResult> {
     const collector: Collector = { text: "", onUpdate };
     this.collectors.set(sessionId, collector);
+    this.mcpProxy.resume();
     try {
       const response = await this.guard(
         this.connection.agent.request(acp.methods.agent.session.prompt, {
@@ -289,6 +328,7 @@ export class AcpAgent {
           prompt,
         }),
       );
+      if (response.stopReason === "cancelled") this.mcpProxy.cancel();
       return {
         stopReason: response.stopReason,
         text: collector.text,
@@ -309,6 +349,7 @@ export class AcpAgent {
   }
 
   async cancel(sessionId: string) {
+    this.mcpProxy.cancel();
     if (!this.alive) return;
     await this.connection.agent
       .notify(acp.methods.agent.session.cancel, { sessionId })
@@ -324,6 +365,7 @@ export class AcpAgent {
   }
 
   private async shutdown() {
+    this.mcpProxy.close();
     this.options.signal?.removeEventListener("abort", this.abort);
     this.connection.close();
     this.child.stdin?.end();
@@ -373,18 +415,28 @@ export class AcpAgent {
     collector.onUpdate?.(update);
   }
 
-  /** Rejects with AgentExited when the process dies first, or on timeout. */
-  private async guard<T>(request: Promise<T>, timeoutMs?: number) {
+  /** Bounds the wait. The caller owns cleanup of the underlying request. */
+  private async guard<T>(
+    request: Promise<T>,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let abort: (() => void) | undefined;
     const deadline =
-      timeoutMs === undefined
+      timeoutMs === undefined && !signal
         ? undefined
         : new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () =>
-                reject(new AgentTimeout(`no answer within ${timeoutMs} ms`)),
-              timeoutMs,
-            );
+            if (signal) {
+              abort = () => reject(signal.reason);
+              signal.addEventListener("abort", abort, { once: true });
+            }
+            if (timeoutMs !== undefined)
+              timer = setTimeout(
+                () =>
+                  reject(new AgentTimeout(`no answer within ${timeoutMs} ms`)),
+                timeoutMs,
+              );
           });
     try {
       return await (deadline ? Promise.race([request, deadline]) : request);
@@ -405,6 +457,7 @@ export class AcpAgent {
       throw error;
     } finally {
       clearTimeout(timer);
+      if (abort) signal?.removeEventListener("abort", abort);
     }
   }
 

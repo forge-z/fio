@@ -1,8 +1,24 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
+import { createServer, ServerResponse, type IncomingMessage } from "node:http";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough, Readable } from "node:stream";
+import { AcpAgent } from "../src/agents/acp.js";
+import { McpOauthProxy } from "../src/agents/mcp-proxy.js";
 import type { McpServerConfig } from "../src/config.js";
-import { readSecret, newRef, saveSecrets } from "../src/secrets.js";
-import { withDir } from "./helpers.js";
+import {
+  ensureMcpOauthAccess,
+  type McpOauthCredential,
+} from "../src/mcp-oauth.js";
+import {
+  readSecret,
+  newRef,
+  refreshSecret,
+  saveSecrets,
+} from "../src/secrets.js";
+import { fakeBot, harness, withDir } from "./helpers.js";
 
 const MIN = 60_000;
 const grant = {
@@ -294,8 +310,241 @@ for (const [label, host, fail] of [
       refresh.stop();
     }));
 
+function directAccess(host: string) {
+  const fake = executor();
+  let stored: McpOauthCredential = credential(host, 5 * MIN);
+  const input = {
+    ...fake.options,
+    resource: stored.executorUrl,
+    now: 0,
+    read: () => ({ ...stored }),
+    write(next: McpOauthCredential) {
+      stored = next;
+    },
+  };
+  return {
+    fake,
+    input,
+    refresh: () => ensureMcpOauthAccess({ ...input, refreshBefore: 5 * MIN }),
+  };
+}
+
+for (const outcome of [
+  "deny",
+  "changeGrant",
+  "rotate",
+  "replace",
+  "expire",
+] as const)
+  test(`direct access rechecks storage after DNS: ${outcome}`, async () => {
+    const { fake, input, refresh } = directAccess(
+      `direct-${outcome.toLowerCase()}.example`,
+    );
+    const access = ensureMcpOauthAccess({
+      ...input,
+      async lookupHost() {
+        if (outcome === "replace")
+          input.write({ ...input.read(), clientId: "other" });
+        else if (outcome === "expire")
+          input.write({ ...input.read(), expires: 0 });
+        else if (outcome === "rotate") await refresh();
+        else {
+          fake[outcome]();
+          await assert.rejects(refresh(), {
+            category: outcome === "deny" ? "denied" : "mismatch",
+          });
+        }
+        return fake.options.lookupHost();
+      },
+    });
+    if (outcome === "rotate") assert.equal(await access, "fresh-1");
+    else
+      await assert.rejects(access, {
+        category:
+          outcome === "deny" || outcome === "changeGrant" ? "denied" : "stale",
+      });
+    assert.equal(
+      fake.posts.length,
+      outcome === "replace" || outcome === "expire" ? 0 : 1,
+    );
+  });
+
+test("direct access refuses a joined rotation missing from its own storage", async () => {
+  const { fake, input, refresh } = directAccess("unpersisted.example");
+  const old = input.read();
+  const rotating = refresh();
+  const joined = ensureMcpOauthAccess({ ...input, read: () => old });
+  await assert.rejects(joined, { category: "stale" });
+  assert.equal(await rotating, "fresh-1");
+  assert.equal(fake.posts.length, 1);
+});
+
+for (const outcome of ["usable", "replaced", "expiring"] as const)
+  test(`direct access joins a transient preventive failure during DNS: ${outcome}`, async () => {
+    const { fake, input, refresh } = directAccess(`late-${outcome}.example`);
+    fake.failWith(new Error("offline"));
+    const release = fake.hold();
+    let failed!: Promise<void>;
+    const late = ensureMcpOauthAccess({
+      ...input,
+      async lookupHost() {
+        failed = assert.rejects(refresh(), { category: "network" });
+        return fake.options.lookupHost();
+      },
+    });
+    // Both callers reach the same pending POST before it fails.
+    await new Promise((resolve) => setImmediate(resolve));
+    const early = ensureMcpOauthAccess(input);
+    if (outcome === "replaced")
+      input.write({ ...input.read(), grantBinding: "other" });
+    if (outcome === "expiring")
+      input.write({ ...input.read(), expires: 10_000 });
+    release();
+    const results = await Promise.allSettled([early, late]);
+    await failed;
+    for (const result of results) {
+      if (outcome === "usable")
+        assert.deepEqual(result, { status: "fulfilled", value: "access" });
+      else assert.equal(result.status, "rejected");
+    }
+    if (outcome === "usable")
+      await assert.rejects(refresh(), { category: "ambiguous" });
+    assert.equal(fake.posts.length, 1);
+  });
+
+for (const outcome of [
+  "deny",
+  "changeGrant",
+  "rotate",
+  "replaceAfterAccess",
+  "pendingWhoami",
+  "pendingMismatch",
+  "pendingAfterAccess",
+] as const)
+  test(`MCP dispatch revalidates the grant after DNS: ${outcome}`, (t) =>
+    withDir("fio-oauth-dispatch-", async (dir) => {
+      const { startMcpOauthRefresh } = await import("../src/agents/mcp.js");
+      const advance = clock(t);
+      const host = outcome.toLowerCase() + ".example";
+      const ref = newRef("oauth", "one");
+      const initial = credential(host, 10 * MIN);
+      saveSecrets(dir, new Map([[ref, JSON.stringify(initial)]]));
+      const fake = executor();
+      if (outcome === "deny" || outcome === "changeGrant") fake[outcome]();
+      if (outcome === "pendingMismatch") fake.changeGrant();
+      const afterAccess =
+        outcome === "replaceAfterAccess" || outcome === "pendingAfterAccess";
+      const pending = outcome.startsWith("pending");
+      let entered!: () => void;
+      const verifying = new Promise<void>((resolve) => (entered = resolve));
+      let release!: () => void;
+      const verified = new Promise<void>((resolve) => (release = resolve));
+      if (pending) {
+        const respond = fake.options.fetchImpl;
+        fake.options.fetchImpl = async (url, init) => {
+          if (new URL(String(url)).pathname === "/mcp/whoami") {
+            entered();
+            await verified;
+          }
+          return respond(url, init);
+        };
+      }
+      const refresh = startMcpOauthRefresh([server(ref)], dir, fake.options);
+      t.after(() => refresh.stop());
+      async function startRefresh() {
+        if (!pending) return advance(5 * MIN);
+        t.mock.timers.tick(5 * MIN);
+        await verifying;
+      }
+
+      // Exercise the real forwarding path without listening or sending.
+      const proxy = new McpOauthProxy();
+      proxy["server"] = createServer();
+      proxy["host"] = "127.0.0.1:1234";
+      t.after(() => proxy.close());
+      const sent: string[] = [];
+      const transport = t.mock.method(
+        https,
+        "request",
+        (_url: URL, options: https.RequestOptions) => {
+          sent.push(
+            new Headers(options.headers as Record<string, string>).get(
+              "authorization",
+            )!,
+          );
+          throw new Error("stop at dispatch");
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        transport.mock.restore();
+        syncBuiltinESMExports();
+      });
+      let lookups = 0;
+      const [spec] = await task(dir, ref, {
+        ...fake.options,
+        proxy,
+        async lookupHost() {
+          // Setup, connection pinning, then the access check with the old generation.
+          if (++lookups === 3 && !afterAccess) await startRefresh();
+          return fake.options.lookupHost();
+        },
+      });
+      assert.ok("type" in spec && spec.type === "http");
+      if (afterAccess) {
+        const route = proxy["routes"].get(spec.headers[0].value)!;
+        const prepareAccess = route.prepareAccess;
+        route.prepareAccess = async (signal) => {
+          const result = await prepareAccess(signal);
+          if (outcome === "pendingAfterAccess") await startRefresh();
+          else
+            refreshSecret(
+              dir,
+              ref,
+              JSON.stringify(initial),
+              JSON.stringify({ ...initial, grantBinding: "another" }),
+            );
+          return result;
+        };
+      }
+      const req = Readable.from(["{}"]) as IncomingMessage;
+      req.method = "POST";
+      req.url = "/mcp";
+      req.headers = {
+        host: new URL(spec.url).host,
+        "content-type": "application/json",
+        [spec.headers[0].name]: spec.headers[0].value,
+      };
+      const forwarding = proxy["forward"](req, new ServerResponse(req));
+      if (pending) {
+        // The issuer has rotated, but the old generation is still on disk.
+        await verifying;
+        await new Promise((resolve) => setImmediate(resolve));
+        const early = [...sent];
+        release();
+        await settle();
+        assert.deepEqual(early, []);
+      }
+      await forwarding;
+      assert.deepEqual(
+        fake.posts,
+        outcome === "replaceAfterAccess" ? [] : ["login." + host],
+      );
+      assert.equal(
+        stored(dir, ref).access,
+        ["rotate", "pendingWhoami", "pendingAfterAccess"].includes(outcome)
+          ? "fresh-1"
+          : initial.access,
+      );
+      assert.deepEqual(
+        sent,
+        outcome === "rotate" || outcome === "pendingWhoami"
+          ? ["Bearer fresh-1"]
+          : [],
+      );
+    }));
+
 test("refreshes are not shared across identity or token generation; stale identity is not written", async () => {
-  const { ensureMcpOauthAccess } = await import("../src/mcp-oauth.js");
   const fake = executor();
   const base = credential("i.example", 0);
   const release = fake.hold();
@@ -359,6 +608,144 @@ test("logs omit the server name and diagnose unreadable OAuth secrets", (t) =>
     assert.deepEqual(fake.posts, []);
     refresh.stop();
   }));
+
+for (const phase of [
+  "token DNS",
+  "inline",
+  "background",
+  "warm",
+  "cleanup failure",
+])
+  test(`relay shutdown drains only dispatched OAuth exchanges: ${phase}`, (t) =>
+    withDir("fio-oauth-stop-", async (dir) => {
+      const ref = newRef("oauth", "test");
+      const initial = credential(
+        "shutdown.example",
+        phase === "background" ? 0 : Date.now() + 60 * MIN,
+      );
+      saveSecrets(dir, new Map([[ref, JSON.stringify(initial)]]));
+      const requests: string[] = [];
+      let entered!: () => void, release!: () => void;
+      const pending = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const lookup = t.mock.method(dns, "lookup", async (host: string) => {
+        if (phase === "token DNS" && host === "login.shutdown.example.") {
+          entered();
+          await gate;
+        }
+        return [{ address: "93.184.216.34" }];
+      });
+      const transport = t.mock.method(
+        https,
+        "request",
+        (
+          url: URL,
+          _options: unknown,
+          respond: (res: IncomingMessage) => void,
+        ) => {
+          requests.push(url.pathname);
+          const reply = (data: unknown) =>
+            respond(
+              Object.assign(
+                Readable.from([Buffer.from(JSON.stringify(data))]),
+                { statusCode: 200, headers: {} },
+              ) as IncomingMessage,
+            );
+          if (url.pathname === "/token")
+            reply({ access_token: "next", refresh_token: "rotated" });
+          else {
+            entered();
+            void gate.then(() => reply(grant));
+          }
+          return new PassThrough();
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        lookup.mock.restore();
+        transport.mock.restore();
+        syncBuiltinESMExports();
+      });
+      const proxy = new McpOauthProxy();
+      proxy["server"] = createServer();
+      proxy["host"] = "127.0.0.1:1234";
+      t.mock.method(AcpAgent, "start", async () => ({
+        alive: true,
+        exited: new Promise(() => {}),
+        capabilities: { mcpCapabilities: { http: true } },
+        mcpProxy: proxy,
+        newSession: async () => ({ sessionId: "test" }),
+        choose: async () => [],
+        configs: () => [],
+        close: async () => proxy.close(),
+      }));
+      const h = await harness(
+        dir,
+        fakeBot(dir, { mcpServers: [server(ref)] }),
+        { env: {} },
+      );
+      if (phase === "warm" || phase === "cleanup failure") {
+        await h.channel.push("/model");
+        await h.relay.idle();
+      }
+      if (phase !== "background")
+        refreshSecret(
+          dir,
+          ref,
+          JSON.stringify(initial),
+          JSON.stringify({ ...initial, expires: 0 }),
+        );
+      let cancelled: Promise<void> | undefined;
+      if (phase === "warm" || phase === "cleanup failure") {
+        const [route] = proxy["routes"].values();
+        const controller = new AbortController();
+        proxy["active"].add(controller);
+        cancelled = assert.rejects(route.prepareAccess(controller.signal), {
+          name: "AbortError",
+        });
+      } else if (phase !== "background") await h.channel.push("/model");
+      await pending;
+      const other = directAccess("other-bot.example");
+      const unblock = other.fake.hold();
+      const unrelated = other.refresh();
+      await settle();
+      assert.equal(other.fake.posts.length, 1);
+      let stopped = false;
+      const failed = phase === "cleanup failure";
+      if (failed)
+        t.mock.method(h.channel, "stop", async () => {
+          throw new Error("cleanup failed");
+        });
+      const stop = h.relay.stop();
+      const closing = (
+        failed ? assert.rejects(stop, /cleanup failed/) : stop
+      ).then(() => {
+        stopped = true;
+      });
+      try {
+        await h.relay.idle();
+        await cancelled;
+        await settle();
+        assert.equal(stopped, phase === "token DNS");
+        release();
+        await settle();
+        assert.ok(stopped);
+        assert.deepEqual(
+          requests,
+          phase === "token DNS" ? [] : ["/token", "/mcp/whoami"],
+        );
+        assert.equal(
+          stored(dir, ref).refresh,
+          phase === "token DNS" ? "refresh" : "rotated",
+        );
+      } finally {
+        release();
+        unblock();
+        await Promise.all([closing, unrelated]);
+        h.store.close();
+        proxy.close();
+      }
+    }));
 
 test("stop cancels a pending pre-POST retry; a sent rotation still verifies and persists", (t) =>
   withDir("fio-oauth-bg-", async (dir) => {

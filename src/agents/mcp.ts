@@ -10,11 +10,15 @@ import {
   secretKind,
 } from "../secrets.js";
 import {
+  currentMcpOauthAccess,
   ensureMcpOauthAccess,
   McpOauthError,
+  sameExecutorGrant,
+  verifiedExecutorOauth,
   type McpOauthCredential,
   type OauthOptions,
 } from "../mcp-oauth.js";
+import type { McpOauthProxy } from "./mcp-proxy.js";
 import { SessionSetupError } from "./options.js";
 
 /** A saved MCP credential is missing, unreadable or could not be refreshed. */
@@ -122,6 +126,50 @@ function checkHeader(value: string | undefined) {
     throw new SessionSetupError("Invalid MCP header value");
 }
 
+// Pin the verified identity, never the rotating tokens. Each request needs its
+// own read/write pair for refreshSecret's compare-and-swap.
+function oauthRoute(dataDir: string, ref: string, options: OauthOptions) {
+  const saved = oauthSecret(dataDir, ref).read();
+  if (!verifiedExecutorOauth(saved, saved.executorUrl))
+    throw new McpOauthError("Sign in to Executor again.");
+  const { access: _access, refresh: _refresh, ...initial } = saved;
+  const url = initial.executorUrl;
+  return {
+    url,
+    lookupHost: options.lookupHost,
+    async prepareAccess(signal?: AbortSignal) {
+      const secret = oauthSecret(dataDir, ref);
+      function read() {
+        const c = secret.read();
+        if (!sameExecutorGrant(c, initial))
+          throw new McpOauthError("Executor grant changed.", "mismatch");
+        return c;
+      }
+      const access = ensureMcpOauthAccess({
+        ...options,
+        read,
+        write: secret.write,
+        resource: url,
+      });
+      // Only stop this caller's wait. A rotating grant may be shared.
+      if (signal)
+        await Promise.race([
+          access,
+          aborted(signal, access).then((): never => {
+            throw signal.reason;
+          }),
+        ]);
+      else await access;
+      // A preventive refresh may have rotated or blocked this grant during DNS.
+      return () => {
+        const latest = currentMcpOauthAccess(read(), options.now);
+        checkHeader(latest);
+        return latest;
+      };
+    },
+  };
+}
+
 export function sessionServers(
   servers: McpServerConfig[],
   capabilities: acp.AgentCapabilities,
@@ -191,18 +239,20 @@ export async function runtimeServers(
   dataDir: string,
   options: OauthOptions & {
     signal?: AbortSignal;
+    proxy?: McpOauthProxy;
     log?: Log;
     /** Relay sessions may omit a server. Setup and health checks stay strict. */
     onUnavailable?: (index: number) => void;
   } = {},
 ) {
-  const { signal, log, onUnavailable, ...oauth } = options;
+  const { signal, log, onUnavailable, proxy, ...oauth } = options;
   const result: acp.McpServer[] = [];
   const web = webVariables(env);
   serverLoop: for (const [index, server] of servers.entries()) {
     signal?.throwIfAborted();
     let spec = server;
     let scoped = env;
+    let route: ReturnType<typeof oauthRoute> | undefined;
     if (server.type === "http" && capabilities.mcpCapabilities?.http === true) {
       const refs: [string | undefined, string][] = Object.entries(
         server.headersEnv,
@@ -226,23 +276,10 @@ export async function runtimeServers(
             scoped[ref] =
               kind === "custom" ? customBearer(value, server.url) : value;
           } else {
-            const secret = oauthSecret(dataDir, ref);
-            const url = secret.read().executorUrl;
-            const access = ensureMcpOauthAccess({
-              ...oauth,
-              ...secret,
-              resource: url,
-            });
-            // Only stop this caller's wait; a rotating grant may be shared.
-            scoped[ref] = signal
-              ? await Promise.race([
-                  access,
-                  aborted(signal, access).then((): never => {
-                    throw signal.reason;
-                  }),
-                ])
-              : await access;
-            spec = { ...server, url };
+            route = oauthRoute(dataDir, ref, oauth);
+            const readAccess = await route.prepareAccess(signal);
+            scoped[ref] = readAccess();
+            spec = { ...server, url: route.url };
           }
         } catch (error) {
           signal?.throwIfAborted();
@@ -265,7 +302,10 @@ export async function runtimeServers(
       signal?.throwIfAborted();
     }
     try {
-      result.push(...sessionServers([spec], capabilities, scoped));
+      const [resolved] = sessionServers([spec], capabilities, scoped);
+      result.push(
+        proxy && route ? await proxy.register(resolved.name, route) : resolved,
+      );
     } catch (error) {
       if (!onUnavailable || !(error instanceof McpEnvironmentError))
         throw error;

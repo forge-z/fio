@@ -26,10 +26,7 @@ export class McpOauthError extends Error {
   }
 }
 class TransportError extends McpOauthError {
-  constructor(
-    category: "timeout" | "network",
-    readonly sent: boolean,
-  ) {
+  constructor(category: "timeout" | "network") {
     super("Executor request failed. Try again.", category);
   }
 }
@@ -42,6 +39,8 @@ class HttpError extends McpOauthError {
   }
 }
 export interface OauthOptions {
+  /** Relay lifetime, independent of any one request's cancellation. */
+  shutdown?: AbortSignal;
   fetchImpl?: typeof fetch;
   lookupHost?: LookupHost;
   now?: number;
@@ -124,7 +123,7 @@ async function endpoint(
   const address = await publicAddress(url, options.lookupHost, signal).catch(
     (error) => {
       if (error instanceof LocalPageError) return undefined;
-      throw new TransportError(signal.aborted ? "timeout" : "network", false);
+      throw new TransportError(signal.aborted ? "timeout" : "network");
     },
   );
   check(address, "Use a public HTTPS URL.", "denied");
@@ -138,20 +137,27 @@ async function retry<T>(
   step: () => Promise<T>,
   options: OauthOptions,
   cancel?: AbortSignal,
+  keepAlive = false,
 ) {
   try {
     return await step();
   } catch (error) {
     if (!transient(error)) throw error;
   }
-  await (options.delay ?? pause)(30000, cancel);
+  live(cancel);
+  if (options.delay) await options.delay(30000, cancel);
+  else await pause(30000, cancel, keepAlive);
   live(cancel);
   return step();
 }
-const pause = (ms: number, signal?: AbortSignal) =>
+const pause = (
+  ms: number,
+  signal: AbortSignal | undefined,
+  keepAlive: boolean,
+) =>
   new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, ms);
-    timer.unref();
+    if (!keepAlive) timer.unref();
     signal?.addEventListener(
       "abort",
       () => {
@@ -219,6 +225,7 @@ async function send(
   options: OauthOptions,
   body?: URLSearchParams | string,
   bearer?: string,
+  exchange?: Progress,
 ) {
   const signal = AbortSignal.timeout(15000);
   const { url, address } = await endpoint(target, options, signal);
@@ -240,6 +247,12 @@ async function send(
     redirect: "error",
     signal,
   };
+  // Token endpoint DNS can outlive shutdown. There is no await between
+  // committing this exchange to the drain and dispatching its POST.
+  if (exchange) {
+    live(exchange.cancel);
+    exchange.dispatched = true;
+  }
   try {
     const response = await (options.fetchImpl
       ? options.fetchImpl(url.href, init)
@@ -252,7 +265,7 @@ async function send(
     return response;
   } catch (error) {
     if (error instanceof McpOauthError) throw error;
-    throw new TransportError(signal.aborted ? "timeout" : "network", true);
+    throw new TransportError(signal.aborted ? "timeout" : "network");
   }
 }
 async function json(response: Response) {
@@ -386,9 +399,29 @@ export function verifiedExecutorOauth(
   );
 }
 
+/** A refresh can rotate both tokens, but cannot change the verified grant. */
+export function sameExecutorGrant(
+  current: McpOauthCredential,
+  initial: McpOauthCredential,
+) {
+  return (
+    verifiedExecutorOauth(current, initial.executorUrl) &&
+    current.resource === initial.resource &&
+    current.grantBinding === initial.grantBinding &&
+    current.connectionId === initial.connectionId &&
+    current.organizationId === initial.organizationId &&
+    current.mode === initial.mode &&
+    current.issuer === initial.issuer &&
+    current.clientId === initial.clientId &&
+    current.tokenEndpoint === initial.tokenEndpoint
+  );
+}
+
 interface Progress {
   stage: OauthDiagnostic["stage"];
   rotated: boolean;
+  cancel?: AbortSignal;
+  dispatched?: boolean;
 }
 async function exchange(
   c: McpOauthCredential,
@@ -402,7 +435,9 @@ async function exchange(
     client_id: c.clientId,
     resource: c.resource,
   });
-  const tokens = await json(await send(c.tokenEndpoint, options, form));
+  const tokens = await json(
+    await send(c.tokenEndpoint, options, form, undefined, at),
+  );
   const access = tokens.access_token;
   const refresh = tokens.refresh_token ?? c.refresh;
   const rawTtl = tokens.expires_in ?? 60;
@@ -427,7 +462,8 @@ async function exchange(
   const verify = async () =>
     json(await send(who.href, options, undefined, access));
   const data = await (fields.grant_type === "refresh_token"
-    ? retry(verify, options)
+    ? // The retry delay may be the only thing keeping a draining relay alive.
+      retry(verify, options, undefined, true)
     : verify());
   const { kind, id: connectionId } = record(data.access);
   const organizationId = record(data.organization).id;
@@ -516,7 +552,21 @@ type AccessInput = OauthOptions & {
 };
 // One refresh per identity and token generation, shared by chats, schedules
 // and timers.
-const flights = new Map<string, Promise<string>>();
+interface Flight {
+  promise: Promise<string>;
+  progress: Progress;
+  relays: Set<AbortSignal>;
+}
+const flights = new Map<string, Flight>();
+
+/** Once shutdown is signalled no new POST can start for this relay. */
+export async function drainMcpOauth(shutdown: AbortSignal) {
+  const pending = [];
+  for (const flight of flights.values())
+    if (flight.progress.dispatched && flight.relays.has(shutdown))
+      pending.push(flight.promise);
+  await Promise.allSettled(pending);
+}
 // Refresh tokens that may have been consumed without the result being saved.
 const spent = new Set<string>();
 // Grants the issuer denied or changed: their access tokens are not used.
@@ -534,6 +584,29 @@ const identity = (c: McpOauthCredential, resource: string) =>
       ]),
     )
     .digest("hex");
+function allowedIdentity(current: McpOauthCredential) {
+  const key = identity(current, current.executorUrl);
+  check(!blocked.has(key), "Sign in to Executor again.", "denied");
+  return key;
+}
+
+/** Final synchronous check on a freshly read, pinned credential. */
+export function currentMcpOauthAccess(
+  current: McpOauthCredential,
+  now = Date.now(),
+) {
+  const key = allowedIdentity(current);
+  check(
+    !flights.has(key) &&
+      text(current.access) &&
+      Number.isFinite(current.expires) &&
+      current.expires! > now,
+    "Executor grant changed.",
+    "stale",
+  );
+  return current.access;
+}
+
 function failed(
   stage: OauthDiagnostic["stage"],
   error: unknown,
@@ -555,11 +628,11 @@ async function refreshAccess(
   current: McpOauthCredential,
   key: string,
   started: number,
+  at: Progress,
 ) {
-  const at: Progress = { stage: "dns", rotated: false };
   try {
-    await retry(() => endpoint(input.resource, input), input, input.cancel);
-    live(input.cancel);
+    await retry(() => endpoint(input.resource, input), input, at.cancel);
+    live(at.cancel);
     const next = await exchange(
       current,
       { grant_type: "refresh_token", refresh_token: current.refresh! },
@@ -569,7 +642,9 @@ async function refreshAccess(
     at.stage = "persist";
     const latest = input.read();
     check(
-      latest && identity(latest, input.resource) === key,
+      latest &&
+        sameExecutorGrant(latest, current) &&
+        identity(latest, input.resource) === key,
       "Sign in to Executor again.",
       "stale",
     );
@@ -578,12 +653,7 @@ async function refreshAccess(
     return next.access!;
   } catch (error) {
     // A dispatched exchange is ambiguous and is never sent again.
-    if (
-      at.stage === "token"
-        ? !(error instanceof TransportError && !error.sent)
-        : at.rotated
-    )
-      spent.add(key);
+    if (at.stage === "token" ? at.dispatched : at.rotated) spent.add(key);
     if (
       error instanceof McpOauthError &&
       ["denied", "mismatch"].includes(error.category) &&
@@ -599,6 +669,8 @@ export async function ensureMcpOauthAccess(
   const started = performance.now();
   let stage: OauthDiagnostic["stage"] = "validate";
   try {
+    live(input.shutdown);
+    live(input.cancel);
     const current = input.read();
     check(
       current &&
@@ -606,17 +678,16 @@ export async function ensureMcpOauthAccess(
         verifiedExecutorOauth(current, input.resource),
       "Sign in to Executor again.",
     );
-    const key = identity(current, input.resource);
-    check(!blocked.has(key), "Sign in to Executor again.", "denied");
-    const pending = flights.get(key);
-    const usable = () =>
-      text(current.access) &&
-      Number.isFinite(current.expires) &&
-      current.expires! >
-        (input.now ?? Date.now()) + (input.refreshBefore ?? 30000);
-    if (pending) {
+    const key = allowedIdentity(current);
+    const usable = (c: McpOauthCredential) =>
+      text(c.access) &&
+      Number.isFinite(c.expires) &&
+      c.expires! > (input.now ?? Date.now()) + (input.refreshBefore ?? 30000);
+    let fallback = false;
+    const join = async (flight: Flight) => {
+      if (input.shutdown) flight.relays.add(input.shutdown);
       try {
-        return await pending;
+        return await flight.promise;
       } catch (error) {
         // A stopped background refresh sent nothing; continue on this caller.
         if (error instanceof McpOauthError && error.category === "cancelled")
@@ -627,31 +698,66 @@ export async function ensureMcpOauthAccess(
           !(error instanceof McpOauthError) ||
           !transient(error) ||
           error.diagnostic?.stage === "dns" ||
-          !usable()
+          !usable(current)
         )
           throw error;
-        const latest = input.read();
-        check(
-          latest &&
-            identity(latest, input.resource) === key &&
-            latest.access === current.access,
-        );
+        fallback = true;
       }
-    }
-    if (usable()) {
-      stage = "dns";
-      await retry(() => endpoint(input.resource, input), input);
-      return current.access!;
+    };
+    const pending = flights.get(key);
+    if (pending || usable(current)) {
+      let refreshed = pending && (await join(pending));
+      if (!refreshed) {
+        stage = "dns";
+        await retry(
+          () => endpoint(input.resource, input),
+          input,
+          input.shutdown,
+        );
+        live(input.shutdown);
+        const late = flights.get(key);
+        if (late) refreshed = await join(late);
+      }
+      // Even if the flight disappeared during DNS, it may have rotated or
+      // blocked the grant. Only use access verified in this caller's store.
+      stage = "validate";
+      const latest = input.read();
+      check(
+        latest && sameExecutorGrant(latest, current),
+        "Executor grant changed.",
+        "stale",
+      );
+      const access = currentMcpOauthAccess(latest, input.now);
+      if (refreshed)
+        check(access === refreshed, "Executor grant changed.", "stale");
+      else if (fallback)
+        check(
+          latest.refresh === current.refresh &&
+            access === current.access &&
+            usable(latest),
+          "Executor grant changed.",
+          "stale",
+        );
+      return access;
     }
     stage = "token";
     check(!spent.has(key), "Sign in to Executor again.", "ambiguous");
-    const flight = refreshAccess(input, current, key, started);
+    const progress: Progress = {
+      stage: "dns",
+      rotated: false,
+      cancel: input.shutdown ?? input.cancel,
+    };
+    const flight: Flight = {
+      progress,
+      promise: refreshAccess(input, current, key, started, progress),
+      relays: new Set(input.shutdown ? [input.shutdown] : []),
+    };
     flights.set(key, flight);
     const done = () => {
       if (flights.get(key) === flight) flights.delete(key);
     };
-    flight.then(done, done);
-    return await flight;
+    flight.promise.then(done, done);
+    return await flight.promise;
   } catch (error) {
     throw failed(stage, error, started);
   }

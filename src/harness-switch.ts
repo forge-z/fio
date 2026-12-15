@@ -558,6 +558,7 @@ async function validate(
   handle: string,
   defaults: Choices,
   explicitChoices = false,
+  signal?: AbortSignal,
 ) {
   try {
     checkCommand(bot.agent.command);
@@ -592,6 +593,7 @@ async function validate(
   let agent: AcpAgent;
   try {
     agent = await AcpAgent.start({
+      signal,
       command: bot.agent.command,
       args: bot.agent.args,
       cwd: bot.agent.cwd,
@@ -646,7 +648,7 @@ async function validate(
         `Harness ${handle} does not support HTTP MCP servers, which this bot uses. Remove them or choose another harness.`,
       );
     try {
-      const { sessionId } = await agent.newSession(bot.agent.cwd, []);
+      const { sessionId } = await agent.newSession(bot.agent.cwd, [], signal);
       await agent.closeSession(sessionId);
     } catch (error) {
       throw failure(
@@ -663,6 +665,7 @@ async function validate(
           agent.capabilities,
           env,
           dataDir,
+          { proxy: agent.mcpProxy, signal, shutdown: signal },
         )),
       ];
     } catch (error) {
@@ -674,7 +677,7 @@ async function validate(
     }
     let sessionId: string;
     try {
-      ({ sessionId } = await agent.newSession(bot.agent.cwd, servers));
+      ({ sessionId } = await agent.newSession(bot.agent.cwd, servers, signal));
     } catch (error) {
       throw failure(
         error,
@@ -876,6 +879,7 @@ export async function prepareSetupSwitch(options: SetupSwitchOptions) {
 }
 
 export interface PrepareOptions extends SwitchOptions {
+  signal?: AbortSignal;
   target: string;
   /** Explicitly opt into the pre-existing default account for `target`. */
   legacy?: boolean;
@@ -961,6 +965,8 @@ export async function prepareSwitch(options: PrepareOptions) {
       target.preset,
       displayHandle,
       restored,
+      false,
+      options.signal,
     );
     if (defaults !== restored) candidate = edit(defaults);
     const request: HarnessSwitchRequest = {
