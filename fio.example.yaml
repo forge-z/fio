@@ -40,6 +40,11 @@ bots:
     # soul: editor
     # Extra stdio or native HTTP MCP servers for session/new and session/load.
     # fio setup mcp --bot claude --add docs --url https://tools.example/mcp --bearer-env DOCS_TOKEN
+    # Or the official Executor CLI bridge (fio setup > Bots > MCP > Executor CLI):
+    # - name: executor-work
+    #   type: executor
+    #   connection: work        # named connection; sign-in in <data>/executor-cli/profiles/claude/work/<profile>
+    #   profile: a1b2c3d4e5f60708  # added by setup only after a verified login; rows without it stay unavailable
     mcp_servers: []
 
   # Codex through its ACP adapter, on the WhatsApp Agent Platform.
