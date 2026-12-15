@@ -36,13 +36,13 @@ const header = "x-consumer-api-key";
 const providers = [
   { kind: "composio", label: "Composio API key", name: "composio" },
   { kind: "executor", label: "Executor API key", name: "executor" },
+  { kind: "executor-cli", label: "Executor CLI", name: "executor" },
   {
     kind: "oauth",
     label: "Executor custom connection link + OAuth PKCE",
     name: "executor-oauth",
   },
   { kind: "custom", label: "Custom URL", name: "" },
-  { kind: "executor-cli", label: "Executor CLI", name: "executor" },
 ] as const;
 
 // A matching name alone could be a user's own server, including legacy env credentials.
