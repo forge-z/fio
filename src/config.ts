@@ -96,6 +96,8 @@ export interface BotConfig {
   approvals: { timeoutMinutes: number };
   /** Send a short line per tool call. Off by default (WhatsApp budgets are small). */
   progressMessages: boolean;
+  /** Operator persona name: `<dataDir>/souls/<name>.md`, read once at start. */
+  soul?: string;
 }
 
 export interface FioConfig {
@@ -129,6 +131,8 @@ export const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
 export const ENV_REF_NAME = /^[A-Z_][A-Z0-9_]*$/;
 const ENV_REF = /\$\{([A-Z_][A-Z0-9_]*)\}/g;
 const BOT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+/** A file name under the fixed operator root, never a path. */
+export const SOUL_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const AGENT_USER_ID = /^user:\S+$/;
 
 type Problems = string[] & { preserveUnknown?: boolean };
@@ -636,6 +640,7 @@ export function inspectConfig(
         "session",
         "approvals",
         "progress_messages",
+        "soul",
       ],
       problems,
     );
@@ -759,6 +764,14 @@ export function inspectConfig(
         problems,
         false,
       ),
+      ...(value.soul === undefined
+        ? {}
+        : typeof value.soul === "string" && SOUL_NAME.test(value.soul)
+          ? { soul: value.soul }
+          : (problems.push(
+              `${path}.soul must be a file name (letters, digits, - or _) under <data_dir>/souls`,
+            ),
+            {})),
     };
   });
   // Use only an in-memory view for conflict checks. Never export saved

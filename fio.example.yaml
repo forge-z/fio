@@ -35,6 +35,9 @@ bots:
     approvals:
       timeout_minutes: 10
     progress_messages: false
+    # Optional operator persona read once at start from <data_dir>/souls/<name>.md
+    # (regular file, at most 2048 bytes, not writable by group or others).
+    # soul: editor
     # Extra stdio or native HTTP MCP servers for session/new and session/load.
     # fio setup mcp --bot claude --add docs --url https://tools.example/mcp --bearer-env DOCS_TOKEN
     mcp_servers: []

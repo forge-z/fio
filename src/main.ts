@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { loadSoul } from "./soul.js";
 import { SchedulerBusy } from "./schedule/schedules.js";
 import { hash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -212,6 +213,8 @@ export async function run(
       let relay: Relay | undefined;
       try {
         checkPersona(bot, log);
+        // Read once per bot start; an invalid configured soul fails closed.
+        const soul = bot.soul ? loadSoul(config.dataDir, bot) : undefined;
         const channel = !file
           ? new ConsoleChannel(process.stdin, process.stdout, () => {
               // Ctrl-D: let running turns and deliveries finish, then exit.
@@ -224,6 +227,7 @@ export async function run(
           store,
           log,
           allBots: config.bots,
+          soul,
           webSocket: web?.path,
           harness: file
             ? { configFile: file, restart: applyTargetedSwitch }

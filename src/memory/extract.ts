@@ -194,6 +194,10 @@ const STOP = new Set(
   ),
 );
 
+export function isStopWord(word: string) {
+  return STOP.has(word);
+}
+
 // Work identities also keep labels ("etapa B") and polarity (com/sem/não).
 const WORK_KEEP = new Set(["com", "sem", "nao"]);
 export function memoryTerms(

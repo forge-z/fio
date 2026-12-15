@@ -234,3 +234,53 @@ test("single flight and invalidation of pending work", async (t) => {
   await tick(q);
   assert.deepEqual(calls, ["one", "three"]);
 });
+
+test("an oversized prompt shrinks the batch before reserving and never loses the rest", async (t) => {
+  const { queue, add, tick, calls, state, store } = fixture(t);
+  const q = queue();
+  for (const text of ["a".repeat(900), "b".repeat(900), "c".repeat(900)]) {
+    const { owner, id } = add("one", text);
+    q.enqueue(owner, id);
+  }
+  // The fake prompt is the joined inputs plus this extra: two inputs overflow.
+  state.extra = "x".repeat(6_500);
+  await tick(q);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].split("|").length, 1);
+  const reserved = () =>
+    store.get<{ n: number }>("SELECT count(*) n FROM semantic_calls")!.n;
+  assert.equal(reserved(), 1);
+  assert.equal(
+    store.get<{ n: number }>("SELECT count(*) n FROM semantic_inbox")!.n,
+    2,
+  );
+  // An input that can never fit is dropped without spending a call.
+  state.extra = "x".repeat(7_500);
+  state.now += 15_000;
+  await tick(q);
+  assert.equal(calls.length, 1);
+  assert.equal(reserved(), 1);
+});
+
+test("one owner's backlog is bounded and owners alternate", async (t) => {
+  const { queue, add, tick, calls, state, store } = fixture(t);
+  const q = queue();
+  for (let i = 0; i < 30; i++) {
+    const { owner, id } = add("busy", "busy " + i);
+    q.enqueue(owner, id);
+  }
+  const quiet = add("quiet", "quiet 0");
+  q.enqueue(quiet.owner, quiet.id);
+  assert.equal(
+    store.get<{ n: number }>(
+      "SELECT count(*) n FROM semantic_inbox WHERE owner<>?",
+      quiet.owner,
+    )!.n,
+    24,
+  );
+  await tick(q);
+  state.now += 15_000;
+  await tick(q);
+  assert.match(calls[0], /^busy 6\|/);
+  assert.equal(calls[1], "quiet 0");
+});
