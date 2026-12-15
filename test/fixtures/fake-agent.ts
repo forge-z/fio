@@ -14,7 +14,9 @@
  * - FAKE_AGENT_INFO=name@version: overrides the advertised agentInfo.
  * - FAKE_REJECT_MCP=1: `session/new` fails whenever MCP servers are passed.
  * - FAKE_SCRIPT: JSON steps for every prompt: a string is one message chunk,
- *   `{tool}` a tool call and `{thought}` a thought chunk.
+ *   `{tool}` a tool call and `{thought}` a thought chunk. `{waitFor}` marks
+ *   a blocked tool and waits for the named file or cancellation. Later steps
+ *   still run so tests can simulate late updates after a stop.
  *
  * Behaviour is chosen by words in the prompt text:
  * - PERMISSION: asks `session/request_permission` and replies with the outcome.
@@ -279,10 +281,25 @@ const app = acp
       if (process.env.FAKE_SCRIPT) {
         // Strings are message chunks, sent exactly; objects are other updates.
         for (const step of JSON.parse(process.env.FAKE_SCRIPT) as (
-          string | { tool?: string; thought?: string; compact?: string }
+          | string
+          | {
+              tool?: string;
+              thought?: string;
+              compact?: string;
+              waitFor?: string;
+              stop?: acp.StopReason;
+              fail?: boolean;
+            }
         )[]) {
           if (typeof step === "string") await say(step);
-          else if (step.compact)
+          else if (step.stop) return { stopReason: step.stop };
+          else if (step.fail)
+            throw new acp.RequestError(-32602, "synthetic-secret");
+          else if (step.waitFor) {
+            writeFileSync(step.waitFor + ".blocked", "");
+            while (!existsSync(step.waitFor) && !cancel.signal.aborted)
+              await new Promise((resolve) => setTimeout(resolve, 10));
+          } else if (step.compact)
             await client.notify(acp.methods.client.session.update, {
               sessionId,
               update: {
@@ -311,7 +328,8 @@ const app = acp
               },
             });
         }
-        return { stopReason: "end_turn" };
+        if (!process.env.FAKE_WAIT_PERMISSION)
+          return { stopReason: "end_turn" };
       }
       if (
         !text.startsWith(HANDOFF_MARKER) &&

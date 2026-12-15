@@ -1,4 +1,4 @@
-import type { ChannelId } from "./channels/channel.js";
+import type { ChannelId, WhatsAppFormat } from "./channels/channel.js";
 import type { Choices } from "./agents/options.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -423,7 +423,7 @@ export class Store {
     telegramSenderIds?: string[],
     channel?: ChannelId,
     threadId?: number,
-    waFormat?: "markdown" | "approval",
+    waFormat?: WhatsAppFormat,
   ) {
     const result = this.run(
       "INSERT INTO outbox (bot, chat_id, text, reply_to, created_at, updated_at, schedule_id, telegram_sender_ids, channel, thread_id, wa_format) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

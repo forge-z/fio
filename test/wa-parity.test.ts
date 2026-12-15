@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { prompts, withDir } from "./helpers.js";
@@ -416,7 +418,10 @@ test("WA textual model and thinking lists, explicit values and reset", () =>
 
 test("WA pinned owner: allow once with current code only", () =>
   withDir("wac-", async (dir) => {
-    const f = fixture(dir);
+    const f = fixture(dir, {
+      FAKE_SCRIPT: JSON.stringify(["Review", { tool: "one" }]),
+      FAKE_WAIT_PERMISSION: "1",
+    });
     f.config.allowedUsers.push(owner);
     const h = await f.start();
     try {
@@ -426,6 +431,7 @@ test("WA pinned owner: allow once with current code only", () =>
       assert.match(help, /approve <code>/);
       await h.poll("PERMISSION");
       await waitFor(() => f.texts.some((x) => /\/approve [a-f0-9]+ /.test(x)));
+      assert.equal(f.texts.at(-2), "Review");
       const code = f.texts.join("\n").match(/\/approve [a-f0-9]+ /)![0];
       await h.poll(code + "1", other);
       assert.match(await h.say(code + "1"), /selected allow/);
@@ -697,3 +703,216 @@ test("WA adjacent literal and emphasis markers cannot coalesce", () => {
   assert.equal(whatsappMarkdown("\\***bold**\\*"), "*\u200b*bold*\u200b*");
   assert.equal(whatsappMarkdown("\\_*italic*\\_"), "_\u200b_italic_\u200b_");
 });
+
+test("official WA sends a complete formatted block while the tool is blocked", () =>
+  withDir("wa-live-", async (dir) => {
+    const gate = join(dir, "resume");
+    const f = fixture(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        "**In",
+        { thought: "secret" },
+        "spect**",
+        " now",
+        { tool: "private title" },
+        { waitFor: gate },
+        "Done.",
+      ]),
+    });
+    const h = await f.start();
+    try {
+      await h.poll("go");
+      await waitFor(() => existsSync(gate + ".blocked"));
+      await waitFor(() => f.payloads.length > 0, 1500);
+      assert.deepEqual(f.texts, ["*Inspect* now"]);
+      assert.equal(f.payloads[0].to, owner);
+      assert.equal(f.payloads[0].context, undefined);
+      writeFileSync(gate, "");
+      await h.relay.idle();
+      assert.deepEqual(f.texts, ["*Inspect* now", "Done."]);
+    } finally {
+      await h.close();
+    }
+  }));
+
+for (const wait of ["budget", "multipart", 429, 503] as const)
+  test("official WA /stop prevents progress after waiting for " + wait, () =>
+    withDir("wa-stop-wait-", async (dir) => {
+      const first = "x".repeat(4096);
+      const progress = wait === "multipart" ? first + "tail" : "First";
+      const f = fixture(dir, {
+        FAKE_SCRIPT: JSON.stringify([progress, { tool: "one" }, "Done"]),
+      });
+      const h = await f.start();
+      try {
+        if (typeof wait === "number") f.failures.push(wait);
+        else {
+          // Leave one send slot for the first part, or none for a single part.
+          const used = wait === "multipart" ? 11 : 12;
+          for (let i = 0; i < used; i++) await h.say("/start");
+        }
+        const n = f.texts.length;
+        f.hooks.beforeSleep = async () => {
+          f.hooks.beforeSleep = undefined;
+          await h.poll("/stop");
+        };
+        await h.say("go");
+        await h.relay.flush();
+        const sent =
+          wait === "budget" ? [] : [wait === "multipart" ? first : "First"];
+        assert.deepEqual(f.texts.slice(n), [...sent, "Stopped."]);
+        assert.equal(
+          h.store.get<{ state: string }>(
+            "SELECT state FROM outbox WHERE text=?",
+            progress,
+          )?.state,
+          wait === "multipart" ? "uncertain" : "failed",
+        );
+        assert.ok(f.payloads.every((p) => p.context === undefined));
+      } finally {
+        await h.close();
+      }
+    }),
+  );
+
+for (const [used, preview] of [
+  [11, false],
+  [12, false],
+  [12, true],
+] as const)
+  test(`official WA restarts with a pending final after shutdown during pacing (${used} slots used, preview: ${preview})`, () =>
+    withDir("wa-final-restart-", async (dir) => {
+      const f = fixture(dir, {
+        FAKE_SCRIPT: JSON.stringify([
+          preview ? "" : "First",
+          { tool: "one" },
+          "Done",
+        ]),
+      });
+      f.bot.progressMessages = preview;
+      const h = await f.start();
+      let resume: (() => void) | undefined;
+      try {
+        for (let i = 0; i < used; i++) await h.say("/start");
+        f.hooks.beforeSleep = () =>
+          new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+        await h.poll("go");
+        await waitFor(() => !!resume);
+        if (used === 12)
+          await waitFor(() =>
+            [...h.relay["chats"].values()].some((chat) => chat.turn?.finished),
+          );
+      } finally {
+        const closing = h.close();
+        resume?.();
+        await closing;
+      }
+      const delivered = used === 11 ? ["First"] : [];
+      assert.deepEqual(f.texts.slice(used), delivered);
+      const restarted = await f.start();
+      try {
+        assert.deepEqual(f.texts.slice(used), [...delivered, "Done"]);
+        assert.equal(f.payloads.at(-1)?.context, undefined);
+      } finally {
+        await restarted.close();
+      }
+    }));
+
+test("official WA shutdown never persists an unfinished final", () =>
+  withDir("wa-unfinished-", async (dir) => {
+    const gate = join(dir, "resume");
+    const f = fixture(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        "First",
+        { tool: "one" },
+        "Partial",
+        { waitFor: gate },
+        " end",
+      ]),
+    });
+    const h = await f.start();
+    const channel = h.relay["channel"];
+    const stop = channel.stop.bind(channel);
+    await h.poll("go");
+    await waitFor(
+      () => existsSync(gate + ".blocked") && f.texts.includes("First"),
+    );
+    channel.stop = async () => {
+      writeFileSync(gate, "");
+      await waitFor(() => [...h.relay["chats"].values()].every((c) => !c.turn));
+      await stop();
+    };
+    await h.close();
+    const restarted = await f.start();
+    try {
+      assert.deepEqual(f.texts, ["First"]);
+    } finally {
+      await restarted.close();
+    }
+  }));
+
+test("official WA uncertain progress is reported without replay, even with retry enabled", () =>
+  withDir("wa-live-error-", async (dir) => {
+    const f = fixture(dir, {
+      FAKE_SCRIPT: JSON.stringify(["First", { tool: "one" }, "Last"]),
+    });
+    f.config.retryAmbiguousSends = true;
+    const h = await f.start();
+    try {
+      f.failures.push(500);
+      await h.say("go");
+      await h.relay.flush();
+      assert.equal(f.texts.filter((t) => t.includes("First")).length, 1);
+      assert.match(f.texts[1], /delivery|deliver/i);
+      assert.equal(f.texts.at(-1), "Last");
+      assert.equal(
+        h.store.get<{ state: string }>(
+          "SELECT state FROM outbox WHERE text='First'",
+        )?.state,
+        "uncertain",
+      );
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("official WA plain tool preview sends only the title once on ambiguous failure", () =>
+  withDir("wa-preview-", async (dir) => {
+    const f = fixture(dir, {
+      FAKE_UPDATES: JSON.stringify([
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "private-id",
+          title: "**Read**",
+          rawInput: { arg: "private-input" },
+          rawOutput: { value: "private-output" },
+          content: [
+            {
+              type: "content",
+              content: { type: "text", text: "private-content" },
+            },
+          ],
+        },
+        {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Done" },
+        },
+      ]),
+    });
+    f.bot.progressMessages = true;
+    f.config.retryAmbiguousSends = true;
+    const h = await f.start();
+    try {
+      f.failures.push(500);
+      await h.say("go");
+      await h.relay.flush();
+      assert.equal(f.texts[0], "… **Read**");
+      assert.match(f.texts[1]!, /deliver/i);
+      assert.deepEqual(f.texts.slice(2), ["Done"]);
+      assert.doesNotMatch(JSON.stringify(f.payloads), /private-/);
+      assert.ok(f.payloads.every((p) => p.context === undefined));
+    } finally {
+      await h.close();
+    }
+  }));

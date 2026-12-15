@@ -63,7 +63,10 @@ export function fixture(
     }
     return Response.json({ success: true });
   };
-  const hooks: { beforeCommit?: () => Promise<void> } = {};
+  const hooks: {
+    beforeCommit?: () => Promise<void>;
+    beforeSleep?: () => Promise<void>;
+  } = {};
   async function start(token = "synthetic") {
     const channel = new WhatsAppAgentGateway({
       config,
@@ -73,6 +76,7 @@ export function fixture(
       autoPoll: false,
       now: () => now,
       sleep: async (ms) => {
+        if (hooks.beforeSleep) await hooks.beforeSleep();
         now += ms;
       },
       log,

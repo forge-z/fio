@@ -1053,7 +1053,7 @@ for (const [name, updates, expected] of [
     }),
   );
 
-test("cron output: interactive aggregates and reminders stay literal", () =>
+test("cron output: interactive blocks and reminders stay literal", () =>
   withDir("fio-literal-", async (dir) => {
     const f = fixture(dir, { FAKE_UPDATES: JSON.stringify(printUpdates) });
     await f.start();
@@ -1069,7 +1069,7 @@ test("cron output: interactive aggregates and reminders stay literal", () =>
       f.clock.now += 60000;
       await f.relay.tick();
       await f.relay.idle();
-      assert.deepEqual(f.texts, [narration + "\n\nNOTHING", "NOTHING"]);
+      assert.deepEqual(f.texts, [narration, "NOTHING", "NOTHING"]);
     } finally {
       await f.close();
     }

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { Store } from "../src/store.js";
 import { Relay } from "../src/relay.js";
@@ -115,13 +117,14 @@ async function relayChat(
   dir: string,
   agentEnv: Record<string, string> = {},
   overrides: Partial<BotConfig> = {},
+  respond?: (call: Call) => Response | undefined,
 ) {
-  const tg = fakeTelegram(({ method }) =>
-    method === "getUpdates"
+  const tg = fakeTelegram((call) =>
+    call.method === "getUpdates"
       ? ok(pending.splice(0))
-      : method === "editMessageText" && editRefused
+      : call.method === "editMessageText" && editRefused
         ? fail(400, "Bad Request: message is not modified")
-        : undefined,
+        : respond?.(call),
   );
   const pending: unknown[] = [];
   const store = new Store(":memory:");
@@ -148,6 +151,7 @@ async function relayChat(
   await relay.start();
   return {
     tg,
+    channel,
     relay,
     store,
     clock,
@@ -1112,11 +1116,12 @@ test("streamed chunks keep their spaces and pre-tool narration is not glued to t
       await h.deliver(update({ text: "check" }));
       const sends = h.tg.sends().map((call) => call.body);
       assert.deepEqual(sends, [
+        { chat_id: String(OWNER), text: "I'll check the files." },
         { chat_id: String(OWNER), text: "… Read files" },
         {
           chat_id: String(OWNER),
-          text: "I'll check the files.\n\nFound 2 issues:\n- one and more.",
-          entities: [{ type: "bold", offset: 29, length: 1 }],
+          text: "Found 2 issues:\n- one and more.",
+          entities: [{ type: "bold", offset: 6, length: 1 }],
         },
       ]);
     } finally {
@@ -1208,3 +1213,184 @@ test("native quote survives Telegram splits with UTF-16 and inner styles", async
     await h.close();
   }
 });
+
+test("Telegram sends a complete formatted block while the tool is blocked", () =>
+  withDir("fio-live-", async (dir) => {
+    const gate = join(dir, "resume");
+    const h = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        "**In",
+        { thought: "secret" },
+        "spect**",
+        " now",
+        { tool: "private title" },
+        { waitFor: gate },
+        "Done.",
+      ]),
+    });
+    try {
+      await h.push(
+        update({ text: "go", message_thread_id: 17, is_topic_message: true }),
+      );
+      await h.waitFor(() => existsSync(gate + ".blocked"));
+      await h.waitFor((c) => c.method === "sendMessage", 1500);
+      assert.deepEqual(
+        h.tg.sends().map((c) => c.body),
+        [
+          {
+            chat_id: String(OWNER),
+            message_thread_id: 17,
+            text: "Inspect now",
+            entities: [{ type: "bold", offset: 0, length: 7 }],
+          },
+        ],
+      );
+      writeFileSync(gate, "");
+      await h.relay.idle();
+      assert.deepEqual(
+        h.tg.sends().map((c) => c.body.text),
+        ["Inspect now", "Done."],
+      );
+    } finally {
+      await h.close();
+    }
+  }));
+
+for (const stop of [false, true])
+  test(
+    "Telegram approval waits for progress" +
+      (stop ? " and expires on /stop" : ""),
+    () =>
+      withDir("fio-live-approval-", async (dir) => {
+        const h = await relayChat(dir, {
+          FAKE_SCRIPT: JSON.stringify([
+            "First",
+            { tool: "one" },
+            "Second",
+            { tool: "two" },
+          ]),
+          FAKE_WAIT_PERMISSION: "1",
+        });
+        const send = h.channel.sendText.bind(h.channel);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        h.channel.sendText = async (...args) => {
+          if (args[1] === "First") await gate;
+          return send(...args);
+        };
+        try {
+          await h.push(update({ text: "go" }));
+          await h.waitFor(
+            () => !!h.store.get("SELECT 1 FROM outbox WHERE state='sending'"),
+          );
+          if (stop) await h.push(update({ text: "/stop" }));
+          release();
+          if (!stop) {
+            const card = await h.waitFor((c) => !!keyboard(c)?.length);
+            assert.deepEqual(
+              h.tg
+                .sends()
+                .slice(0, 2)
+                .map((c) => c.body.text),
+              ["First", "Second"],
+            );
+            await h.push(press(keyboard(card)![0]![0]!.callback_data, 3));
+          }
+          await h.relay.idle();
+          const sent = h.tg.sends().map((c) => c.body.text);
+          if (stop) assert.deepEqual(sent, ["First", "Stopped."]);
+          else assert.equal(sent.at(-1), "permission: selected allow");
+        } finally {
+          release();
+          await h.close();
+        }
+      }),
+  );
+
+test("Telegram private approval stays literal behind offline progress", () =>
+  withDir("fio-literal-approval-", async (dir) => {
+    let offline = true;
+    const h = await relayChat(
+      dir,
+      {
+        FAKE_SCRIPT: JSON.stringify(["First", { tool: "one" }]),
+        FAKE_WAIT_PERMISSION: "1",
+        FAKE_PERMISSION_TITLE: "Archive *backup*",
+      },
+      {},
+      ({ body }) => {
+        if (offline && body.text === "First") {
+          offline = false;
+          throw new Error("offline", { cause: { code: "ECONNREFUSED" } });
+        }
+      },
+    );
+    try {
+      await h.push(update({ text: "go" }));
+      const approval = await h.waitFor((c) =>
+        String(c.body.text).includes("Reply with the number"),
+      );
+      assert.match(String(approval.body.text), /Archive \*backup\*/);
+      assert.equal(approval.body.entities, undefined);
+      await h.deliver(update({ text: "3" }));
+      assert.equal(
+        h.tg.sends().at(-1)?.body.text,
+        "permission: selected reject",
+      );
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("Telegram partial progress stays uncertain and never replays the first part", () =>
+  withDir("fio-partial-", async (dir) => {
+    const first = "x".repeat(4096);
+    const h = await relayChat(
+      dir,
+      {
+        FAKE_SCRIPT: JSON.stringify([first + "tail", { tool: "one" }, "Done"]),
+      },
+      {},
+      ({ body }) => (body.text === "tail" ? fail(400, "refused") : undefined),
+    );
+    try {
+      await h.deliver(update({ text: "go" }));
+      await h.relay.flush();
+      const texts = h.tg.sends().map((c) => String(c.body.text));
+      assert.deepEqual(texts.slice(0, 2), [first, "tail"]);
+      assert.match(texts[2], /deliver/i);
+      assert.deepEqual(texts.slice(3), ["Done"]);
+      assert.equal(
+        h.store.get<{ state: string }>(
+          "SELECT state FROM outbox ORDER BY id LIMIT 1",
+        )?.state,
+        "uncertain",
+      );
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("Telegram reports a refused final after progress without repeating any block", () =>
+  withDir("fio-final-", async (dir) => {
+    const h = await relayChat(
+      dir,
+      {
+        FAKE_SCRIPT: JSON.stringify(["First", { tool: "one" }, "Done"]),
+      },
+      {},
+      ({ body }) => (body.text === "Done" ? fail(400, "refused") : undefined),
+    );
+    try {
+      await h.deliver(update({ text: "go" }));
+      await h.relay.flush();
+      const texts = h.tg.sends().map((c) => String(c.body.text));
+      assert.deepEqual(texts.slice(0, 2), ["First", "Done"]);
+      assert.equal(texts.length, 3);
+      assert.match(texts[2], /deliver/i);
+    } finally {
+      await h.close();
+    }
+  }));

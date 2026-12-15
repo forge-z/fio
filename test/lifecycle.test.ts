@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
+import { ChannelNotSent, ChannelOffline } from "../src/channels/channel.js";
 import { Store } from "../src/store.js";
 import {
   fakeBot,
@@ -242,3 +243,342 @@ test("a failed agent turn logs a static line without the error text or chat ID",
     }
   });
 });
+
+test("interactive blocks ignore tool data, updates and thoughts and retain the full aggregate", () =>
+  withDir("fio-blocks-", async (dir) => {
+    const chunk = (text: string) => ({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text },
+    });
+    const tool = (toolCallId: string) => ({
+      sessionUpdate: "tool_call",
+      toolCallId,
+      title: "private",
+      rawInput: { arg: "secret" },
+    });
+    const updates = [
+      tool("empty"),
+      chunk("α"),
+      chunk(" "),
+      chunk("β"),
+      tool("one"),
+      tool("parallel"),
+      chunk("二"),
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "one",
+        status: "completed",
+        rawOutput: { value: "secret" },
+      },
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "secret" },
+      },
+      chunk("番"),
+      tool("two"),
+      chunk("  "),
+    ];
+    const h = await harness(
+      dir,
+      fakeBot(dir, {}, { FAKE_UPDATES: JSON.stringify(updates) }),
+    );
+    try {
+      await h.channel.push("go");
+      await h.relay.idle();
+      assert.deepEqual(h.channel.texts(), ["α β", "二番"]);
+      assert.equal(
+        h.store.get<{ reply_chars: number }>("SELECT reply_chars FROM turns")
+          ?.reply_chars,
+        "α β\n\n二番  ".length,
+      );
+      await h.channel.push("/recall assistant 二番");
+      await h.relay.idle();
+      assert.match(h.channel.texts().at(-1)!, /α β\n\n二番/);
+    } finally {
+      await h.close();
+    }
+  }));
+
+for (const offline of [false, true])
+  test(
+    "/stop drops late events and " +
+      (offline ? "offline progress" : "title previews"),
+    () =>
+      withDir("fio-stop-", async (dir) => {
+        // The fixture deliberately keeps emitting updates after cancellation.
+        const script = [
+          "First",
+          { tool: "one" },
+          { waitFor: join(dir, "resume") },
+          "Late",
+          { tool: "two" },
+          "Last",
+        ];
+        const bot = fakeBot(
+          dir,
+          { progressMessages: true },
+          { FAKE_SCRIPT: JSON.stringify(script) },
+        );
+        const h = await harness(dir, bot);
+        try {
+          h.channel.offline = offline;
+          await h.channel.push("go");
+          if (offline)
+            await until(
+              () =>
+                !!h.store.get(
+                  "SELECT 1 FROM outbox WHERE state='pending' AND text='… one'",
+                ),
+            );
+          else await h.channel.waitFor(/… one/);
+          await h.channel.push("/stop");
+          await h.relay.idle();
+          h.channel.offline = false;
+          await h.relay.flush();
+          assert.deepEqual(
+            h.channel.texts(),
+            offline ? ["Stopped."] : ["First", "… one", "Stopped."],
+          );
+        } finally {
+          await h.close();
+        }
+      }),
+  );
+
+for (const [name, end, expected] of [
+  [
+    "interrupted",
+    { stop: "max_tokens" },
+    /^partial\n\n\(The agent stopped: max_tokens\.\)$/,
+  ],
+  ["error", { fail: true }, /could not run this turn/],
+  ["cancelled", { stop: "cancelled" }, undefined],
+] as const)
+  test("progress followed by " + name, () =>
+    withDir("fio-end-", async (dir) => {
+      const store = new Store(":memory:");
+      const script = ["First", { tool: "one" }, "partial", end];
+      const bot = fakeBot(dir, {}, { FAKE_SCRIPT: JSON.stringify(script) });
+      const h = await harness(dir, bot, { store });
+      try {
+        await h.channel.push("go");
+        await h.relay.idle();
+        const texts = h.channel.texts();
+        assert.equal(texts[0], "First");
+        assert.equal(texts.length, expected ? 2 : 1);
+        if (expected) assert.match(texts[1], expected);
+        assert.doesNotMatch(texts.join(" "), /synthetic-secret/);
+      } finally {
+        await h.close();
+        store.close();
+      }
+    }),
+  );
+
+test("only user-facing message chunks reach interactive deliveries and recall", () =>
+  withDir("fio-audience-", async (dir) => {
+    const chunk = (text: string, role: string) => ({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text, annotations: { audience: [role] } },
+    });
+    const hidden = chunk("orchid", "assistant");
+    const updates = [
+      chunk("First", "user"),
+      hidden,
+      { sessionUpdate: "tool_call", toolCallId: "one", title: "secret" },
+      hidden,
+      chunk("OK", "user"),
+      hidden,
+    ];
+    const h = await harness(
+      dir,
+      fakeBot(dir, {}, { FAKE_UPDATES: JSON.stringify(updates) }),
+    );
+    try {
+      await h.channel.push("go");
+      await h.relay.idle();
+      assert.deepEqual(h.channel.texts(), ["First", "OK"]);
+      assert.equal(
+        h.store.get<{ reply_chars: number }>("SELECT reply_chars FROM turns")
+          ?.reply_chars,
+        "Firstorchid\n\norchidOKorchid".length,
+      );
+      await h.channel.push("/recall assistant First");
+      await h.relay.idle();
+      assert.match(h.channel.texts().at(-1)!, /First\n\nOK/);
+      assert.doesNotMatch(h.channel.texts().at(-1)!, /orchid/);
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("numbered approval requires confirmed delivery and an unexpired request", () =>
+  withDir("fio-approval-offline-", async (dir) => {
+    const h = await harness(
+      dir,
+      fakeBot(
+        dir,
+        {},
+        {
+          FAKE_SCRIPT: JSON.stringify(["First", { tool: "one" }]),
+          FAKE_WAIT_PERMISSION: "1",
+        },
+      ),
+    );
+    const pending = () =>
+      !!h.store.get("SELECT 1 FROM approvals WHERE state='pending'");
+    try {
+      h.channel.offline = true;
+      await h.channel.push("go");
+      await until(pending);
+      await h.channel.push("1");
+      assert.ok(pending(), "offline approval accepted a number");
+      await h.relay.flush();
+      h.channel.offline = false;
+      await h.relay.flush();
+      assert.equal(h.channel.texts()[0], "First");
+      assert.match(h.channel.texts()[1]!, /Reply with the number/);
+      h.clock.now += 11 * 60_000;
+      await h.channel.push("1");
+      assert.ok(pending(), "expired approval accepted a number");
+      h.clock.now -= 11 * 60_000;
+      await h.channel.push("3");
+      await h.channel.waitFor(/permission: selected reject/);
+      assert.equal(prompts(dir).length, 1);
+    } finally {
+      await h.close();
+    }
+  }));
+
+for (const approval of [false, true])
+  test(
+    "/stop during an offline retry withdraws " +
+      (approval ? "approval" : "progress"),
+    () =>
+      withDir("fio-stop-retry-", async (dir) => {
+        const h = await harness(
+          dir,
+          fakeBot(
+            dir,
+            {},
+            {
+              FAKE_SCRIPT: JSON.stringify(
+                approval ? [] : ["First", { tool: "one" }],
+              ),
+              FAKE_WAIT_PERMISSION: "1",
+            },
+          ),
+        );
+        try {
+          h.channel.offline = true;
+          await h.channel.push("go");
+          await until(
+            () =>
+              !!h.store.get("SELECT 1 FROM approvals WHERE state='pending'"),
+          );
+          await h.relay.flush();
+          const send = h.channel.sendText.bind(h.channel);
+          h.channel.sendText = async () => {
+            h.channel.sendText = send;
+            await h.channel.push("/stop");
+            // Keep the retry in flight until the turn has finished cancelling.
+            await until(() => !!h.store.get("SELECT 1 FROM turns"));
+            throw new ChannelOffline();
+          };
+          await h.relay.flush();
+          await h.relay.idle();
+          h.channel.offline = false;
+          await h.relay.flush();
+          assert.deepEqual(h.channel.texts(), ["Stopped."]);
+        } finally {
+          await h.close();
+        }
+      }),
+  );
+
+for (const state of ["failed", "uncertain"])
+  test("offline progress warns once when a later attempt is " + state, () =>
+    withDir("fio-retry-warning-", async (dir) => {
+      const h = await harness(
+        dir,
+        fakeBot(
+          dir,
+          {},
+          {
+            FAKE_SCRIPT: JSON.stringify(["Only block", { tool: "one" }]),
+          },
+        ),
+      );
+      try {
+        h.channel.offline = true;
+        await h.channel.push("go");
+        await h.relay.idle();
+        h.channel.offline = false;
+        const send = h.channel.sendText.bind(h.channel);
+        h.channel.sendText = async () => {
+          h.channel.sendText = send;
+          throw state === "failed"
+            ? new ChannelNotSent("refused")
+            : new Error("unknown");
+        };
+        await h.relay.flush();
+        await h.relay.flush();
+        assert.equal(
+          h.store.get<{ state: string }>(
+            "SELECT state FROM outbox WHERE text='Only block'",
+          )?.state,
+          state,
+        );
+        assert.equal(h.channel.sent.length, 1);
+        assert.match(h.channel.texts()[0]!, /deliver/i);
+      } finally {
+        await h.close();
+      }
+    }),
+  );
+
+test("approval timeout withdraws the offline request before sending the timeout notice", () =>
+  withDir("fio-approval-timeout-", async (dir) => {
+    const h = await harness(
+      dir,
+      fakeBot(dir, { approvals: { timeoutMinutes: 0.005 } }),
+    );
+    try {
+      h.channel.offline = true;
+      await h.channel.push("PERMISSION");
+      await until(
+        () => !!h.store.get("SELECT 1 FROM outbox WHERE state='pending'"),
+      );
+      h.channel.offline = false;
+      await h.relay.idle();
+      assert.match(h.channel.texts()[0]!, /timed out/);
+      assert.doesNotMatch(h.channel.texts().join(" "), /Reply with the number/);
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("a number cannot answer a Telegram approval card still in flight", () =>
+  withDir("fio-approval-card-", async (dir) => {
+    const h = await harness(dir, fakeBot(dir));
+    let release!: () => void;
+    const card = new Promise<string>((resolve) => {
+      release = () => resolve("card");
+    });
+    Object.assign(h.channel, { showMenu: () => card });
+    try {
+      await h.channel.push("PERMISSION");
+      await until(
+        () => !!h.store.get("SELECT 1 FROM approvals WHERE state='pending'"),
+      );
+      await h.channel.push("1");
+      assert.ok(h.store.get("SELECT 1 FROM approvals WHERE state='pending'"));
+      release();
+      await card;
+      await h.channel.push("3");
+      await h.channel.waitFor(/permission: selected reject/);
+    } finally {
+      release();
+      await h.close();
+    }
+  }));

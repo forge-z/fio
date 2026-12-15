@@ -5,6 +5,7 @@
  */
 
 export type ChannelId = "telegram" | "whatsapp" | "console";
+export type WhatsAppFormat = "markdown" | "approval" | "plain";
 
 /** One inbound message. `channel` is the channel that received it. */
 export interface InboundMessage {
@@ -100,8 +101,9 @@ export interface Channel {
       replyTo?: string;
       threadId?: number;
       literal?: boolean;
-      waFormat?: "markdown" | "approval";
+      waFormat?: WhatsAppFormat;
       scheduled?: boolean;
+      active?: () => boolean;
     },
   ): Promise<ChannelSendResult>;
   showCompaction?(
