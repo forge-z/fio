@@ -2725,6 +2725,7 @@ export class Relay {
     agent: AcpAgent,
     handoff?: string,
     recent = "",
+    recall = "",
   ): acp.ContentBlock[] {
     const caps = agent.capabilities.promptCapabilities ?? {};
     const media: acp.ContentBlock[] = [];
@@ -2763,7 +2764,7 @@ export class Relay {
     });
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
     const identity = `Your bot name is ${JSON.stringify(this.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
-    const text = `${lead}${recent}${this.automatic.context(batch)}${this.header(batch[0]!.channel, batch.length)}\n${identity}\n${bodies.join("\n\n")}`;
+    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }
 
@@ -2872,11 +2873,14 @@ export class Relay {
         chat.key === chat.chatId
           ? this.store.continuitySince(this.bot.name, chat.key)
           : undefined;
+      const recall = await this.automatic.recall(batch);
+      if (chat.cancelled || this.stopped) return;
       prompt = this.buildPrompt(
         batch,
         agent,
         handoff,
         since === undefined ? "" : this.automatic.continuity(batch, since),
+        recall,
       );
       chat.turn = {
         sessionId,
