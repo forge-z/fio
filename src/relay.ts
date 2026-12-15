@@ -53,6 +53,7 @@ import {
 import { selector, SessionSetupError, type Choices } from "./agents/options.js";
 import { configureChat } from "./agents/preferences.js";
 import { runtimeServers, startMcpOauthRefresh } from "./agents/mcp.js";
+import { drainMcpOauth } from "./mcp-oauth.js";
 import {
   checkMcpServers,
   describeMcpHealth,
@@ -209,7 +210,10 @@ interface ChatState {
   queue: InboundMessage[];
   batchSenders?: string[];
   chain: Promise<void>;
+  pendingSelections: Set<() => Promise<void>>;
   draining: boolean;
+  setup?: AbortController;
+  starting?: { controller: AbortController; pending: Promise<AcpAgent> };
   agent?: AcpAgent;
   /** Session id the live process has created or loaded. */
   loaded?: string;
@@ -225,7 +229,8 @@ interface ChatState {
     failedTools?: number;
   };
   approval?: PendingApproval;
-  handoff: boolean;
+  /** Only the active handoff prompt needs an ACP session/cancel. */
+  handoff?: string;
   forceRotate: boolean;
   effortWarning?: string;
   /** MCP server names given to the last session this chat opened. */
@@ -313,7 +318,7 @@ export class Relay {
   private cancelSwitch?: () => void;
   private readonly closingAgents = new Set<Promise<void>>();
   private readonly statusReplies = new Set<Promise<void>>();
-  private readonly statusAbort = new AbortController();
+  private readonly shutdown = new AbortController();
   private mcpHealthCache?: {
     key: string;
     at: number;
@@ -412,7 +417,7 @@ export class Relay {
       this.oauthRefresh = startMcpOauthRefresh(
         this.bot.mcpServers,
         dirname(this.store.file),
-        { log: (line) => this.log.warn(line) },
+        { shutdown: this.shutdown.signal, log: (line) => this.log.warn(line) },
       );
   }
 
@@ -680,16 +685,29 @@ export class Relay {
   }
 
   async stop() {
+    this.stopped = true;
+    this.shutdown.abort();
+    try {
+      await this.stopRelay();
+    } finally {
+      // A cleanup error must not abandon a grant already consumed by the issuer.
+      await drainMcpOauth(this.shutdown.signal);
+    }
+  }
+
+  private async stopRelay() {
     this.clearTemporary();
     this.automatic.close();
-    this.stopped = true;
-    this.statusAbort.abort();
     this.clearWhatsAppHarnessConfirm();
     this.cancelSwitch?.();
     this.oauthRefresh?.stop();
     clearInterval(this.scheduleTimer);
     clearInterval(this.cleanupTimer);
+    // Revoke MCP access synchronously, even if channel shutdown stalls.
+    this.taskAbort?.abort();
     for (const chat of this.chats.values()) {
+      chat.agent?.mcpProxy.close();
+      this.abortSetup(chat);
       chat.files?.tool.end();
       this.withdrawProgress(chat);
       chat.turn?.notice?.controller.abort();
@@ -724,7 +742,7 @@ export class Relay {
           item.queue.length > 0 ||
           !!item.turn ||
           !!item.approval ||
-          item.handoff ||
+          !!item.setup ||
           item.forceRotate,
       )
     );
@@ -834,6 +852,13 @@ export class Relay {
     }
   }
 
+  private abortSetup(chat: ChatState) {
+    chat.setup?.abort(new SessionSetupError("Session setup cancelled."));
+    const starting = chat.starting;
+    starting?.controller.abort();
+    return starting;
+  }
+
   /** Stops every agent process (sessions stay in the store). */
   async closeAgents() {
     this.taskAbort?.abort();
@@ -841,10 +866,13 @@ export class Relay {
       [...this.chats.values()].map(async (chat) => {
         clearTimeout(chat.idleTimer);
         chat.files?.close();
+        const starting = this.abortSetup(chat);
         const agent = chat.agent;
         chat.agent = undefined;
         chat.loaded = undefined;
         await agent?.close();
+        // The chat's queue handles startup errors. Wait for child cleanup here.
+        await starting?.pending.catch(() => {});
       }),
     );
   }
@@ -930,7 +958,9 @@ export class Relay {
         // The turn that asked holds the chat queue; answer right away.
         if (APPROVAL_BUTTON.test(token)) this.press(chat, message, token);
         else
-          this.schedule(chat, () => this.click(chat, message.messageId, token));
+          this.scheduleSelection(chat, () =>
+            this.click(chat, message.messageId, token),
+          );
       }
       return;
     }
@@ -1184,16 +1214,15 @@ export class Relay {
           !this.allowedWhatsAppOwner(message.chatId)
         )
           return;
-        this.schedule(chat, () => this.select(chat, field, selection[2]));
-        return;
-      }
-      if (message.senderId !== message.chatId) {
+      } else if (message.senderId !== message.chatId) {
         replyToSender(
           "Open a private chat with this bot to choose a model or reasoning effort.",
         );
         return;
       }
-      this.schedule(chat, () => this.select(chat, field, selection[2]));
+      this.scheduleSelection(chat, () =>
+        this.select(chat, field, selection[2]),
+      );
       return;
     }
     const command = parseCommand(text);
@@ -1308,8 +1337,8 @@ export class Relay {
         channel: message.channel,
         queue: [],
         chain: Promise.resolve(),
+        pendingSelections: new Set(),
         draining: false,
-        handoff: false,
         forceRotate: false,
         lastTyping: 0,
       };
@@ -1417,6 +1446,14 @@ export class Relay {
     if (delivery) this.deliveries.set(id, delivery);
     if (!this.stopped) void this.flush();
     return id;
+  }
+
+  // Selections live on the promise chain, outside the queue cleared by /stop.
+  private scheduleSelection(chat: ChatState, task: () => Promise<void>) {
+    chat.pendingSelections.add(task);
+    this.schedule(chat, async () => {
+      if (chat.pendingSelections.delete(task) && !this.stopped) await task();
+    });
   }
 
   private async click(chat: ChatState, messageId: string, token: string) {
@@ -1554,9 +1591,13 @@ export class Relay {
         );
         return;
       }
-      const { agent, row } = click ?? (await this.session(chat, false));
+      const { agent, row } =
+        click ??
+        (await this.withSessionSetup(chat, (signal) =>
+          this.session(chat, signal, false),
+        ));
       clearTimeout(chat.idleTimer);
-      if (this.stopped) return;
+      if (this.stopped || (!click && chat.cancelled)) return;
       if (this.isWhatsApp && !this.allowedWhatsAppOwner(chat.chatId)) return;
       const saved = this.store.preferences(this.bot.name, chat.key);
       // A stale preference must never lock the user out of the live menus.
@@ -1639,7 +1680,7 @@ export class Relay {
           : undefined,
       );
     } catch (error) {
-      if (this.stopped) return;
+      if (this.stopped || (!click && chat.cancelled)) return;
       if (this.isWhatsApp && !this.allowedWhatsAppOwner(chat.chatId)) return;
       await this.showSelection(
         chat,
@@ -1986,6 +2027,7 @@ export class Relay {
       try {
         const pending = await prepareSwitch({
           ...options,
+          signal: this.shutdown.signal,
           target: use[1],
           telegramDisplay: this.isTelegram || this.isWhatsApp,
           displayLabel,
@@ -2287,11 +2329,17 @@ export class Relay {
       case "stop": {
         const busy = !!(
           chat.turn ||
+          chat.setup ||
+          chat.forceRotate ||
+          chat.pendingSelections.size ||
           chat.draining ||
           chat.queue.length ||
           chat.approval
         );
         chat.cancelled = true;
+        chat.pendingSelections.clear();
+        this.abortSetup(chat);
+        chat.forceRotate = false;
         chat.files?.tool.end();
         chat.queue.length = 0;
         chat.stopTyping?.();
@@ -2302,7 +2350,9 @@ export class Relay {
           chat.turn.notice?.controller.abort();
           this.revokeScheduleGrant(chat);
           await chat.agent?.cancel(chat.turn.sessionId);
-        }
+        } else if (chat.handoff) {
+          await chat.agent?.cancel(chat.handoff);
+        } else if (busy) chat.agent?.mcpProxy.cancel();
         reply(busy ? "Stopped." : "Nothing to stop.");
         return;
       }
@@ -2313,11 +2363,15 @@ export class Relay {
         this.schedule(chat, async () => {
           if (!chat.forceRotate) return;
           try {
-            await this.rotateNow(chat);
+            await this.withSessionSetup(chat, (signal) =>
+              this.rotateNow(chat, signal),
+            );
+            if (chat.cancelled) return;
             reply(
               "New session started. The next message opens it with the handoff summary.",
             );
           } catch (error) {
+            if (chat.cancelled) return;
             if (!(error instanceof SessionSetupError)) throw error;
             reply(`Could not rotate the session. ${error.message}`);
           } finally {
@@ -2331,7 +2385,6 @@ export class Relay {
   private async drain(chat: ChatState) {
     try {
       while (chat.queue.length && !this.stopped) {
-        chat.cancelled = false;
         const batch = chat.queue.splice(0);
         chat.batchSenders = [
           ...new Set(batch.map((message) => message.senderId)),
@@ -2403,7 +2456,7 @@ export class Relay {
             this.serverScript("files"),
             this.now,
           );
-          if (this.stopped || !agent.alive) files.close();
+          if (this.stopped || signal?.aborted || !agent.alive) files.close();
           else {
             chat.files = files;
             servers.push(files.spec);
@@ -2415,6 +2468,8 @@ export class Relay {
           );
         }
       }
+      // File setup may have outlived /stop. Never reset a paused proxy then.
+      signal?.throwIfAborted();
       // The stdio child receives no agent environment or channel credentials.
       // Its opaque key only resolves during this session's ordinary turns.
       if (
@@ -2441,6 +2496,7 @@ export class Relay {
     // Configured servers are reported by /status from a real check.
     if (chat) chat.tools = servers.map((server) => server.name);
     const unavailable: number[] = [];
+    agent.mcpProxy.reset();
     const configured = await runtimeServers(
       this.bot.mcpServers,
       agent.capabilities,
@@ -2448,6 +2504,8 @@ export class Relay {
       dirname(this.store.file),
       {
         signal,
+        shutdown: this.shutdown.signal,
+        proxy: agent.mcpProxy,
         log: (line) => this.log.warn(line),
         onUnavailable: (index) => unavailable.push(index + 1),
       },
@@ -2478,16 +2536,40 @@ export class Relay {
   }
 
   private async agentFor(chat: ChatState) {
+    if (this.stopped) throw new SessionSetupError("Bot is stopped.");
     clearTimeout(chat.idleTimer);
     if (chat.agent?.alive) return chat.agent;
+    void chat.agent?.close();
     chat.agent = undefined;
     chat.loaded = undefined;
+    const controller = new AbortController();
+    const pending = this.startInteractiveAgent(chat, controller.signal);
+    chat.starting = { controller, pending };
+    try {
+      return await pending;
+    } catch (error) {
+      // A cancelled handoff must not fall through to a fresh session.
+      if (controller.signal.aborted)
+        throw new SessionSetupError("Agent startup cancelled.");
+      throw error;
+    } finally {
+      chat.starting = undefined;
+    }
+  }
+
+  private async startInteractiveAgent(chat: ChatState, signal: AbortSignal) {
     const agent = await AcpAgent.start({
       ...this.agentProcess(),
+      signal,
+      sessionTimeoutMs: 120_000,
       // Agent stderr can echo prompts or credentials, even before session setup.
       log: { info() {}, warn() {}, error() {} },
       onPermission: (request) => this.permission(chat, request),
     });
+    if (signal.aborted || this.stopped) {
+      await agent.close();
+      throw new SessionSetupError("Agent startup cancelled.");
+    }
     chat.agent = agent;
     this.agentLabel = agent.info
       ? `${agent.info.name} ${agent.info.version}`
@@ -2528,12 +2610,31 @@ export class Relay {
     return undefined;
   }
 
-  private async rotateNow(chat: ChatState) {
+  // The chat queue serializes setup. Keep one cancellation generation through
+  // handoff, close and any fallback, independent of the warm agent's lifetime.
+  private async withSessionSetup<T>(
+    chat: ChatState,
+    run: (signal: AbortSignal) => Promise<T>,
+  ) {
+    const controller = new AbortController();
+    chat.setup = controller;
+    chat.cancelled = false;
+    try {
+      return await run(controller.signal);
+    } finally {
+      chat.setup = undefined;
+      // ACP resets the proxy on a failed open or when closing a late session.
+      if (controller.signal.aborted) chat.agent?.mcpProxy.cancel();
+    }
+  }
+
+  private async rotateNow(chat: ChatState, signal: AbortSignal) {
     chat.forceRotate = false;
     // A new session starts without a pending procedure-use signal.
     this.automatic.resetUse(chat.chatId);
     const row = this.store.activeSession(this.bot.name, chat.key);
-    if (row) await this.rotate(chat, row, "/new");
+    if (row) await this.rotate(chat, row, "/new", signal);
+    signal.throwIfAborted();
     // Other accounts' sessions for this chat end too, even with none active here.
     this.store.resetChat(this.bot.name, chat.key, "/new", this.now());
   }
@@ -2543,25 +2644,39 @@ export class Relay {
    * is saved to `handoff/<timestamp>.md` and given to the next session's first
    * prompt. A session that cannot answer is ended without one.
    */
-  private async rotate(chat: ChatState, row: SessionRow, reason: string) {
+  private async rotate(
+    chat: ChatState,
+    row: SessionRow,
+    reason: string,
+    signal: AbortSignal,
+  ) {
     const started = this.now();
     let summary: string | undefined;
     let result: PromptResult | undefined;
     let failure: string | undefined;
-    chat.handoff = true;
     try {
       const agent = await this.agentFor(chat);
+      signal.throwIfAborted();
       if (chat.loaded !== row.session_id) {
         if (!agent.canLoad)
           throw new Error(
             "the old process is gone and the agent cannot load sessions",
           );
         // Handoff only: the next interactive session reports its own availability.
-        const { servers } = await this.mcpServers(agent, chat);
-        await agent.loadSession(row.session_id, this.bot.agent.cwd, servers);
-        chat.loaded = row.session_id;
+        const { servers } = await this.mcpServers(agent, chat, signal);
+        signal.throwIfAborted();
+        await agent.loadSession(
+          row.session_id,
+          this.bot.agent.cwd,
+          servers,
+          signal,
+        );
+        if (chat.agent === agent) chat.loaded = row.session_id;
+        signal.throwIfAborted();
       }
-      await this.applyPreferences(chat, agent, row);
+      await this.applyPreferences(chat, agent, row, signal);
+      signal.throwIfAborted();
+      chat.handoff = row.session_id;
       result = await agent.prompt(row.session_id, [
         { type: "text", text: HANDOFF_PROMPT },
       ]);
@@ -2571,7 +2686,18 @@ export class Relay {
       if (error instanceof SessionSetupError) throw error;
       failure = error instanceof Error ? error.message : String(error);
     } finally {
-      chat.handoff = false;
+      chat.handoff = undefined;
+    }
+    // Closing an agent can reject the prompt or race a successful summary.
+    // Keep the binding until the handoff has finished without cancellation.
+    signal.throwIfAborted();
+    // Even agents advertising session/load can lose the session on close.
+    const path = summary ? this.saveHandoff(chat, row, summary) : undefined;
+    if (chat.agent && chat.loaded === row.session_id) {
+      // closeSession revokes the live binding even if /stop keeps the row.
+      chat.loaded = undefined;
+      await chat.agent.closeSession(row.session_id, { retireOnFailure: true });
+      signal.throwIfAborted();
     }
     if (result || failure)
       this.store.recordTurn({
@@ -2587,16 +2713,7 @@ export class Relay {
         stopReason: result?.stopReason,
         error: failure,
       });
-    if (summary) {
-      const path = this.memory.saveHandoff(summary);
-      this.store.saveHandoff(
-        this.bot.name,
-        chat.key,
-        row.session_id,
-        path,
-        summary,
-        this.now(),
-      );
+    if (path) {
       this.log.info(
         `session ${row.session_id} rotated (${reason}); handoff saved to ${path}.`,
       );
@@ -2606,16 +2723,26 @@ export class Relay {
       );
     }
     this.store.endSession(row.id, reason, this.now());
-    if (chat.agent && chat.loaded === row.session_id) {
-      await chat.agent.closeSession(row.session_id);
-      chat.loaded = undefined;
-    }
+  }
+
+  private saveHandoff(chat: ChatState, row: SessionRow, summary: string) {
+    const path = this.memory.saveHandoff(summary);
+    this.store.saveHandoff(
+      this.bot.name,
+      chat.key,
+      row.session_id,
+      path,
+      summary,
+      this.now(),
+    );
+    return path;
   }
 
   private async applyPreferences(
     chat: ChatState,
     agent: AcpAgent,
     row: SessionRow,
+    signal: AbortSignal,
   ) {
     const saved = this.store.preferences(this.bot.name, chat.key);
     const { warning } = await configureChat(
@@ -2624,17 +2751,23 @@ export class Relay {
       this.bot.agent,
       saved,
     );
+    signal.throwIfAborted();
     if (warning && chat.effortWarning !== warning) this.say(chat, warning);
     chat.effortWarning = warning;
   }
 
   /** The session the next prompt goes to, plus the handoff its first prompt carries. */
-  private async session(chat: ChatState, rotateIfDue = true) {
+  private async session(
+    chat: ChatState,
+    signal: AbortSignal,
+    rotateIfDue = true,
+  ) {
     let row = this.store.activeSession(this.bot.name, chat.key);
     if (row && rotateIfDue) {
       const reason = chat.forceRotate ? "/new" : this.rotationReason(row);
       if (reason) {
-        await this.rotate(chat, row, reason);
+        await this.rotate(chat, row, reason, signal);
+        signal.throwIfAborted();
         row = undefined;
       }
     }
@@ -2642,13 +2775,24 @@ export class Relay {
       this.store.resetChat(this.bot.name, chat.key, "/new", this.now());
     if (rotateIfDue) chat.forceRotate = false;
     const agent = await this.agentFor(chat);
+    signal.throwIfAborted();
+    let replaceReason: string | undefined;
     if (row && chat.loaded !== row.session_id) {
       if (agent.canLoad) {
-        const { servers, notice } = await this.mcpServers(agent, chat);
+        const { servers, notice } = await this.mcpServers(agent, chat, signal);
+        signal.throwIfAborted();
         try {
-          await agent.loadSession(row.session_id, this.bot.agent.cwd, servers);
-          chat.loaded = row.session_id;
+          await agent.loadSession(
+            row.session_id,
+            this.bot.agent.cwd,
+            servers,
+            signal,
+          );
+          // A successful late load is still open in this process.
+          if (chat.agent === agent) chat.loaded = row.session_id;
+          signal.throwIfAborted();
         } catch (error) {
+          signal.throwIfAborted();
           if (
             error instanceof AgentExited ||
             error instanceof SessionSetupError
@@ -2657,22 +2801,27 @@ export class Relay {
           this.log.warn(
             `could not load session ${row.session_id} (${error instanceof Error ? error.message : "error"}); starting a new one.`,
           );
-          this.store.endSession(row.id, "load failed", this.now());
-          row = undefined;
+          replaceReason = "load failed";
         }
-        if (row && notice) this.say(chat, notice);
+        if (!replaceReason && notice) this.say(chat, notice);
       } else {
-        this.store.endSession(
-          row.id,
-          "process gone, no loadSession",
-          this.now(),
-        );
-        row = undefined;
+        replaceReason = "process gone, no loadSession";
       }
     }
-    if (!row) {
-      const { servers, notice } = await this.mcpServers(agent, chat);
-      const { sessionId } = await agent.newSession(this.bot.agent.cwd, servers);
+    if (!row || replaceReason) {
+      const { servers, notice } = await this.mcpServers(agent, chat, signal);
+      signal.throwIfAborted();
+      const { sessionId } = await agent.newSession(
+        this.bot.agent.cwd,
+        servers,
+        signal,
+      );
+      // A late new session has no durable binding to resume.
+      if (signal.aborted && chat.agent === agent)
+        await agent.closeSession(sessionId, { retireOnFailure: true });
+      signal.throwIfAborted();
+      if (row && replaceReason)
+        this.store.endSession(row.id, replaceReason, this.now());
       if (notice) this.say(chat, notice);
       row = this.store.startSession(
         this.bot.name,
@@ -2682,7 +2831,8 @@ export class Relay {
       );
       chat.loaded = sessionId;
     }
-    if (rotateIfDue) await this.applyPreferences(chat, agent, row);
+    if (rotateIfDue) await this.applyPreferences(chat, agent, row, signal);
+    signal.throwIfAborted();
     const handoff =
       row.turns === 0
         ? this.store.latestHandoff(this.bot.name, chat.key)?.text
@@ -2865,7 +3015,10 @@ export class Relay {
     let result: PromptResult | undefined;
     let failure: unknown;
     try {
-      const { agent, row, handoff } = await this.session(chat);
+      const { agent, row, handoff } = await this.withSessionSetup(
+        chat,
+        (signal) => this.session(chat, signal),
+      );
       if (chat.cancelled || this.stopped) return;
       sessionId = row.session_id;
       // Only after a harness switch, and never for a Telegram topic.
@@ -3004,6 +3157,7 @@ export class Relay {
       });
       this.store.countTurn(row.id, this.now(), result.context);
     } catch (error) {
+      if (chat.cancelled && !chat.turn) return;
       // A prompt error can echo tool arguments or credentials.
       failure =
         interactive && sessionId && !(error instanceof AgentExited)
@@ -3351,7 +3505,8 @@ export class Relay {
       dataDir: dirname(this.store.file),
       capabilities,
       cwd: this.bot.agent.cwd,
-      signal: this.statusAbort.signal,
+      signal: this.shutdown.signal,
+      oauth: { shutdown: this.shutdown.signal },
       ...this.options.mcpHealth,
     });
     this.mcpHealthCache = { key, at: now, result };

@@ -204,6 +204,7 @@ for (const mode of ["SDK", "stdio"])
               const client = new Client({ name: child.FAKE_WEB, version: "1" });
               return {
                 capabilities: {},
+                mcpProxy: { reset() {}, close() {} },
                 exited: new Promise(() => {}),
                 choose: () => [],
                 close: () => client.close(),

@@ -18,6 +18,7 @@ import { test } from "node:test";
 import { parse, stringify } from "yaml";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited } from "../src/agents/acp.js";
+import { McpOauthProxy } from "../src/agents/mcp-proxy.js";
 import { AgentTimeout } from "../src/agents/errors.js";
 import type {
   Channel,
@@ -1387,6 +1388,53 @@ test("two bots sharing one Pi profile keep independent model, effort and session
     }
   });
 });
+
+test("shutdown revokes the validation agent's MCP proxy before channel stop", (t) =>
+  withDir("fio-switch-stop-", async (dir) => {
+    const w = world(dir);
+    const h = await relayFor(dir, w);
+    const proxy = new McpOauthProxy();
+    const request = new AbortController();
+    let entered!: () => void, release!: () => void;
+    const validating = new Promise<void>((resolve) => (entered = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const start = t.mock.method(
+      AcpAgent,
+      "start",
+      async ({ signal }: Parameters<typeof AcpAgent.start>[0]) => {
+        signal?.addEventListener("abort", () => proxy.close());
+        return {
+          mcpProxy: proxy,
+          async newSession(_cwd: string, servers: unknown[]) {
+            if (servers.length) {
+              proxy["active"].add(request);
+              entered();
+              await gate;
+            }
+            return { sessionId: "test" };
+          },
+          async closeSession() {},
+          async close() {
+            proxy.close();
+          },
+        };
+      },
+    );
+    const stop = t.mock.method(h.channel, "stop", () => gate);
+    await h.channel.push("/harness use pi");
+    await validating;
+    const closing = h.close();
+    try {
+      assert.equal(stop.mock.callCount(), 1);
+      assert.ok(request.signal.aborted);
+      assert.ok(start.mock.calls[0].arguments[0].signal?.aborted);
+    } finally {
+      release();
+      await closing;
+    }
+    assert.equal(h.restarts(), 0);
+    assert.equal(readFileSync(w.file, "utf8"), w.yaml);
+  }));
 
 test("relay.stop during validation cancels switch without writing config or hitting a closed store", async () => {
   await withDir("fio-switch-stop-", async (dir) => {
