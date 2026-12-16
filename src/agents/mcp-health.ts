@@ -52,13 +52,15 @@ export interface McpHealthOptions {
   signal?: AbortSignal;
   fetch?: typeof fetch;
   oauth?: OauthOptions;
+  /** Check current credentials without refreshing or writing Fio state. */
+  readOnly?: boolean;
 }
 
 export const MCP_HEALTH_TIMEOUT_MS = 5000;
 const MAX_PAGES = 20;
 
 // Starting a package runner could download and install code. Never do it to check.
-function packageRunner(command: string) {
+export function packageRunner(command: string) {
   return /^(npx|npm|pnpm|yarn|bunx?|uvx?|pipx|deno)(\.cmd|\.exe)?$/i.test(
     basename(command),
   );
@@ -121,6 +123,7 @@ async function checkMcpServer(
         {
           ...options.oauth,
           botName: options.botName,
+          readOnly: options.readOnly,
           proxy,
           signal: deadline.signal,
         },

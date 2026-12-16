@@ -34,6 +34,7 @@ import {
   type FioConfig,
 } from "./config.js";
 import { harnessKey } from "./harness-switch.js";
+import { doctor } from "./doctor.js";
 import { readSecret } from "./secrets.js";
 import {
   listenRestart,
@@ -51,6 +52,7 @@ const USAGE = `Usage:
   fio run [--config fio.yaml]                Run enabled bots.
   fio chat --bot <name> [--config fio.yaml]  Talk to one bot in this terminal.
   fio telemetry --bot <name> [--hours N]     Show bot usage (1-168h, default 24).
+  fio doctor [--config fio.yaml] [--json]    Diagnose local state and connectivity.
   fio check-whatsapp --bot <name>            Check a WhatsApp Agent API key.
 
 Scripted setup: fio setup agent | mcp | harness; fio setup web (see README).
@@ -564,6 +566,7 @@ export async function main(argv: string[]) {
     return;
   }
   if (command === "telemetry") return telemetry(rest);
+  if (command === "doctor") return doctor(rest);
   const file = configPath(rest, process.env, process.cwd());
   if (command === "login") {
     const [name, option, path] = rest;

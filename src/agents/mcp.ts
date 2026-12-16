@@ -156,7 +156,7 @@ function oauthRoute(
   dataDir: string,
   ref: string,
   server: HttpServer,
-  options: RuntimeOptions,
+  options: RuntimeOptions & { readOnly?: boolean },
 ) {
   const saved = oauthSecret(dataDir, ref, server, options.botName).read();
   const { access: _access, refresh: _refresh, ...initial } = saved;
@@ -172,6 +172,16 @@ function oauthRoute(
         if (!sameOauthGrant(c, initial))
           throw new McpOauthError("OAuth grant changed.", "mismatch");
         return c;
+      }
+      function readAccess() {
+        const latest = currentMcpOauthAccess(read(), options.now, secret.guard);
+        checkHeader(latest);
+        return latest;
+      }
+      if (options.readOnly) {
+        signal?.throwIfAborted();
+        readAccess();
+        return readAccess;
       }
       const access = ensureMcpOauthAccess({
         ...options,
@@ -191,11 +201,7 @@ function oauthRoute(
         ]);
       else await access;
       // A preventive refresh may have rotated or blocked this grant during DNS.
-      return () => {
-        const latest = currentMcpOauthAccess(read(), options.now, secret.guard);
-        checkHeader(latest);
-        return latest;
-      };
+      return readAccess;
     },
   };
 }
@@ -271,6 +277,7 @@ export async function runtimeServers(
   options: RuntimeOptions & {
     signal?: AbortSignal;
     proxy?: McpOauthProxy;
+    readOnly?: boolean;
     log?: Log;
     /** Relay sessions may omit a server. Setup and health checks stay strict. */
     onUnavailable?: (index: number) => void;

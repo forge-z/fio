@@ -6,6 +6,7 @@ import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
 import { PassThrough, Readable } from "node:stream";
 import { AcpAgent } from "../src/agents/acp.js";
+import { checkMcpServers } from "../src/agents/mcp-health.js";
 import { McpOauthProxy } from "../src/agents/mcp-proxy.js";
 import type { McpServerConfig } from "../src/config.js";
 import {
@@ -116,6 +117,44 @@ function clock(t: TestContext) {
 }
 const stored = (dir: string, ref: string) =>
   JSON.parse(readSecret(dir, ref)!) as ReturnType<typeof credential>;
+
+test("read-only MCP health checks use live credentials but do not rotate expired ones", () =>
+  withDir("fio-oauth-readonly-", async (dir) => {
+    const fake = executor();
+    const expired = newRef("oauth", "one");
+    const live = newRef("oauth", "one");
+    const now = Date.now();
+    const old = credential("expired.example", now - MIN);
+    saveSecrets(
+      dir,
+      new Map([
+        [expired, JSON.stringify(old)],
+        [live, JSON.stringify(credential("live.example", now + MIN))],
+      ]),
+    );
+    const headers: (string | null)[] = [];
+    const checks = await checkMcpServers(
+      [server(expired, "expired"), server(live, "live")],
+      {
+        botName: "one",
+        dataDir: dir,
+        env: {},
+        readOnly: true,
+        oauth: fake.options,
+        fetch: async (_, init) => {
+          headers.push(new Headers(init?.headers).get("Authorization"));
+          return new Response(null, { status: 401 });
+        },
+      },
+    );
+    assert.deepEqual(
+      checks.map(({ health }) => health.state),
+      ["signin", "unauthorized"],
+    );
+    assert.deepEqual(headers, ["Bearer access"]);
+    assert.deepEqual(fake.posts, []);
+    assert.deepEqual(stored(dir, expired), old);
+  }));
 
 test("background refresh runs 5 minutes before expiry and stops on lifecycle stop", (t) =>
   withDir("fio-oauth-bg-", async (dir) => {
