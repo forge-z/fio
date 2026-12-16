@@ -286,7 +286,7 @@ function missingOpenCode(t: TestContext, install = "") {
     `#!${process.execPath}
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
-assert.deepEqual(process.argv.slice(2), ["install","--prefix",${JSON.stringify(join(dir, "harnesses/opencode"))},"--no-audit","--no-fund","opencode-ai"]);
+assert.deepEqual(process.argv.slice(2), ["install","--prefix",${JSON.stringify(join(dir, "harnesses/opencode"))},"--no-audit","--no-fund","--save-exact",...${JSON.stringify(PRESETS.opencode.packages)}]);
 fs.appendFileSync("calls", "npm\\n");
 ${install}
 fs.copyFileSync("provider", ${JSON.stringify(join(bin, "opencode"))});
