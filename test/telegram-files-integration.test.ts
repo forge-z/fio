@@ -103,7 +103,10 @@ for (const lost of [false, true])
           kind: "document",
           caption: "result",
         };
+        writeFileSync(join(dir, "report.csv"), "a,b");
         const args = [
+          { path: "report.csv" },
+          { path: join(dir, "report.csv") },
           { path: ".env" },
           { path: "alias.zip" },
           { path: join(other, "foreign.zip") },
@@ -167,8 +170,16 @@ for (const lost of [false, true])
           assert.ok(!JSON.stringify(log).includes(bytes.toString("base64")));
           assert.deepEqual(
             results.map((x) => Boolean(x.params.isError)),
-            [true, true, true, true, lost, ...(lost ? [true] : [])],
+            [true, true, true, true, true, true, lost, ...(lost ? [true] : [])],
           );
+          for (const result of results.slice(0, 2)) {
+            const error = JSON.stringify(result.params);
+            assert.ok(
+              error.includes(root),
+              "provide the conversation directory",
+            );
+            assert.ok(!error.includes("report.csv"));
+          }
           assert.equal(uploads.length, 1);
           const form = uploads[0]!;
           assert.equal(form.get("chat_id"), "-1009");
@@ -178,7 +189,7 @@ for (const lost of [false, true])
           assert.equal(file.name, "bundle.zip");
           assert.deepEqual(Buffer.from(await file.arrayBuffer()), bytes);
           assert.match(
-            JSON.stringify(results[4]?.params),
+            JSON.stringify(results[6]?.params),
             lost ? /uncertain|unconfirmed|unknown|ambiguous/i : /251/,
           );
         } finally {
