@@ -14,6 +14,7 @@ import type { McpServerConfig } from "../config.js";
 import type { OauthOptions } from "../mcp-oauth.js";
 import { secretKind } from "../secrets.js";
 import { McpCredentialError, runtimeServers } from "./mcp.js";
+import { McpOauthProxy } from "./mcp-proxy.js";
 import { SessionSetupError } from "./options.js";
 
 /**
@@ -39,6 +40,7 @@ export interface McpServerHealth {
 }
 
 export interface McpHealthOptions {
+  botName?: string;
   env: NodeJS.ProcessEnv;
   dataDir: string;
   /** The running agent's capabilities. Unknown while no agent runs. */
@@ -99,6 +101,14 @@ async function checkMcpServer(
   );
   if (options.signal?.aborted) stop();
   else options.signal?.addEventListener("abort", stop, { once: true });
+  // Use the same DNS-pinned connection as a live session. An injected
+  // transport handles its own connections in isolated checks.
+  const proxy =
+    !options.fetch &&
+    server.type === "http" &&
+    secretKind(server.bearerEnv ?? "") === "login"
+      ? new McpOauthProxy()
+      : undefined;
   let close: (() => Promise<void>) | undefined;
   const run = async (): Promise<McpHealth> => {
     let spec: acp.McpServer;
@@ -108,7 +118,12 @@ async function checkMcpServer(
         { mcpCapabilities: { http: true } },
         options.env,
         options.dataDir,
-        { ...options.oauth, signal: deadline.signal },
+        {
+          ...options.oauth,
+          botName: options.botName,
+          proxy,
+          signal: deadline.signal,
+        },
       );
     } catch (error) {
       if (error instanceof McpCredentialError) return { state: "signin" };
@@ -143,6 +158,7 @@ async function checkMcpServer(
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", stop);
     // Closing a stdio server can wait for it to exit. Do not hold the answer.
+    proxy?.close();
     void close?.();
   }
 }
@@ -153,8 +169,8 @@ export function mcpTransport(
   options: Pick<McpHealthOptions, "fetch" | "cwd">,
 ): Transport {
   if ("type" in spec && spec.type === "http") {
-    const pinned =
-      server.type === "http" && secretKind(server.bearerEnv ?? "") === "custom";
+    const kind = server.type === "http" && secretKind(server.bearerEnv ?? "");
+    const pinned = kind === "custom" || kind === "login";
     const endpoint = new URL(spec.url);
     return new StreamableHTTPClientTransport(endpoint, {
       requestInit: {

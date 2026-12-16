@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isolateProfileEnv } from "./profiles.js";
-import { verifiedExecutorOauth } from "./mcp-oauth.js";
+import { verifiedExecutorOauth, verifiedCustomOauth } from "./mcp-oauth.js";
 import {
   allowsHeader,
   customBearer,
@@ -876,9 +876,14 @@ export function inspectConfig(
           const stored = credential(ref)!;
           const value =
             kind === "custom" ? customBearer(stored, server.url) : stored;
-          if (kind === "oauth") {
+          if (kind === "oauth" || kind === "login") {
             const c = JSON.parse(value);
-            if (!verifiedExecutorOauth(c, c.executorUrl)) throw new Error();
+            if (
+              !(kind === "login"
+                ? verifiedCustomOauth(c, bot.name, server.name, server.url)
+                : verifiedExecutorOauth(c, c.executorUrl))
+            )
+              throw new Error();
             for (const token of [c.access, c.refresh])
               if (token) privateValues.add(token);
           } else privateValues.add(value);

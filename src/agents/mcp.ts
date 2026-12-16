@@ -7,15 +7,18 @@ import {
   customBearer,
   readSecret,
   refreshSecret,
+  refreshGuard,
   secretKind,
 } from "../secrets.js";
 import {
   currentMcpOauthAccess,
   ensureMcpOauthAccess,
   McpOauthError,
-  sameExecutorGrant,
+  sameOauthGrant,
+  oauthResource,
+  verifiedCustomOauth,
   verifiedExecutorOauth,
-  type McpOauthCredential,
+  type OauthCredential,
   type OauthOptions,
 } from "../mcp-oauth.js";
 import type { McpOauthProxy } from "./mcp-proxy.js";
@@ -36,38 +39,46 @@ function report(error: unknown, log?: Log) {
       : "MCP OAuth refresh: stage=unknown category=internal.",
   );
 }
-function oauthSecret(dataDir: string, ref: string) {
+type HttpServer = Extract<McpServerConfig, { type: "http" }>;
+type RuntimeOptions = OauthOptions & { botName?: string };
+function oauthSecret(
+  dataDir: string,
+  ref: string,
+  server: HttpServer,
+  botName?: string,
+) {
   let previous: string;
   return {
-    read(): McpOauthCredential {
+    guard: refreshGuard(dataDir, ref),
+    read(): OauthCredential {
       try {
         previous = readSecret(dataDir, ref)!;
         const value = JSON.parse(previous);
-        if (value && typeof value === "object") return value;
+        if (
+          secretKind(ref) === "login"
+            ? verifiedCustomOauth(value, botName, server.name, server.url)
+            : verifiedExecutorOauth(value, value?.executorUrl)
+        )
+          return value;
       } catch {}
-      const error = new McpOauthError(
-        "Sign in to Executor again.",
-        "unreadable",
-      );
+      const error = new McpOauthError("Sign in again.", "unreadable");
       error.diagnostic = { stage: "read", category: "unreadable", ms: 0 };
+      error.retryable = true;
       throw error;
     },
-    write: (credential: McpOauthCredential) =>
+    write: (credential: OauthCredential) =>
       refreshSecret(dataDir, ref, previous, JSON.stringify(credential)),
   };
 }
 
 const LEAD = 5 * 60_000;
 const DAY = 24 * 60 * 60_000;
-/**
- * Refresh this bot's configured OAuth credentials 5 minutes before expiry so
- * tasks rarely refresh inline. Failures stop the timer for that credential;
- * tokens living less than 5 minutes are left to the task path.
- */
+// Long-lived tokens refresh five minutes early. For shorter lifetimes
+// schedule the next check halfway to expiry, with a floor to avoid spinning.
 export function startMcpOauthRefresh(
   servers: McpServerConfig[],
   dataDir: string,
-  options: OauthOptions & { log?: Log } = {},
+  options: RuntimeOptions & { log?: Log } = {},
 ) {
   const { log, now: _, ...oauth } = options;
   let stopped = false;
@@ -78,37 +89,49 @@ export function startMcpOauthRefresh(
     const ref = server.bearerEnv;
     if (
       !ref ||
-      secretKind(ref) !== "oauth" ||
-      !allowsHeader(ref, server.url, undefined, server.headersEnv)
+      (secretKind(ref) !== "oauth" && secretKind(ref) !== "login") ||
+      !allowsHeader(
+        ref,
+        server.url,
+        undefined,
+        server.headersEnv,
+        options.botName,
+      )
     )
       continue;
-    const secret = oauthSecret(dataDir, ref);
+    const secret = oauthSecret(dataDir, ref, server, options.botName);
     const left = () => (secret.read().expires ?? NaN) - Date.now();
     const tick = async () => {
+      let delay: number;
       try {
-        if (!(left() > LEAD)) {
+        delay = left() - LEAD;
+        if (!(delay > 0)) {
           await ensureMcpOauthAccess({
             ...oauth,
             ...secret,
-            resource: secret.read().executorUrl,
+            resource: oauthResource(secret.read()),
             refreshBefore: LEAD,
             cancel: cancel.signal,
           });
-          if (!(left() > LEAD)) return;
+          const remaining = left();
+          delay = Math.max(1000, remaining / 2, remaining - LEAD);
         }
-        if (stopped) return;
-        const timer = setTimeout(
-          () => {
-            timers.delete(timer);
-            void tick();
-          },
-          Math.min(left() - LEAD, DAY),
-        );
-        timer.unref();
-        timers.add(timer);
       } catch (error) {
-        if (!stopped) report(error, log);
+        if (stopped) return;
+        report(error, log);
+        if (!(error instanceof McpOauthError && error.retryable)) return;
+        delay = 30_000;
       }
+      if (stopped || oauth.shutdown?.aborted) return;
+      const timer = setTimeout(
+        () => {
+          timers.delete(timer);
+          void tick();
+        },
+        Math.min(delay, DAY),
+      );
+      timer.unref();
+      timers.add(timer);
     };
     void tick();
   }
@@ -129,30 +152,35 @@ function checkHeader(value: string | undefined) {
 
 // Pin the verified identity, never the rotating tokens. Each request needs its
 // own read/write pair for refreshSecret's compare-and-swap.
-function oauthRoute(dataDir: string, ref: string, options: OauthOptions) {
-  const saved = oauthSecret(dataDir, ref).read();
-  if (!verifiedExecutorOauth(saved, saved.executorUrl))
-    throw new McpOauthError("Sign in to Executor again.");
+function oauthRoute(
+  dataDir: string,
+  ref: string,
+  server: HttpServer,
+  options: RuntimeOptions,
+) {
+  const saved = oauthSecret(dataDir, ref, server, options.botName).read();
   const { access: _access, refresh: _refresh, ...initial } = saved;
-  const url = initial.executorUrl;
+  const url = oauthResource(initial);
   return {
     url,
     lookupHost: options.lookupHost,
     async prepareAccess(signal?: AbortSignal) {
-      const secret = oauthSecret(dataDir, ref);
+      const secret = oauthSecret(dataDir, ref, server, options.botName);
       function read() {
         const c = secret.read();
-        if (!sameExecutorGrant(c, initial))
-          throw new McpOauthError("Executor grant changed.", "mismatch");
+        if (!sameOauthGrant(c, initial))
+          throw new McpOauthError("OAuth grant changed.", "mismatch");
         return c;
       }
       const access = ensureMcpOauthAccess({
         ...options,
         read,
         write: secret.write,
+        guard: secret.guard,
+        cancel: signal,
         resource: url,
       });
-      // Only stop this caller's wait. A rotating grant may be shared.
+      // Once dispatched, the shared exchange must finish even if this caller leaves.
       if (signal)
         await Promise.race([
           access,
@@ -163,7 +191,7 @@ function oauthRoute(dataDir: string, ref: string, options: OauthOptions) {
       else await access;
       // A preventive refresh may have rotated or blocked this grant during DNS.
       return () => {
-        const latest = currentMcpOauthAccess(read(), options.now);
+        const latest = currentMcpOauthAccess(read(), options.now, secret.guard);
         checkHeader(latest);
         return latest;
       };
@@ -239,7 +267,7 @@ export async function runtimeServers(
   capabilities: acp.AgentCapabilities,
   env: NodeJS.ProcessEnv,
   dataDir: string,
-  options: OauthOptions & {
+  options: RuntimeOptions & {
     signal?: AbortSignal;
     proxy?: McpOauthProxy;
     log?: Log;
@@ -265,27 +293,37 @@ export async function runtimeServers(
         if (web(ref))
           throw new SessionSetupError("MCP cannot reference web credentials");
         if (!secretKind(ref)) checkHeader(env[ref]);
-        else if (!allowsHeader(ref, server.url, header, server.headersEnv))
-          throw new McpCredentialError("Invalid MCP credential binding");
+        else if (
+          !allowsHeader(
+            ref,
+            server.url,
+            header,
+            server.headersEnv,
+            options.botName,
+          )
+        )
+          throw new McpCredentialError(
+            "MCP credential unavailable. Invalid MCP credential binding",
+          );
       }
       scoped = { ...env };
       for (const [, ref] of refs) {
         const kind = secretKind(ref);
         if (!kind) continue;
         try {
-          if (kind !== "oauth") {
+          if (kind !== "oauth" && kind !== "login") {
             const value = readSecret(dataDir, ref)!;
             scoped[ref] =
               kind === "custom" ? customBearer(value, server.url) : value;
           } else {
-            route = oauthRoute(dataDir, ref, oauth);
+            route = oauthRoute(dataDir, ref, server, oauth);
             const readAccess = await route.prepareAccess(signal);
             scoped[ref] = readAccess();
             spec = { ...server, url: route.url };
           }
         } catch (error) {
           signal?.throwIfAborted();
-          if (kind === "oauth") {
+          if (kind === "oauth" || kind === "login") {
             if (
               !(error instanceof McpOauthError) ||
               error.category === "cancelled"

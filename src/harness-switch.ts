@@ -665,7 +665,12 @@ async function validate(
           agent.capabilities,
           env,
           dataDir,
-          { proxy: agent.mcpProxy, signal, shutdown: signal },
+          {
+            botName: bot.name,
+            proxy: agent.mcpProxy,
+            signal,
+            shutdown: signal,
+          },
         )),
       ];
     } catch (error) {

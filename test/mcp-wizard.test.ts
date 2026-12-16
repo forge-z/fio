@@ -35,7 +35,7 @@ const mockResponses = [
     mode: "native",
   },
 ];
-function fixture(t: TestContext) {
+function fixture(t: TestContext, respond?: (url: string) => Response) {
   const doc = parseDocument(
     "name: demo\nmcp_servers:\n  - name: executor # preserve\n    command: private-program\n  - name: legacy\n    type: http\n    url: https://legacy.example/mcp\n    bearer_env: OLD_KEY\n",
   );
@@ -47,6 +47,7 @@ function fixture(t: TestContext) {
   const requests: { url: string; init: RequestInit }[] = [];
   const fetchImpl: typeof fetch = async (url, init = {}) => {
     requests.push({ url: String(url), init });
+    if (respond) return respond(String(url));
     return Response.json(mockResponses[requests.length - 1]);
   };
   const secrets = new Map<string, string>();
@@ -81,7 +82,9 @@ function fixture(t: TestContext) {
             prompt.match(/https:\/\/login.example\/authorize\?\S+/)![0],
           );
           return (
-            MCP_OAUTH_REDIRECT_URI +
+            (respond
+              ? url.searchParams.get("redirect_uri")
+              : MCP_OAUTH_REDIRECT_URI) +
             "?code=sample-code&state=" +
             url.searchParams.get("state")
           );
@@ -545,13 +548,156 @@ const custom = ["5", "docs", endpoint];
 const token = "synthetic-private-key";
 const caps = { mcpCapabilities: { http: true } };
 
+test("Custom URL offers explicit authentication choices and cancels empty keys", async (t) => {
+  const { doc, run, secrets, logs } = fixture(t);
+  await run(...custom, "1", "s");
+  assert.equal(doc.toJS().mcp_servers[2].bearer_env, undefined);
+  assert.match(
+    logs.join("\n"),
+    /1 - No authentication\n2 - API key or Bearer token/,
+  );
+  await run(...custom, "2", token, "s");
+  const saved = String(doc);
+  for (const answers of [["b"], ["2", ""], ["2", "b"], ["invalid"]]) {
+    await run(...custom, ...answers, "s");
+    assert.equal(String(doc), saved);
+  }
+  await run(...custom, "1", "s");
+  assert.equal(secrets.size, 0);
+  assert.equal(doc.toJS().mcp_servers[2].bearer_env, undefined);
+});
+
+const loginResource = "https://tools.example/path/mcp";
+const loginEntry = ["5", "docs", loginResource];
+function loginFixture(
+  t: TestContext,
+  registration = true,
+  changeIssuer = false,
+) {
+  let current = issuer;
+  let discoveries = 0;
+  return fixture(t, (url) => {
+    if (url === loginResource)
+      return new Response(null, {
+        status: 401,
+        headers: {
+          "www-authenticate":
+            'Bearer resource_metadata="https://tools.example/meta"',
+        },
+      });
+    if (url === "https://tools.example/meta") {
+      if (changeIssuer && discoveries++ > 0) current = issuer + "/";
+      return Response.json({
+        resource: loginResource,
+        authorization_servers: [current],
+      });
+    }
+    if (url === issuer + "/.well-known/oauth-authorization-server")
+      return Response.json({
+        ...mockResponses[1],
+        issuer: current,
+        authorization_response_iss_parameter_supported: changeIssuer,
+        registration_endpoint: registration ? issuer + "/register" : undefined,
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+      });
+    if (url === issuer + "/register") return Response.json(mockResponses[2]);
+    assert.equal(url, issuer + "/token");
+    return Response.json({ ...mockResponses[3], token_type: "Bearer" });
+  });
+}
+
+test("Custom URL OAuth cancels before exchange and leaves the existing key intact", async (t) => {
+  const { doc, run, secrets, reads, requests } = loginFixture(t);
+  await run(...loginEntry, "2", token, "s");
+  const saved = String(doc);
+  const old = new Map(secrets);
+  await run(...loginEntry, "3", "b", "s");
+  assert.ok(
+    reads.some(
+      (r) => r.hidden && r.prompt.includes("Paste the final browser URL"),
+    ),
+  );
+  assert.ok(!requests.some((r) => r.url === issuer + "/token"));
+  assert.equal(String(doc), saved);
+  assert.deepEqual(secrets, old);
+});
+
+test("Custom URL OAuth asks privately for a public client ID only when required", async (t) => {
+  const { doc, run, secrets, reads, requests, logs } = loginFixture(t, false);
+  const saved = String(doc);
+  await run(...loginEntry, "3", "", "s");
+  assert.ok(
+    reads.some((r) => r.hidden && r.prompt.includes("Public client ID")),
+  );
+  assert.equal(String(doc), saved);
+  assert.equal(secrets.size, 0);
+  await run(...loginEntry, "3", "my-public-client", "b", "s");
+  assert.ok(
+    reads.some(
+      (r) => r.hidden && r.prompt.includes("client_id=my-public-client"),
+    ),
+  );
+  assert.ok(!requests.some((r) => r.url === issuer + "/register"));
+  assert.equal(String(doc), saved);
+  assert.doesNotMatch(logs.join(" "), /my-public-client/);
+});
+
+test("manual client registration rejects a different issuer sharing the same redirect URI", async (t) => {
+  const { run, reads, requests, secrets } = loginFixture(t, false, true);
+  await run(...loginEntry, "3", "my-public-client", "invalid", "s");
+  assert.equal(requests.length, 6);
+  assert.ok(reads.some((r) => r.prompt.includes("Public client ID")));
+  assert.ok(!reads.some((r) => r.prompt.includes("my-public-client")));
+  assert.equal(secrets.size, 0);
+});
+
+test("Custom URL OAuth saves a private login, keeps it on cancellation and supports replacement", async (t) => {
+  const { doc, run, secrets, logs, reads, requests } = loginFixture(t);
+  await run(...loginEntry, "3", "callback", "s");
+  const saved = String(doc);
+  assert.equal(doc.toJS().mcp_servers.length, 3);
+  const ref = doc.toJS().mcp_servers[2].bearer_env;
+  assert.match(ref, /^FIO_SAVED_LOGIN_/);
+  assert.match(secrets.get(ref)!, /sample-access/);
+  assert.ok(
+    reads.some(
+      (r) => r.hidden && r.prompt.includes("Paste the final browser URL"),
+    ),
+  );
+  assert.match(logs.join("\n"), /3 - Sign in with OAuth/);
+  const old = new Map(secrets);
+  for (const answers of [
+    ["", "s"],
+    ["3", "b", "s"],
+    ["3", "bad-callback", "s"],
+    ["3", "callback", "b"],
+    ["2", token, "b"],
+  ]) {
+    await run(...loginEntry, ...answers);
+    assert.equal(String(doc), saved);
+    assert.deepEqual(secrets, old);
+  }
+  assert.equal(requests.filter((r) => r.url === issuer + "/token").length, 2);
+  await run(...loginEntry, "3", "callback", "s");
+  assert.equal(secrets.has(ref), false);
+  assert.equal(secrets.size, 1);
+  await run(...loginEntry, "2", token, "s");
+  assert.equal(secrets.size, 1);
+  assert.match(doc.toJS().mcp_servers[2].bearer_env, /^FIO_SAVED_CUSTOM_/);
+  assert.doesNotMatch(
+    saved + logs.join(" "),
+    /sample-access|sample-refresh|sample-code|bad-callback|login\.example/,
+  );
+});
+
 test("Custom URL discards replacement and confirmed removal of a saved token", async (t) => {
   const { doc, run, secrets } = fixture(t);
-  await run(...custom, token, "s");
+  await run(...custom, "2", token, "s");
   const saved = String(doc);
   const credentials = new Map(secrets);
   for (const edit of [
-    [...custom, "replacement"],
+    [...custom, "2", "replacement"],
     ["r", "3", "y"],
   ]) {
     await run(...edit, "b");
@@ -590,8 +736,8 @@ for (const [provider, choice, input] of [
 test("Custom URL saves multiple servers alongside Executor OAuth and edits by name", async (t) => {
   const { doc, run, secrets, logs, reads } = fixture(t);
   const original = doc.toJS().mcp_servers;
-  const publicServer = ["5", "public", endpoint + "2", ""];
-  await run("4", link, "callback", ...custom, token, ...publicServer, "s");
+  const publicServer = ["5", "public", endpoint + "2", "1"];
+  await run("4", link, "callback", ...custom, "2", token, ...publicServer, "s");
   assert.match(logs.join("\n"), /5 - Custom URL/);
   const saved = doc.toJS().mcp_servers;
   assert.deepEqual(saved.slice(0, 2), original);
@@ -606,21 +752,21 @@ test("Custom URL saves multiple servers alongside Executor OAuth and edits by na
   assert.equal(secrets.size, 2);
   assert.equal(
     reads.filter((r) => r.hidden && /Bearer/.test(r.prompt)).length,
-    2,
+    1,
   );
   await run(...custom, "", "s");
   assert.deepEqual(doc.toJS().mcp_servers, saved);
-  await run(...custom, "replacement-token", "s");
+  await run(...custom, "2", "replacement-token", "s");
   assert.notEqual(doc.toJS().mcp_servers[3].bearer_env, saved[3].bearer_env);
   assert.equal(secrets.has(saved[3].bearer_env), false);
-  await run("5", "docs", endpoint + "/new", "", "s");
+  await run("5", "docs", endpoint + "/new", "1", "s");
   assert.deepEqual(doc.toJS().mcp_servers[3], {
     name: "docs",
     type: "http",
     url: endpoint + "/new",
   });
   assert.equal(secrets.size, 1);
-  await run(...custom, token, "r", "4", "yes", "s");
+  await run(...custom, "2", token, "r", "4", "yes", "s");
   assert.deepEqual(doc.toJS().mcp_servers, [...saved.slice(0, 3), saved[4]]);
   assert.equal(secrets.size, 1);
   assert.doesNotMatch(
@@ -662,8 +808,8 @@ test("Custom URL rejects invalid input, protects legacy rows and discards cancel
     "privateé",
     "x".repeat(131073),
   ])
-    await run(...custom, key, "s");
-  await run(...custom, token, "b");
+    await run(...custom, "2", key, "s");
+  await run(...custom, "2", token, "b");
   assert.equal(String(doc), before);
   assert.equal(secrets.size, 0);
   assert.doesNotMatch(logs.join(" "), /private|user:pass|sk-123456789/);
@@ -677,7 +823,7 @@ test("Custom URL prevents duplicate endpoints in either order with presets", asy
     ["4", EXECUTOR_MCP_URL, [link, "callback"]],
   ] as const) {
     const add = ["5", "docs", url.replace(/\/mcp$/, ":443/mcp")];
-    await run(...add, token, choice, "s");
+    await run(...add, "2", token, choice, "s");
     assert.equal(requests.length, 0);
     assert.equal(doc.toJS().mcp_servers.length, 3);
     assert.equal(doc.toJS().mcp_servers[2].name, "docs");
@@ -688,7 +834,7 @@ test("Custom URL prevents duplicate endpoints in either order with presets", asy
     assert.equal(secrets.size, 0);
   }
   const alias = endpoint.replace("tools", "TOOLS");
-  await run(...custom, "", "5", "alias", alias, "s");
+  await run(...custom, "1", "5", "alias", alias, "s");
   assert.equal(doc.toJS().mcp_servers.length, 3);
   await run("5", "docs", "https://legacy.example/mcp", "s");
   assert.equal(doc.toJS().mcp_servers[2].url, endpoint);
@@ -696,7 +842,7 @@ test("Custom URL prevents duplicate endpoints in either order with presets", asy
 
 async function savedCustom(t: TestContext, dir: string) {
   const { doc, secrets, run } = fixture(t);
-  await run(...custom, token, "s");
+  await run(...custom, "2", token, "s");
   const row = {
     name: "demo",
     channel: { type: "console" },
@@ -863,6 +1009,6 @@ test("Custom URL lists and calls a tool over real loopback with the saved Bearer
 
 test("Custom URL preserves distinct paths with a trailing slash", async (t) => {
   const { doc, run } = fixture(t);
-  await run(...custom, "", "5", "other", endpoint + "/", "", "s");
+  await run(...custom, "1", "5", "other", endpoint + "/", "1", "s");
   assert.equal(doc.toJS().mcp_servers[3]?.url, endpoint + "/");
 });

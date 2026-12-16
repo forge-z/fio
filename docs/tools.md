@@ -10,12 +10,25 @@ To connect a custom server, choose **5 - Custom URL**.
 
 1. Give it a short name such as `docs`. Use English letters, digits, dots, underscores or hyphens. Start with a letter or digit.
 2. Enter the trusted final HTTPS endpoint, such as `https://tools.example/mcp`. Use a URL that does not redirect, even to another path on the same host. Leave out credentials, query strings and fragments. The URL is saved in `fio.yaml`.
-3. Enter just the token at the hidden **Bearer token** prompt, or press Enter for a public server. Fio keeps the token in its private credential store and saves only a reference in YAML.
-4. Press `s` in MCP, the bot editor, **Bots** and finally the main menu to [apply changes](operations.md#apply-changes). Press `b` in MCP to discard that visit.
+3. Choose how to connect.
+   - **1 - No authentication** connects without sending a key.
+   - **2 - API key or Bearer token** asks for the key in a hidden prompt. Enter the key alone. Fio sends it as a Bearer token.
+   - **3 - Sign in with OAuth** gives you a browser link. Check the site and the permissions before you approve. Copy the full final address from your browser, even if the page fails to load. Paste it into the hidden prompt within 15 minutes. Keep that address private.
+4. Press `s` in MCP, the bot editor, **Bots** and finally the main menu to [apply changes](operations.md#apply-changes). Press `b` in MCP to discard that visit. At the OAuth callback prompt, press Ctrl+C to cancel that sign-in.
 
-Use only a trusted ACP harness. Fio checks the saved custom token against the exact URL and rejects redirects in its own health checks. When opening or resuming a session, Fio gives the harness the URL and Bearer header. The harness controls tool requests and redirects and could forward the token to another path.
+Fio tries automatic registration first. If it asks for a **public client ID**, ask the service administrator to register a public native OAuth client with **the exact redirect URI shown by Fio**, including any path suffix. Enter only the client ID. Never enter a client secret. Fio checks the exact issuer and redirect URI again before using that ID. If either changed, verify the service with its administrator and start sign-in again. The service must support S256 PKCE and refresh tokens. If it lists supported grants, it must include both `authorization_code` and `refresh_token`.
 
-Use a unique name and URL for each additional server. To edit a custom server, enter its name again and supply the URL. Enter keeps a saved token only for the same bot and exact URL. For a changed URL, enter a new token or press Enter to connect without one. To disconnect, choose **Remove MCP server**, select the server, confirm and repeat the saves. Revoke external access separately.
+When the authorization server advertises support for the `iss` response parameter, Fio uses `http://127.0.0.1:33418/callback` and requires `iss` to match the issuer exactly. Otherwise Fio appends `/` and the SHA-256 hash of the exact issuer string to that path. This keeps callbacks distinct even when the server omits `iss`. Custom servers can issue long authorization codes. The entire pasted callback URL must fit within 65,536 characters.
+
+OAuth requires a public HTTPS server on the standard port. Its protected resource metadata must identify the exact URL you entered. The sign-in service can use a separate host. Its authorization, token and registration endpoints must share its origin. Fio uses the advertised permissions and checks the callback before sending the code. If the service refuses a refresh, sign in again.
+
+Fio saves only a credential reference in YAML. It keeps keys and tokens in private files under the data directory. Each OAuth login belongs to one bot, server name and exact URL. Fio refreshes tokens for open sessions and scheduled tasks, including after a restart. The harness uses a local proxy for OAuth requests. For a manually entered key, the harness receives the Bearer header directly and controls redirects. Use only a trusted harness.
+
+The relay refreshes long-lived tokens five minutes before expiry. For short-lived tokens it checks again halfway through the new lifetime, with at least one second between refreshes. It retries temporary failures such as DNS outages after a pause.
+
+The relay and CLI share a private reservation for each saved refresh token. If another process is refreshing, Fio waits up to three seconds for the result. If the exchange may have reached the service but Fio could not save the result, it keeps the reservation across restarts to prevent reuse. A crash can also leave a reservation behind. If the login stays unavailable, sign in again. Leave the private files in `credentials/` intact.
+
+Use a unique name and URL for each server. To edit a custom server, enter its name again and supply the URL. At **Authentication**, Enter keeps the current settings for the same URL. Choose a method again to replace them. A different URL requires a fresh choice. To disconnect, choose **Remove MCP server**, select the server, confirm and repeat the saves. Revoke external access separately.
 
 Inside the container, list configured servers with `fio setup mcp --bot desk`. To add a custom HTTPS server, replace the example URL with a trusted final endpoint that does not redirect and supply `DOCS_TOKEN` in the runtime environment first.
 
