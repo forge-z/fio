@@ -123,9 +123,9 @@ for (const first of [true, false]) {
         else {
           assert.match(
             output,
-            /1 - Name +Codex\n2 - Harness +custom ACP agent[^\n]*\n3 - Gateway +Telegram · 99\n4 - MCP +None/,
+            /Bot · Codex\n1 - Harness +custom ACP agent[^\n]*\n2 - Gateway +Telegram · 99\n3 - MCP +None/,
           );
-          assert.doesNotMatch(output, /Fallback/);
+          assert.doesNotMatch(output, /Fallback|1 - Name/);
           assert.equal(f.read(), f.original);
         }
         assert.deepEqual(f.backups(), []);
@@ -426,7 +426,7 @@ for (const [shortcut, expected, pick] of [
         const lines: string[] = [];
         t.mock.method(console, "log", (line: string) => lines.push(line));
         // s without a harness is refused; b and Enter leave the picker unchanged.
-        const answers = ["s", "2", "b", "2", "", "2", pick, shortcut];
+        const answers = ["s", "1", "b", "1", "", "1", pick, shortcut];
         const ask = async () => {
           assert.ok(answers.length, "unexpected prompt");
           return answers.shift()!;
@@ -446,7 +446,7 @@ for (const [shortcut, expected, pick] of [
         assert.ok(
           lines.includes("Choose a name, harness and gateway before saving."),
         );
-        assert.match(lines.join("\n"), /2 - Harness +Required/);
+        assert.match(lines.join("\n"), /1 - Harness +Required/);
         assert.match(
           lines.join("\n"),
           /1 - Claude Code · work\nc - Custom installed ACP executable$/m,

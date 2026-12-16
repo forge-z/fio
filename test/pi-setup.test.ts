@@ -197,7 +197,7 @@ test("Pi setup warns for custom HTTP MCP on a default account, never for stdio a
     const saved = readFileSync(file, "utf8");
     const output = await run(
       ...edit,
-      "2",
+      "1",
       "c",
       "another-acp",
       "[]",

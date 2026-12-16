@@ -129,20 +129,17 @@ test("Bots lists existing bots directly plus New bot, edits via same form, Enter
     const editKeep = await session(
       t,
       file,
-      ["2", "2", "1", "3", "1", "", "", "s", "s", "s"],
+      ["2", "2", "1", "2", "1", "", "", "s", "s", "s"],
       env,
     );
     assert.match(
       editKeep.output,
       /\nBots\n {2}• bot0 · Telegram[^\n]*\n {2}• wa-bot · WhatsApp Agent Platform[^\n]*\n1 - New bot\n2 - Edit bot\n3 - Delete bot\nb - Back without saving\ns - Save and back\n/,
     );
+    assert.match(editKeep.output, /Bot · bot0\n1 - Harness +custom ACP agent/);
     assert.match(
       editKeep.output,
-      /1 - Name +bot0\n2 - Harness +custom ACP agent/,
-    );
-    assert.match(
-      editKeep.output,
-      /3 - Gateway +Telegram · 42, 73\n4 - MCP +None/,
+      /2 - Gateway +Telegram · 42, 73\n3 - MCP +None/,
     );
     assert.doesNotMatch(editKeep.output, /Fallback|d - Delete bot/);
     assert.match(editKeep.output, /Gateway \(Enter keeps current\)/);
@@ -161,10 +158,10 @@ test("Bots lists existing bots directly plus New bot, edits via same form, Enter
     const waKeep = await session(
       t,
       file,
-      ["2", "2", "2", "3", "", "3", "2", "", "s", "s", "s"],
+      ["2", "2", "2", "2", "", "2", "2", "", "s", "s", "s"],
       env,
     );
-    assert.match(waKeep.output, /3 - Gateway +WhatsApp Agent Platform/);
+    assert.match(waKeep.output, /2 - Gateway +WhatsApp Agent Platform/);
     assert.equal(readFileSync(file, "utf8"), original);
 
     // New bot uses the same form; Name is editable and shows Required first.

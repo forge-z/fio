@@ -512,26 +512,26 @@ export async function editBot(
       return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Changing its gateway would mix that history, so this bot keeps its gateway. Create a new bot for ${GATEWAY_LABELS[type]} instead.`;
     }
   }
+  const [harnessChoice, gatewayKey, mcpKey] = creating
+    ? ["2", "3", "4"]
+    : ["1", "2", "3"];
   for (;;) {
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
-    console.log(`\n${creating ? "New bot" : "Bot · " + name()}
-1 - Name       ${name() ?? "Required"}
-2 - Harness    ${accountLabel(bot, catalog)}
-3 - Gateway    ${gatewayLabel()}
-4 - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
+    const heading = creating
+      ? `New bot\n1 - Name       ${name() ?? "Required"}`
+      : `Bot · ${name()}`;
+    console.log(`\n${heading}
+${harnessChoice} - Harness    ${accountLabel(bot, catalog)}
+${gatewayKey} - Gateway    ${gatewayLabel()}
+${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
     const action = sectionAction(key);
     if (action === "back") return "back";
-    if (key === "1") {
-      if (creating) await askName();
-      else
-        console.log(
-          "Bot names are permanent: they key the bot's history and storage. Create a new bot to use another name.",
-        );
-    } else if (key === "2") {
+    if (creating && key === "1") await askName();
+    else if (key === harnessChoice) {
       let result;
       try {
         result = await chooseHarness(io, doc, bot, catalog, {
@@ -546,9 +546,9 @@ ${SECTION_END}`);
       }
       if (result === "changed") draft.explicitChoices = false;
       if (result) await chooseOptions();
-    } else if (key === "3")
+    } else if (key === gatewayKey)
       await gateway(io, doc, bot, pending, status.dataDir, gatewayGuard);
-    else if (key === "4")
+    else if (key === mcpKey)
       await mcpMenu(io, bot, pending, { dataDir: status.dataDir }, name());
     else if (action === "save") {
       if (

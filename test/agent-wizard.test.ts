@@ -92,10 +92,10 @@ test("guided Harness goes straight to model and thinking, refreshes effort and d
     await run("b");
     assert.equal(start.mock.callCount(), 0);
     // Enter keeps the harness and goes straight to model, then thinking.
-    await run("2", "", "2", "", "b");
+    await run("1", "", "2", "", "b");
     assert.equal(closes, 2);
     assert.equal(readFileSync(file, "utf8"), original);
-    await run("6", "2", "", "2", "2", "s");
+    await run("6", "1", "", "2", "2", "s");
     assert.equal(closes, 4);
     assert.equal(
       readdirSync(dir).filter((name) => name.startsWith("fio.yaml.bak-"))
@@ -151,7 +151,7 @@ test("guided discovery reports ACP stages and sanitized failures only after choo
       return lines.join("\n");
     }
     assert.doesNotMatch(await run(), /initialize|session\/new/);
-    const session = await run("2", "");
+    const session = await run("1", "");
     assert.doesNotMatch(session, /private diagnostic/);
     assert.match(
       session,
@@ -160,7 +160,7 @@ test("guided discovery reports ACP stages and sanitized failures only after choo
     // A failed model probe skips thinking instead of starting again.
     assert.equal(session.match(/failed during/gi)?.length, 1);
     failStart = true;
-    const start = await run("2", "");
+    const start = await run("1", "");
     assert.match(start, /failed during initialize/i);
     assert.doesNotMatch(start, /session\/new|private diagnostic/);
   }));
@@ -199,7 +199,7 @@ test("failed model validation identifies the correct stage and closes without le
         lines.push("agent stopped");
       },
     }));
-    const answers = ["2", "2", "1", "2", "", "1", "b", "b", "s"];
+    const answers = ["2", "2", "1", "1", "", "1", "b", "b", "s"];
     async function ask() {
       assert.ok(answers.length);
       return answers.shift()!;
@@ -290,7 +290,7 @@ function opencode(t: TestContext, dir: string) {
     if (!listening) await listen(t, file);
     listening = true;
     state.events.length = state.starts.length = state.output.length = 0;
-    const answers = ["2", "2", "1", "2", "", ...inputs, "s", "s"];
+    const answers = ["2", "2", "1", "1", "", ...inputs, "s", "s"];
     await administer(
       file,
       async (prompt: string) => {

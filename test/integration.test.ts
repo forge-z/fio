@@ -239,22 +239,22 @@ test("guided setup shows flat account tags, explicit legacy, current highlight, 
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "claude",
-      "2",
+      "1",
       "gemini",
-      "2",
+      "1",
       "personal",
-      "2",
+      "1",
       "claude-default",
-      "2",
+      "1",
       "5",
       "s",
       "s",
       "s",
     ]);
 
-    assert.match(out, /2 - Harness\s+Codex · main/);
+    assert.match(out, /1 - Harness\s+Codex · main/);
     const firstMenu = out.split("Harness (Enter keeps current)")[0]!;
     assert.match(
       firstMenu,
@@ -282,9 +282,9 @@ test("guided setup shows flat account tags, explicit legacy, current highlight, 
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "b",
-      "2",
+      "1",
       "c",
       "b",
       "s",
@@ -298,7 +298,7 @@ test("guided setup shows flat account tags, explicit legacy, current highlight, 
     assert.deepEqual(w.log("claude"), []);
 
     // Only an explicit Enter on the current harness opens model/effort discovery.
-    await runGuided(t, w.file, w.env, ["2", "2", "1", "2", "", "s", "s", "s"]);
+    await runGuided(t, w.file, w.env, ["2", "2", "1", "1", "", "s", "s", "s"]);
     assert.equal(readFileSync(w.file, "utf8"), w.yaml);
     assert.deepEqual(w.backups(), []);
     assert.deepEqual(w.log("claude"), []);
@@ -371,7 +371,7 @@ test("only managed defaults in use are numbered, including another disabled bot"
         "2",
         "2",
         "1",
-        "2",
+        "1",
         "b",
         "b",
         "b",
@@ -389,7 +389,7 @@ test("only managed defaults in use are numbered, including another disabled bot"
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "5",
       "s",
       "s",
@@ -400,13 +400,13 @@ test("only managed defaults in use are numbered, including another disabled bot"
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "5",
       "s",
       "s",
       "s",
     ]);
-    assert.match(current, /2 - Harness +Gemini CLI \(legacy default\)/);
+    assert.match(current, /1 - Harness +Gemini CLI \(legacy default\)/);
     assert.match(current, /5 - Gemini CLI \(legacy default\) \(current\)/);
     assert.deepEqual(
       parse(readFileSync(w.file, "utf8")).bots[0].agent.env,
@@ -429,7 +429,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "2",
       "s",
       "s",
@@ -448,7 +448,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "claude legacy",
       "s",
       "s",
@@ -466,7 +466,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "claude personal",
       "s",
       "s",
@@ -486,7 +486,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "pi",
       "s",
       "s",
@@ -511,7 +511,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
         "2",
         "2",
         "1",
-        "2",
+        "1",
         "claude personal",
         "s",
         "s",
@@ -532,7 +532,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "claude personal",
       "s",
       "s",
@@ -553,7 +553,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "claude personal",
       "s",
       "s",
@@ -573,7 +573,7 @@ test("guided switch refuses to drop an explicit model when save-time validation 
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "pi",
       "deep",
       "s",
@@ -606,7 +606,7 @@ test("guided option validation distinguishes rejection and missing confirmation"
         "2",
         "2",
         "1",
-        "2",
+        "1",
         "",
         "deep",
         "b",
@@ -650,7 +650,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "2",
       "s",
       "s",
@@ -689,7 +689,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "pi",
       "s",
       "s",
@@ -710,7 +710,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "1",
       "s",
       "s",
@@ -732,7 +732,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "2",
       "s",
       "s",
@@ -754,11 +754,11 @@ test("pending gateway token blocks harness switch before validation and creates 
       "2",
       "2",
       "1",
-      "3",
+      "2",
       "1",
       "123:rotated-synthetic-secret",
       "",
-      "2",
+      "1",
       "2",
       "s",
       "s",
@@ -782,11 +782,11 @@ test("pending MCP key blocks harness switch before validation and creates no sec
       "2",
       "2",
       "1",
-      "4",
+      "3",
       "2",
       "synthetic-secret-exec-key",
       "s",
-      "2",
+      "1",
       "2",
       "s",
       "s",
@@ -810,7 +810,7 @@ test("separate root saves allow MCP credentials before a harness switch", async 
       "2",
       "2",
       "1",
-      "4",
+      "3",
       "2",
       "synthetic-secret-exec-key",
       "s",
@@ -818,7 +818,7 @@ test("separate root saves allow MCP credentials before a harness switch", async 
       "s",
       "s",
     ]);
-    await runGuided(t, w.file, w.env, ["2", "2", "1", "2", "2", "s", "s", "s"]);
+    await runGuided(t, w.file, w.env, ["2", "2", "1", "1", "2", "s", "s", "s"]);
     assert.equal(
       parse(readFileSync(w.file, "utf8")).bots[0].agent.env.FIO_PROFILE,
       PERSONAL,
@@ -854,7 +854,7 @@ test("guided setup root save rollback suppresses premature switch output and onl
       return { ask, read };
     };
     try {
-      const ioFail = makeIo(["2", "2", "1", "2", "2", "s", "s", "s"]);
+      const ioFail = makeIo(["2", "2", "1", "1", "2", "s", "s", "s"]);
       await assert.rejects(
         administer(w.file, ioFail.ask, ioFail.read),
         (error) => {
@@ -871,7 +871,7 @@ test("guided setup root save rollback suppresses premature switch output and onl
       // Now allow restart to succeed: switch summary and restart confirmation appear.
       logs.length = 0;
       failRestart = false;
-      const io = makeIo(["2", "2", "1", "2", "2", "s", "s", "s"]);
+      const io = makeIo(["2", "2", "1", "1", "2", "s", "s", "s"]);
       await administer(w.file, io.ask, io.read);
       const okOut = logs.join("\n");
       assert.match(okOut, /Fio restarted\./);
@@ -907,7 +907,7 @@ test("custom ACP package runners are rejected in guided setup and prepareSetupSw
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "c",
       fakeNpx,
       "s",
@@ -1025,13 +1025,13 @@ test("external executable matching /harnesses/<preset>/... outside dataDir does 
       "2",
       "2",
       "1",
-      "2",
+      "1",
       "claude legacy",
       "s",
       "s",
       "s",
     ]);
-    assert.match(guidedOut, /2 - Harness\s+custom ACP agent \(not managed\)/);
+    assert.match(guidedOut, /1 - Harness\s+custom ACP agent \(not managed\)/);
     assert.match(guidedOut, /Harness switched to claude legacy/i);
     const afterGuided = parse(readFileSync(w.file, "utf8")).bots[0];
     assert.equal(afterGuided.agent.command, managedLegacy.command);
@@ -1221,7 +1221,7 @@ test("Antigravity switches by tag, discovers and persists an ACP model without u
       t,
       w.file,
       { ...w.env, GEMINI_API_KEY: "synthetic-secret" },
-      ["2", "2", "1", "2", "agy ag-work", "deep", "s", "s", "s"],
+      ["2", "2", "1", "1", "agy ag-work", "deep", "s", "s", "s"],
     );
     assert.match(out, /Harness switched to agy ag-work/);
     const agent = parse(readFileSync(w.file, "utf8")).bots[0].agent;

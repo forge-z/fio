@@ -216,7 +216,7 @@ test("b discards only its own edits and credentials", async (t) =>
         "2",
         "2",
         "1",
-        "3",
+        "2",
         "1",
         "123:rotated",
         "7",
@@ -264,8 +264,8 @@ test("existing bot shows values, keeps its name and refuses a gateway change wit
       "2",
       "2",
       "1",
-      "1",
-      "3",
+      "4", // The old MCP shortcut must not open a hidden action.
+      "2",
       "2",
       "b",
       "b",
@@ -273,9 +273,10 @@ test("existing bot shows values, keeps its name and refuses a gateway change wit
     ]);
     assert.deepEqual(hidden, []);
     const text = output.join("\n");
-    assert.match(text, /1 - Name\s+keep/);
-    assert.match(text, /3 - Gateway\s+Telegram · 42/);
-    assert.match(text, /names are permanent/i);
+    assert.match(text, /Bot · keep\n1 - Harness/);
+    assert.doesNotMatch(text, / - Name/);
+    assert.match(text, /2 - Gateway\s+Telegram · 42/);
+    assert.match(text, /Invalid choice/);
     assert.match(text, /history[\s\S]*new bot/i);
     assert.match(text, /Edit bot\n3 - Delete bot/);
     assert.equal(readFileSync(file, "utf8"), before);
@@ -309,7 +310,7 @@ test("a saved WhatsApp bot with history refuses token replacement before asking 
       "2",
       "2",
       "1",
-      "3",
+      "2",
       "2",
       "b",
       "b",
@@ -351,7 +352,7 @@ test("Harness goes straight into model and thinking from a fresh ACP without a c
         "2",
         "2",
         "1",
-        "2",
+        "1",
         "",
         "2",
         "2",
