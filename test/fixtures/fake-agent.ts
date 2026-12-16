@@ -279,7 +279,9 @@ const app = acp
             sessionId,
             update,
           });
-        return { stopReason: "end_turn" };
+        return {
+          stopReason: process.env.FAKE_INCOMPLETE ? "max_tokens" : "end_turn",
+        };
       }
       if (process.env.FAKE_SCRIPT) {
         // Strings are message chunks, sent exactly; objects are other updates.
@@ -287,6 +289,7 @@ const app = acp
           | string
           | {
               tool?: string;
+              update?: acp.SessionUpdate;
               thought?: string;
               compact?: string;
               waitFor?: string;
@@ -302,7 +305,12 @@ const app = acp
             writeFileSync(step.waitFor + ".blocked", "");
             while (!existsSync(step.waitFor) && !cancel.signal.aborted)
               await new Promise((resolve) => setTimeout(resolve, 10));
-          } else if (step.compact)
+          } else if (step.update)
+            await client.notify(acp.methods.client.session.update, {
+              sessionId,
+              update: step.update,
+            });
+          else if (step.compact)
             await client.notify(acp.methods.client.session.update, {
               sessionId,
               update: {

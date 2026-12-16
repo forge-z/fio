@@ -1,4 +1,4 @@
-import { ReportGuard } from "./schedule/unverified.js";
+import { unverifiedReport, withheldReport } from "./schedule/unverified.js";
 import { whatsappApproval } from "./channels/whatsapp-format.js";
 import { ScheduledOutput } from "./schedule/agent-output.js";
 import {
@@ -65,10 +65,12 @@ import { agentEnv, type AgentConfig, type BotConfig } from "./config.js";
 import { SwitchBusy, type HarnessSwitchRequest } from "./restart.js";
 import {
   type AgentRun,
+  type AgentRunOutcome,
   type Schedule,
   claimAgentRun,
   openScheduler,
   finishAgentRun,
+  forgetUnverifiedReports,
   markRunUncertain,
   cronCommand,
   whatsappCronCommand,
@@ -311,47 +313,25 @@ export class Relay {
   private waHarnessConfirmGen = 0;
   private flushing?: Promise<void>;
   private readonly deliveries = new Map<number, InteractiveDelivery>();
-  // Bounded, relay-local and never written to the menu, history or outbox.
-  private reports = new Map<
-    number,
-    {
-      chat: string;
-      owner: string;
-      body: string;
-      expires: number;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-  private reportOwner(chat: string) {
-    if (
-      this.stopped ||
-      !this.allowedTelegramUser(chat) ||
-      !this.channel.telegramBotId
-    )
-      return;
+  private reportOwnerRevision(chat: string) {
+    if (this.stopped || !this.allowedSchedule(chat)) return;
     try {
       const row = this.store.get<{
         revision: number;
         enabled: number;
         id: number;
       }>(
-        "SELECT id,revision,enabled FROM memory_owners WHERE bot=? AND channel='telegram' AND chat_id=? AND sender_id=?",
+        "SELECT id,revision,enabled FROM memory_owners WHERE bot=? AND channel=? AND chat_id=? AND sender_id=?",
         this.bot.name,
+        this.channel.id,
         chat,
         chat,
       );
       if (!row || row.enabled === 1)
-        return `${this.channel.telegramBotId}:${row?.id ?? 0}:${row?.revision ?? 0}`;
+        return `${row?.id ?? 0}:${row?.revision ?? 0}`;
     } catch {
       /* No disclosure on storage failure. */
     }
-  }
-  private discardReports(chat?: string) {
-    for (const [id, value] of this.reports)
-      if (!chat || value.chat === chat) {
-        clearTimeout(value.timer);
-        this.reports.delete(id);
-      }
   }
   private scheduleWorker?: Promise<void>;
   private releaseScheduler?: () => void;
@@ -540,15 +520,24 @@ export class Relay {
       worker = (async () => {
         try {
           if (preview) {
-            const outcome = await this.executeTask({
-              ...preview,
-              schedule_id: preview.id,
-            });
-            const report = !("result" in outcome)
-              ? "Failed: " + outcome.error
-              : outcome.result === "NOTHING"
-                ? "Silent (NOTHING)"
-                : outcome.result || "Failed: Empty agent response";
+            const owner = this.reportOwnerRevision(preview.chat_id);
+            const outcome = await this.executeTask(
+              {
+                ...preview,
+                schedule_id: preview.id,
+              },
+              owner,
+            );
+            const report = outcome.unverified
+              ? outcome.result &&
+                owner === this.reportOwnerRevision(preview.chat_id)
+                ? unverifiedReport(outcome.result)
+                : withheldReport
+              : outcome.error
+                ? "Failed: " + outcome.error
+                : outcome.result === "NOTHING"
+                  ? "Silent (NOTHING)"
+                  : outcome.result || "Failed: Empty agent response";
             const snippet = report
               .slice(0, 3900)
               .replace(/[\uD800-\uDBFF]$/, "");
@@ -577,41 +566,24 @@ export class Relay {
             }
             const run = claimAgentRun(this.store, this.scheduleBot, this.now());
             if (!run) break;
-            const owner = this.reportOwner(run.chat_id);
-            const outcome = await this.executeTask(run);
-            const body =
-              "unverified" in outcome &&
-              owner &&
-              owner === this.reportOwner(run.chat_id) &&
-              this.reports.size < 64
-                ? outcome.unverified
-                : undefined;
+            const owner = this.reportOwnerRevision(run.chat_id);
+            const outcome = await this.executeTask(run, owner);
+            if (
+              outcome.unverified &&
+              owner !== this.reportOwnerRevision(run.chat_id)
+            )
+              outcome.result = undefined;
             const completedAt = this.now();
             // Retry only the guarded transaction, never the agent or its tools.
             for (let attempt = 1; attempt <= 2; attempt++) {
               try {
-                const saved = finishAgentRun(
+                finishAgentRun(
                   this.store,
                   this.scheduleBot,
                   run,
                   completedAt,
-                  { ...outcome, hasPrivateReport: !!body },
+                  outcome,
                 );
-                if (saved && body && owner) {
-                  const ttl = 15 * 60_000;
-                  const timer = setTimeout(
-                    () => this.reports.delete(run.id),
-                    ttl,
-                  );
-                  timer.unref();
-                  this.reports.set(run.id, {
-                    chat: run.chat_id,
-                    owner,
-                    body,
-                    expires: completedAt + ttl,
-                    timer,
-                  });
-                }
                 break;
               } catch {
                 if (attempt === 2) {
@@ -632,7 +604,10 @@ export class Relay {
     await Promise.all([this.flush(), worker]);
   }
 
-  private async executeTask(run: Omit<AgentRun, "id">) {
+  private async executeTask(
+    run: Omit<AgentRun, "id">,
+    ownerRevision?: string,
+  ): Promise<AgentRunOutcome> {
     const allowed = () => !this.stopped && this.allowedSchedule(run.chat_id);
     const denied = {
       error: "Task stopped or private chat no longer authorized.",
@@ -700,7 +675,7 @@ export class Relay {
       const monitor = this.isTelegram && run.text.startsWith("[monitor]\n");
       const text = [
         context + this.header(this.channel.id, 1) + this.soulBlock(),
-        "Execute this scheduled task now. Return only the finished result for this chat. Do not repeat the prompt, schedule more work or send messages yourself.",
+        "Execute this scheduled task now. Return only the finished result for this chat, without progress, credentials, raw tool data or diagnostic traces. Do not repeat the prompt, schedule more work or send messages yourself.",
         instruction,
         ...(monitor
           ? [
@@ -710,53 +685,54 @@ export class Relay {
         "",
         run.text,
       ].join("\n");
-      output.setAdapter(agent.info);
-      const guard =
-        this.isTelegram &&
-        agent.info?.name === "@agentclientprotocol/claude-agent-acp" &&
-        agent.info.version === "0.118.1"
-          ? new ReportGuard()
-          : undefined;
       const response = await agent.prompt(
         sessionId,
         [{ type: "text", text }],
-        (update) => {
-          output.accept(update);
-          guard?.accept(update);
-        },
+        (update) => output.accept(update),
       );
+      signal.throwIfAborted();
       if (!allowed()) return denied;
       const final = output.text.trim();
-      const report =
-        monitor && !notice && output.canBeSilent
-          ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
-          : undefined;
-      const routine = !!report && report !== "NOTHING";
+      const terminalFailure = output.terminalFailure;
+      const adverseResult = output.adverseResult;
+      const report = monitor
+        ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
+        : undefined;
+      const routine =
+        !!report &&
+        report !== "NOTHING" &&
+        !notice &&
+        !terminalFailure &&
+        !adverseResult;
       const metadata = { sessionId, usage: response.usage, routine };
       if (response.stopReason !== "end_turn")
         return {
           ...metadata,
           error: withNotice("Agent stopped: " + response.stopReason),
         };
-      const raw = routine ? report : final;
-      // Normalize only for failure detection. Never rewrite a substantive report.
-      // A final message cannot override incomplete or failed tool evidence.
-      const toolDiagnostic = output.diagnostic;
-      if (toolDiagnostic)
+      const raw = routine || adverseResult ? report || final : final;
+      const toolDiagnostic = terminalFailure || adverseResult;
+      if (toolDiagnostic && (terminalFailure || !raw || raw === "NOTHING"))
         return {
           ...metadata,
           error: withNotice(toolDiagnostic),
           toolDiagnostic,
-          unverified:
-            !notice && !output.denied
-              ? guard?.report(run.text, final, text)
-              : undefined,
         };
       if (notice) return { ...metadata, error: notice };
       if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))
         return {
           ...metadata,
           error: "Agent repeated the task instead of providing a result.",
+        };
+      if (adverseResult)
+        return {
+          ...metadata,
+          unverified: adverseResult,
+          result:
+            ownerRevision !== undefined &&
+            output.canPreserve(run.text, text, raw)
+              ? raw
+              : undefined,
         };
       return {
         ...metadata,
@@ -812,7 +788,6 @@ export class Relay {
   }
 
   private async stopRelay() {
-    this.discardReports();
     this.clearTemporary();
     this.automatic.close();
     this.clearWhatsAppHarnessConfirm();
@@ -1055,17 +1030,6 @@ export class Relay {
             this.log.error("Preview failed."),
           );
           return true;
-        },
-        (id) => {
-          const value = this.reports.get(id);
-          if (
-            value &&
-            authorized() &&
-            value.chat === message.chatId &&
-            value.expires > this.now() &&
-            value.owner === this.reportOwner(message.chatId)
-          )
-            return value.body;
         },
       );
       if (error && authorized()) this.say(this.chat(message), error);
@@ -1318,12 +1282,17 @@ export class Relay {
       });
       if (
         response !== undefined &&
-        authorized() &&
+        (authorized() || this.allowedWhatsAppOwner(message.chatId)) &&
+        message.senderId === message.chatId &&
+        !message.forwarded &&
+        /^(?:Removed \d|Automatic memory and transcript (?:paused|off))/.test(
+          response,
+        ) &&
         /^\/(?:forget|memory(?:@[\w.]+)?\s+off|recall(?:@[\w.]+)?\s+clear)\b/i.test(
           text,
         )
       )
-        this.discardReports(message.chatId);
+        forgetUnverifiedReports(this.store, this.scheduleBot, message.chatId);
       if (response !== undefined) {
         if (response) replyToSender(response);
         return;
@@ -3958,7 +3927,14 @@ export async function flushOutbox(
           allowed?.(row.chat_id);
       if (!authorized)
         throw new ChannelNotSent("Telegram destination no longer authorized.");
-      const sent = await channel.sendText(row.chat_id, row.text, {
+      const text =
+        row.agent_run_id != null
+          ? store.get<{ text: string }>(
+              "SELECT text FROM outbox WHERE id=?",
+              row.id,
+            )!.text
+          : row.text;
+      const sent = await channel.sendText(row.chat_id, text, {
         ...(delivery?.literal && { literal: true }),
         ...(channel.id === "whatsapp" &&
           delivery && { active: delivery.active }),

@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CronExpressionParser } from "cron-parser";
 import type { Choices } from "../agents/options.js";
 import { transaction, type Store } from "../store.js";
+import { unverifiedReport, withheldReport } from "./unverified.js";
 
 export const MAX_TEXT = 1000;
 export const MAX_MINUTES = 525600;
@@ -420,33 +421,37 @@ export function markRunUncertain(
   );
 }
 
+export interface AgentRunOutcome {
+  result?: string;
+  routine?: boolean;
+  error?: string;
+  toolDiagnostic?: string;
+  unverified?: string;
+  usage?: object;
+  sessionId?: string;
+}
+
 export function finishAgentRun(
   store: Store,
   bot: string,
   run: AgentRun,
   now: number,
-  outcome: {
-    result?: string;
-    routine?: boolean;
-    error?: string;
-    toolDiagnostic?: string;
-    hasPrivateReport?: boolean;
-    usage?: object;
-    sessionId?: string;
-  },
+  outcome: AgentRunOutcome,
 ) {
   const result = outcome.result?.trim() ?? "";
   const error =
     outcome.error !== undefined
       ? outcome.error || "Agent task failed"
-      : result
+      : result || outcome.unverified
         ? null
         : "Empty agent response";
   const state = error
     ? "failed"
-    : result === "NOTHING"
-      ? "silent"
-      : "succeeded";
+    : outcome.unverified
+      ? "unverified"
+      : result === "NOTHING"
+        ? "silent"
+        : "succeeded";
   return transaction(store.db, () => {
     // Compare only the last non-duplicate run. Alerts, failed deliveries,
     // manual runs and changed task definitions all break the chain.
@@ -479,8 +484,11 @@ export function finishAgentRun(
       Number(routine),
       now,
       now,
-      state === "succeeded" ? result : null,
-      error,
+      state === "succeeded" ||
+        (state === "unverified" && result && result !== "NOTHING")
+        ? result
+        : null,
+      error ?? outcome.unverified ?? null,
       outcome.usage ? JSON.stringify(outcome.usage) : null,
       outcome.sessionId ?? null,
       run.id,
@@ -490,11 +498,14 @@ export function finishAgentRun(
     );
     if (!finished.changes) return false;
     if (!duplicate && state !== "silent") {
-      const text = error
-        ? outcome.hasPrivateReport
-          ? `⚠️ Agent task #${run.schedule_id} FAILED. ${outcome.toolDiagnostic} Unverified agent report: /crons → Recent runs (up to 15 min).`
-          : `Agent task #${run.schedule_id} failed. ${outcome.toolDiagnostic ? outcome.toolDiagnostic + " " : ""}Check /crons history.`
-        : result;
+      const text =
+        state === "failed"
+          ? `Agent task #${run.schedule_id} failed. ${outcome.toolDiagnostic ? outcome.toolDiagnostic + " " : ""}Check /crons history.`
+          : state === "unverified"
+            ? result && result !== "NOTHING"
+              ? unverifiedReport(result)
+              : `⚠️ Agent task #${run.schedule_id}: ${withheldReport}`
+            : result;
       const delivery = store.enqueue(
         bot,
         run.chat_id,
@@ -510,6 +521,29 @@ export function finishAgentRun(
       );
     }
     return true;
+  });
+}
+
+export function forgetUnverifiedReports(
+  store: Store,
+  bot: string,
+  chat: string,
+) {
+  transaction(store.db, () => {
+    store.run(
+      `UPDATE outbox SET text=? WHERE bot=? AND chat_id=? AND agent_run_id IN
+       (SELECT id FROM agent_runs WHERE bot=? AND chat_id=? AND state='unverified')`,
+      "⚠️ " + withheldReport,
+      bot,
+      chat,
+      bot,
+      chat,
+    );
+    store.run(
+      "UPDATE agent_runs SET result=NULL WHERE bot=? AND chat_id=? AND state='unverified'",
+      bot,
+      chat,
+    );
   });
 }
 
@@ -707,7 +741,7 @@ export function whatsappCronCommand(
       rows
         .map(
           (row) =>
-            `#${row.schedule_id ?? history[1]} · ${new Date(row.created_at).toISOString()} · ${row.state}${row.delivery ? " · " + row.delivery : ""}${row.state === "succeeded" && row.result ? " · " + row.result.slice(0, 240) : ""}`,
+            `#${row.schedule_id ?? history[1]} · ${new Date(row.created_at).toISOString()} · ${row.state}${row.delivery ? " · " + row.delivery : ""}${(row.state === "succeeded" || row.state === "unverified") && row.result ? " · " + row.result.slice(0, 240) : ""}`,
         )
         .join("\n") || "No runs in this chat."
     );
