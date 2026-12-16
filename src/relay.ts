@@ -248,6 +248,7 @@ interface ChatState {
 }
 
 export interface RelayOptions {
+  mcpPrivateHosts?: readonly string[];
   bot: BotConfig;
   channel: Channel;
   onReadiness?: (state: GatewayReadiness) => void;
@@ -480,6 +481,7 @@ export class Relay {
           botName: this.bot.name,
           shutdown: this.shutdown.signal,
           log: (line) => this.log.warn(line),
+          privateHosts: this.options.mcpPrivateHosts,
         },
       );
   }
@@ -2726,6 +2728,7 @@ export class Relay {
         shutdown: this.shutdown.signal,
         botName: this.bot.name,
         proxy: agent.mcpProxy,
+        privateHosts: this.options.mcpPrivateHosts,
         log: (line) => this.log.warn(line),
         onUnavailable: (index) => unavailable.push(index + 1),
       },
@@ -3740,7 +3743,10 @@ export class Relay {
       capabilities,
       cwd: this.bot.agent.cwd,
       signal: this.shutdown.signal,
-      oauth: { shutdown: this.shutdown.signal },
+      oauth: {
+        shutdown: this.shutdown.signal,
+        privateHosts: this.options.mcpPrivateHosts,
+      },
       ...this.options.mcpHealth,
     });
     this.mcpHealthCache = { key, at: now, result };

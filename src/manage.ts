@@ -11,7 +11,7 @@ import {
 import { basename, dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { isSeq, parseDocument, visit } from "yaml";
+import { isSeq, visit, type Document } from "yaml";
 import { AcpAgent } from "./agents/acp.js";
 import { checkMcpServers, describeMcpHealth } from "./agents/mcp-health.js";
 import {
@@ -25,6 +25,7 @@ import {
   ENV_NAME,
   MCP_NAME,
   parseConfig,
+  parseConfigDocument,
   agentEnv,
   type BotConfig,
 } from "./config.js";
@@ -258,7 +259,7 @@ export async function inspectAgent(
   }
 }
 
-export function rejectAliases(doc: ReturnType<typeof parseDocument>) {
+export function rejectAliases(doc: Document) {
   visit(doc, {
     Alias() {
       throw new Error(
@@ -278,7 +279,7 @@ export async function manage(file: string, area: string, argv: string[]) {
   const index = config.bots.findIndex((bot) => bot.name === args.bot);
   const bot = config.bots[index];
   if (!bot) throw new Error("--bot must name an existing bot.");
-  const doc = parseDocument(original, { logLevel: "error" });
+  const doc = parseConfigDocument(original);
   const only = (flag: string) =>
     Object.keys(args).every(
       (key) => key === "config" || key === "bot" || key === flag,
@@ -300,6 +301,7 @@ export async function manage(file: string, area: string, argv: string[]) {
       env: process.env,
       dataDir: config.dataDir,
       cwd: bot.agent.cwd,
+      oauth: { privateHosts: config.mcpPrivateHosts },
     });
     for (const { name, health } of checked)
       console.log(JSON.stringify(name), describeMcpHealth(health));

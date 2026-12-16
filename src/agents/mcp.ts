@@ -164,6 +164,7 @@ function oauthRoute(
   return {
     url,
     lookupHost: options.lookupHost,
+    privateHosts: options.privateHosts,
     async prepareAccess(signal?: AbortSignal) {
       const secret = oauthSecret(dataDir, ref, server, options.botName);
       function read() {

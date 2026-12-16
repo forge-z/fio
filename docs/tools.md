@@ -20,7 +20,19 @@ Fio tries automatic registration first. If it asks for a **public client ID**, a
 
 When the authorization server advertises support for the `iss` response parameter, Fio uses `http://127.0.0.1:33418/callback` and requires `iss` to match the issuer exactly. Otherwise Fio appends `/` and the SHA-256 hash of the exact issuer string to that path. This keeps callbacks distinct even when the server omits `iss`. Custom servers can issue long authorization codes. The entire pasted callback URL must fit within 65,536 characters.
 
-OAuth requires a public HTTPS server on the standard port. Its protected resource metadata must identify the exact URL you entered. The sign-in service can use a separate host. Its authorization, token and registration endpoints must share its origin. Fio uses the advertised permissions and checks the callback before sending the code. If the service refuses a refresh, sign in again.
+OAuth requires HTTPS on the standard port (443) and uses public IPs by default. The protected resource metadata must identify the exact URL you entered. The sign-in service can use a separate host. Its authorization, token and registration endpoints must share its origin. Fio uses the advertised permissions and checks the callback before sending the code. If the service refuses a refresh, sign in again.
+
+If the Fio machine can reach an MCP server over a LAN or VPN, add its hostname to a single top-level line in `fio.yaml`. For example, this enables OAuth for GOWA at `https://gowa.forgez.me/mcp`:
+
+```yaml
+mcp_private_hosts: gowa.forgez.me
+```
+
+List exact DNS hostnames separated by commas, without wildcards, IP literals, ports, schemes or paths. Names must contain a dot and are matched without regard to case. Omit the line or leave it blank for public-only access. Changes take effect on the next reload or restart.
+
+Only listed endpoints can use private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and Tailscale's `100.64.0.0/10`) or IPv6 ULA (`fc00::/7`). Fio rejects mixed public/private DNS answers, loopback, link-local (including cloud metadata), unspecified, multicast, broadcast and documentation addresses. A separate private sign-in host must be listed by its own name. The exception applies only to MCP OAuth and the OAuth proxy; it does not change web browsing or extraction.
+
+Only list hosts you control or trust: this gives MCP OAuth access from Fio to that internal host. The browser you use for consent must also be able to reach the sign-in service. When signing in to GOWA, authorize only the device and WhatsApp scopes you need.
 
 Fio saves only a credential reference in YAML. It keeps keys and tokens in private files under the data directory. Each OAuth login belongs to one bot, server name and exact URL. Fio refreshes tokens for open sessions and scheduled tasks, including after a restart. The harness uses a local proxy for OAuth requests. For a manually entered key, the harness receives the Bearer header directly and controls redirects. Use only a trusted harness.
 

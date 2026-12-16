@@ -15,7 +15,6 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { parseDocument } from "yaml";
 import { AcpAgent, AgentExited } from "./agents/acp.js";
 import { acpFailureReason, AgentTimeout } from "./agents/errors.js";
 import { runtimeServers } from "./agents/mcp.js";
@@ -28,6 +27,7 @@ import {
   agentEnv,
   inspectConfig,
   parseConfig,
+  parseConfigDocument,
   type BotConfig,
   type FioConfig,
 } from "./config.js";
@@ -551,6 +551,7 @@ async function validate(
   preset: string,
   handle: string,
   defaults: Choices,
+  privateHosts: readonly string[],
   explicitChoices = false,
   signal?: AbortSignal,
 ) {
@@ -664,6 +665,7 @@ async function validate(
             proxy: agent.mcpProxy,
             signal,
             shutdown: signal,
+            privateHosts,
           },
         )),
       ];
@@ -742,6 +744,7 @@ export interface SetupSwitchOptions {
   explicitChoices?: boolean;
   bots: readonly BotConfig[];
   dataDir: string;
+  mcpPrivateHosts?: readonly string[];
   reservedPaths?: readonly string[];
   env?: Record<string, string | undefined>;
   accountsDir?: string;
@@ -845,6 +848,7 @@ export async function prepareSetupSwitch(options: SetupSwitchOptions) {
       preset,
       handle,
       requested,
+      options.mcpPrivateHosts ?? [],
       options.explicitChoices,
     );
     let released = false;
@@ -925,7 +929,7 @@ export async function prepareSwitch(options: PrepareOptions) {
     const outgoing = { model: bot.agent.model, effort: bot.agent.effort };
     const restored = savedDefaults(config.dataDir, bot.name, target.key);
 
-    const doc = parseDocument(original, { logLevel: "error" });
+    const doc = parseConfigDocument(original);
     try {
       rejectAliases(doc);
     } catch {
@@ -964,6 +968,7 @@ export async function prepareSwitch(options: PrepareOptions) {
       target.preset,
       displayHandle,
       restored,
+      candidate.next.mcpPrivateHosts,
       false,
       options.signal,
     );

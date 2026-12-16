@@ -9,7 +9,7 @@ import { request } from "node:https";
 import { isIP } from "node:net";
 import { addAbortSignal } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { publicAddress, type LookupHost } from "../web/local.js";
+import { mcpNetworkAddress, type LookupHost } from "../web/local.js";
 import { SessionSetupError } from "./options.js";
 
 const capability = "x-fio-mcp-key";
@@ -17,6 +17,7 @@ const maxPostBytes = 8 * 1024 * 1024;
 type Route = {
   url: string;
   lookupHost?: LookupHost;
+  privateHosts?: readonly string[];
   prepareAccess: (signal: AbortSignal) => Promise<() => string>;
 };
 
@@ -145,10 +146,11 @@ export class McpOauthProxy {
       // Pin this connection before the final grant check. OAuth validation
       // alone cannot constrain the address chosen by a later DNS lookup.
       const url = new URL(route.url);
-      const address = await publicAddress(
+      const address = await mcpNetworkAddress(
         url,
         route.lookupHost,
         AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        route.privateHosts,
       );
       const readAccess = await route.prepareAccess(signal);
       signal.throwIfAborted();

@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve, sep } from "node:path";
-import { isMap, isSeq, parseDocument, type YAMLMap, type Document } from "yaml";
+import { isMap, isSeq, type YAMLMap, type Document } from "yaml";
 import {
   ATTACHMENT_URL_KEYS,
   CHANNEL_KEYS,
@@ -10,6 +10,7 @@ import {
   ENV_REF_NAME,
   SECRET_NAME,
   inspectConfig,
+  parseConfigDocument,
   storage,
   type BotConfig,
 } from "./config.js";
@@ -319,13 +320,14 @@ export async function administer(
       ? {
           configFile: file,
           reservedPaths: [],
+          mcpPrivateHosts: [],
           bots: [],
           errors: [],
           dataDir: resolve(options.baseDir, options.env.FIO_DATA_DIR ?? "data"),
         }
       : inspectConfig(text, options);
   if (read) {
-    const doc = parseDocument(original ?? "bots: []", { logLevel: "error" });
+    const doc = parseConfigDocument(original ?? "bots: []");
     if (doc.errors.length || !isSeq(doc.get("bots")))
       throw new Error("Expected YAML with a bots list.");
     return guidedSetup(
@@ -337,7 +339,7 @@ export async function administer(
     );
   }
   for (;;) {
-    const doc = parseDocument(original ?? "bots: []", { logLevel: "error" });
+    const doc = parseConfigDocument(original ?? "bots: []");
     const bots = doc.get("bots");
     if (doc.errors.length || !isSeq(bots))
       throw new Error("Expected YAML with a bots list.");
@@ -512,6 +514,7 @@ export async function administer(
             explicitChoices: false,
             bots: config.bots,
             dataDir: config.dataDir,
+            mcpPrivateHosts: config.mcpPrivateHosts,
             reservedPaths: config.reservedPaths,
             env: options.env,
           });

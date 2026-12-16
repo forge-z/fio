@@ -5,7 +5,11 @@ import { request } from "node:https";
 import { isIP } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { refreshGuard } from "./secrets.js";
-import { LocalPageError, publicAddress, type LookupHost } from "./web/local.js";
+import {
+  LocalPageError,
+  mcpNetworkAddress,
+  type LookupHost,
+} from "./web/local.js";
 
 export const EXECUTOR_MCP_URL = "https://mcp.executor.sh/mcp";
 export const MCP_OAUTH_REDIRECT_URI = "http://127.0.0.1:33418/callback";
@@ -46,6 +50,7 @@ export interface OauthOptions {
   shutdown?: AbortSignal;
   fetchImpl?: typeof fetch;
   lookupHost?: LookupHost;
+  privateHosts?: readonly string[];
   now?: number;
   delay?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -136,12 +141,15 @@ async function endpoint(
 ) {
   const url = https(value);
   check(url, "Use a public HTTPS URL.");
-  const address = await publicAddress(url, options.lookupHost, signal).catch(
-    (error) => {
-      if (error instanceof LocalPageError) return undefined;
-      throw new TransportError(signal.aborted ? "timeout" : "network");
-    },
-  );
+  const address = await mcpNetworkAddress(
+    url,
+    options.lookupHost,
+    signal,
+    options.privateHosts,
+  ).catch((error) => {
+    if (error instanceof LocalPageError) return undefined;
+    throw new TransportError(signal.aborted ? "timeout" : "network");
+  });
   check(address, "Use a public HTTPS URL.", "denied");
   return { url, address };
 }
