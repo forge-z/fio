@@ -16,6 +16,12 @@ In an authorized direct conversation, automatic memory is scoped by bot, channel
 
 These controls do not erase provider records, native sessions, handoffs, shared files, delivery records or backups. Never use chat to transmit secrets.
 
+## Correct a recurring Telegram task
+
+In the authorized private chat, use Telegram’s **Reply** on the first message of a delivered [agent task](crons.md) result. Write a short line such as “Next time, put rainfall first.” or “Na próxima vez, comece pela chuva.” Fio confirms the task number when it saves the correction. Each accepted correction replaces the previous one for that task.
+
+Future runs of the same task with the same prompt receive the correction as untrusted history. Fio keeps it out of the general profile and transcript. It checks the original delivery and applies the usual privacy filters locally. Use `/memory off` to pause saving and recall, `/forget rainfall` to remove matching feedback, or `/forget all` to erase all private memory for this identity.
+
 ## How automatic memory works
 
 You can state a decision, preference, goal, milestone or remaining task in an ordinary private message. Fio does the work without a command or an agent tool call. For example, “Ainda falta validar as cores do projeto Horizonte” can answer “O que ficou pendente?” later. “Já terminei de validar as cores do projeto Horizonte” closes that item while leaving other tasks open. A pending item describes past conversation. It never schedules a job or authorizes an action.

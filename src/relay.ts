@@ -575,7 +575,11 @@ export class Relay {
       // Read-only: the cron prompt is never captured as the owner's words.
       const context = !this.isTelegram
         ? ""
-        : this.automatic.telegramCronRecall(run.chat_id, run.text);
+        : this.automatic.telegramCronRecall(
+            run.chat_id,
+            run.text,
+            run.schedule_id,
+          );
       const reportMissing =
         "Report any part of the task you could not complete.";
       const instruction = notice
@@ -1283,6 +1287,16 @@ export class Relay {
     if (message.unsupported) {
       replyToSender(message.text, message.messageId);
       return;
+    }
+    if (authorized() && message.telegramReply) {
+      const feedback = this.automatic.telegramCronFeedback(
+        message,
+        this.channel.telegramBotId,
+      );
+      if (feedback !== undefined) {
+        replyToSender(feedback, message.messageId);
+        return;
+      }
     }
     this.automatic.capture(message);
     chat.queue.push(message);
