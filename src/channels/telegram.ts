@@ -911,8 +911,10 @@ export class TelegramChannel implements Channel {
             entities: undefined,
           })) as typeof sent;
         }
-        first ??=
-          sent?.message_id === undefined ? undefined : String(sent.message_id);
+        // The first ID is a receipt for the whole report only if every
+        // part was acknowledged. A later ID cannot replace a missing one.
+        if (!positiveId(sent?.message_id)) first = undefined;
+        else if (index === 0) first = String(sent.message_id);
       } catch (error) {
         throw this.sendFailure(error, index > 0);
       }
