@@ -1,4 +1,5 @@
 import { setupCli } from "./setup-cli.js";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -8,10 +9,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadConfig } from "../src/config.js";
+import { TSX } from "./helpers.js";
 
 function withSetup(
   fn: (
@@ -32,6 +34,34 @@ function withSetup(
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("piped setup resolves relative FIO_DATA_DIR beside a nested config", () =>
+  withSetup((file) => {
+    const cwd = dirname(file);
+    const nested = join(cwd, "nested");
+    const configFile = join(nested, "fio.yaml");
+    mkdirSync(nested);
+    const env = { ...process.env, FIO_DATA_DIR: "state" };
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        TSX,
+        resolve("src/main.ts"),
+        "setup",
+        "--config",
+        configFile,
+      ],
+      { cwd, env, input: "custom\n/bin/true\n[]\nconsole\n", encoding: "utf8" },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const config = loadConfig(configFile, env);
+    assert.equal(config.dataDir, join(nested, "state"));
+    assert.equal(config.bots[0]!.agent.cwd, join(config.dataDir, "workspace"));
+    assert.equal(existsSync(config.bots[0]!.agent.cwd), true);
+    assert.equal(existsSync(join(cwd, "state")), false);
+  }));
 
 test("setup creates usable ACP config without downloading or saving channel secrets", () =>
   withSetup((file, run) => {
