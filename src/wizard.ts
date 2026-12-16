@@ -18,6 +18,7 @@ import { listProfiles, managedDefaults } from "./profiles.js";
 import { mcpMenu, warnPiHttp } from "./mcp-wizard.js";
 import { newRef, readSecret } from "./secrets.js";
 import { SECTION_END, sectionAction } from "./setup-menu.js";
+import { parseAcpArgs, parseTelegramUserIds } from "./setup-shared.js";
 import type { webMenu } from "./web/setup.js";
 
 export type Ask = (label: string, fallback?: string) => Promise<string>;
@@ -145,11 +146,10 @@ async function chooseHarness(
       );
       return;
     }
-    const args: unknown = JSON.parse(
+    const args = parseAcpArgs(
       await io.ask("Arguments as a JSON list", "[]"),
+      "",
     );
-    if (!Array.isArray(args) || !args.every((a) => typeof a === "string"))
-      throw new Error();
     agent = { command, args, env: {} };
     selectedKey = harnessKey(agent, context.dataDir);
   } else if (/^[1-9]\d*$/.test(trimmed)) {
@@ -302,20 +302,15 @@ async function gateway(
       )
     ).trim();
     if (entered) {
-      const ids = entered.split(/[,\s]+/).filter(Boolean);
-      if (
-        !ids.length ||
-        ids.some(
-          (id) =>
-            !/^\d+$/.test(id) ||
-            Number(id) < 1 ||
-            !Number.isSafeInteger(Number(id)),
-        )
-      ) {
+      let ids: number[];
+      try {
+        ids = parseTelegramUserIds(entered);
+        if (!ids.length) throw new Error();
+      } catch {
         console.log("Use positive numeric Telegram user IDs.");
         return;
       }
-      channel.set("allowed_user_ids", doc.createNode(ids.map(Number)));
+      channel.set("allowed_user_ids", doc.createNode(ids));
     } else if (!same) {
       console.log("A Telegram user ID is required.");
       return;

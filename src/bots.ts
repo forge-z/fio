@@ -19,13 +19,19 @@ import { requestRestart, RestartUnknown } from "./restart.js";
 import {
   harnessChanged,
   HarnessSwitchError,
-  prepareSetupSwitch,
+  type prepareSetupSwitch,
 } from "./harness-switch.js";
-import { readSecret, saveSecrets, secretKind } from "./secrets.js";
+import { secretKind } from "./secrets.js";
 import { publish, rejectAliases } from "./manage.js";
-import { publishFirst } from "./setup.js";
 import { guidedSetup } from "./setup-root.js";
-import { sameTelegramBot, type Ask, type Status } from "./wizard.js";
+import {
+  applyBotHarnessSwitch,
+  parseTelegramUserIds,
+  publishSetupConfig,
+  resolveSecretValue,
+  validateEditedBotChannel,
+} from "./setup-shared.js";
+import { type Ask, type Status } from "./wizard.js";
 
 async function settings(ask: Ask, bot: YAMLMap, editing: boolean) {
   const type = bot.getIn(["channel", "type"]);
@@ -49,19 +55,9 @@ async function settings(ask: Ask, bot: YAMLMap, editing: boolean) {
     const ids = input === "-" ? [] : input.split(/[,\s]+/).filter(Boolean);
     if (input && input !== "-" && !ids.length)
       throw new Error("Enter a user ID or use - to clear the allowlist.");
-    if (
-      telegram &&
-      ids.some(
-        (id) =>
-          !/^\d+$/.test(id) ||
-          Number(id) < 1 ||
-          !Number.isSafeInteger(Number(id)),
-      )
-    )
-      throw new Error("Enter positive numeric Telegram user IDs.");
     bot.setIn(
       ["channel", telegram ? "allowed_user_ids" : "allowed_users"],
-      telegram ? ids.map(Number) : ids,
+      telegram ? parseTelegramUserIds(input === "-" ? "" : input) : ids,
     );
   }
   const timezone = await ask(
@@ -345,13 +341,7 @@ export async function administer(
     const before = inspect(original);
     const pending = new Map<string, string>();
     const value = (ref: string) =>
-      pending.get(ref) ??
-      readSecret(before.dataDir, ref) ??
-      options.env[ref]?.trim();
-    function verifyKey(bot: BotConfig, oldName: string, newName: string) {
-      const key = value(oldName);
-      if (!key || key !== value(newName)) requireFreshBot(bot, before.dataDir);
-    }
+      resolveSecretValue(before.dataDir, ref, pending, options.env);
     let action = (
       await ask(
         "Bot action (list, add, edit, duplicate, disable, enable, remove, quit)",
@@ -404,27 +394,8 @@ export async function administer(
         previousUsers = source.getIn(["channel", "allowed_users"]);
         const edited = await settings(ask, source, true);
         if (edited.token) {
-          const { token } = edited;
           const bot = before.bots[bots.items.indexOf(source)];
-          const previous = bot.invalidTokenEnv ?? bot.channel.tokenEnv;
-          if (
-            source.getIn(["channel", "type"]) !== bot.channel.type &&
-            bot.channel.type !== "console"
-          )
-            requireFreshBot(bot, before.dataDir);
-          else if (bot.channel.type === "telegram" && previous !== token) {
-            if (
-              !previous ||
-              !sameTelegramBot(previous, token, {
-                [previous]: value(previous),
-                [token]: value(token),
-              })
-            )
-              throw new Error(
-                "Cannot verify the same Telegram bot identity. Set both token variables or add a new bot.",
-              );
-          }
-          reserveTokens(doc, bot, token);
+          reserveTokens(doc, bot, edited.token);
         }
       } else if (action !== "remove")
         source.set("enabled", action === "enable");
@@ -486,45 +457,29 @@ export async function administer(
       if (action === "edit") {
         const previous = before.bots[changed];
         const bot = config.bots[changed];
-        if (
-          previous.channel.type === "whatsapp_agent" &&
-          bot.channel.type === "whatsapp_agent"
-        ) {
-          const oldName = previous.invalidTokenEnv ?? previous.channel.tokenEnv;
-          const newName = bot.channel.tokenEnv;
-          if (oldName !== newName) verifyKey(bot, oldName, newName);
-          if (
-            previousUsers != null &&
-            (!isSeq(previousUsers) || previousUsers.items.length > 0) &&
-            !bot.channel.allowedUsers.length
-          )
-            requireNoSavedOwner(bot, config.dataDir);
-        }
+        validateEditedBotChannel({
+          doc,
+          previous,
+          bot,
+          previousUsers,
+          dataDir: config.dataDir,
+          value,
+        });
+        next = doc.toString();
         if (harnessChanged(previous, bot, config.dataDir)) {
-          if (pending.size > 0)
-            throw new HarnessSwitchError(
-              "Save gateway or MCP credential changes separately before switching this bot's harness. Nothing was changed.",
-            );
-          switchCommit = await prepareSetupSwitch({
-            configFile: file,
-            before: previous,
-            after: bot,
+          ({ switchCommit, next } = await applyBotHarnessSwitch({
+            file,
+            doc,
+            index: changed,
+            previous,
+            bot,
             explicitChoices: false,
             bots: config.bots,
             dataDir: config.dataDir,
             reservedPaths: config.reservedPaths,
-            env: options.env,
-          });
-          if (switchCommit.defaultsCleared) {
-            const path = ["bots", changed, "agent"];
-            doc.deleteIn([...path, "model"]);
-            doc.deleteIn([...path, "effort"]);
-            next = doc.toString();
-            const rechecked = inspectConfig(next, options);
-            if (rechecked.errors[changed]?.length)
-              throw new Error(rechecked.errors[changed].join("\n"));
-          }
-          switchCommit.saveOutgoing();
+            options,
+            pendingCount: pending.size,
+          }));
         }
       }
     } catch (error) {
@@ -536,12 +491,14 @@ export async function administer(
       continue;
     }
     try {
-      const commit = (replace: () => void) =>
-        saveSecrets(before.dataDir, pending, replace);
-      if (original === undefined) {
-        publishFirst(file, next, commit);
-        console.log("Configuration saved.");
-      } else publish(file, original, next, commit);
+      const backup = publishSetupConfig({
+        file,
+        dataDir: before.dataDir,
+        original,
+        next,
+        secrets: pending,
+      });
+      if (backup === undefined) console.log("Configuration saved.");
       if (switchCommit) console.log(switchCommit.summary);
       original = next;
     } finally {

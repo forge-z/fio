@@ -5,30 +5,22 @@ import { inspectConfig, type BotConfig, type ParseOptions } from "./config.js";
 import {
   harnessChanged,
   HarnessSwitchError,
-  prepareSetupSwitch,
+  type prepareSetupSwitch,
 } from "./harness-switch.js";
-import { publish, rejectAliases } from "./manage.js";
+import { rejectAliases } from "./manage.js";
 import { harnessDraft, profileMenu, type HarnessDraft } from "./profiles.js";
 import { prepareUninstall, profileInUse } from "./harness-uninstall.js";
-import { readSecret, saveSecrets } from "./secrets.js";
-import { publishFirst } from "./setup.js";
 import { ROOT_MENU, SECTION_END, sectionAction } from "./setup-menu.js";
+import {
+  applyBotHarnessSwitch,
+  publishSetupConfig,
+  resolveSecretValue,
+  validateEditedBotChannel,
+} from "./setup-shared.js";
 import { readWeb, saveWeb } from "./web/config.js";
 import { checkWebPath, webMenu, type WebSettings } from "./web/setup.js";
-import {
-  editBot,
-  GATEWAY_LABELS,
-  sameTelegramBot,
-  type Input,
-  type Status,
-} from "./wizard.js";
-import {
-  requireFreshBot,
-  requireNoSavedOwner,
-  reserveTokens,
-  restartFio,
-  retireBot,
-} from "./bots.js";
+import { editBot, GATEWAY_LABELS, type Input, type Status } from "./wizard.js";
+import { requireFreshBot, restartFio, retireBot } from "./bots.js";
 
 type Switch = Awaited<ReturnType<typeof prepareSetupSwitch>>;
 const message = (error: unknown) =>
@@ -210,9 +202,7 @@ export async function guidedSetup(
     // Drop credentials no longer referenced by any bot.
     const used = new Map([...pending].filter(([ref]) => next.includes(ref)));
     const value = (ref: string) =>
-      used.get(ref) ??
-      readSecret(before.dataDir, ref) ??
-      options.env[ref]?.trim();
+      resolveSecretValue(before.dataDir, ref, used, options.env);
     const config = inspectConfig(next, { ...options, pending: used });
     const changed = (i: number) => {
       const from = origin[i];
@@ -244,46 +234,18 @@ export async function guidedSetup(
         continue;
       }
       const previous = before.bots[from];
-      const token = bot.invalidTokenEnv ?? bot.channel.tokenEnv;
-      const oldToken = previous.invalidTokenEnv ?? previous.channel.tokenEnv;
-      if (bot.channel.type !== previous.channel.type) {
-        if (previous.channel.type !== "console")
-          requireFreshBot(previous, before.dataDir);
-      } else if (
-        previous.channel.type === "telegram" &&
-        token &&
-        oldToken !== token &&
-        (!oldToken ||
-          !sameTelegramBot(oldToken, token, {
-            [oldToken]: value(oldToken),
-            [token]: value(token),
-          }))
-      )
-        throw new Error(
-          "Cannot verify the same Telegram bot identity. Set both token variables or add a new bot.",
-        );
-      if (token && token !== oldToken) reserveTokens(work, previous, token);
-      if (
-        previous.channel.type === "whatsapp_agent" &&
-        bot.channel.type === "whatsapp_agent"
-      ) {
-        if (oldToken !== token) {
-          const key = oldToken && value(oldToken);
-          if (!key || !token || key !== value(token))
-            requireFreshBot(bot, before.dataDir);
-        }
-        // Validation normalizes malformed allowlists to an empty list.
-        const users = originalDoc.getIn(
-          ["bots", from, "channel", "allowed_users"],
-          true,
-        );
-        if (
-          users != null &&
-          (!isSeq(users) || users.items.length > 0) &&
-          !bot.channel.allowedUsers.length
-        )
-          requireNoSavedOwner(bot, config.dataDir);
-      }
+      const users = originalDoc.getIn(
+        ["bots", from, "channel", "allowed_users"],
+        true,
+      );
+      validateEditedBotChannel({
+        doc: work,
+        previous,
+        bot,
+        previousUsers: users,
+        dataDir: config.dataDir,
+        value,
+      });
       if (harnessChanged(previous, bot, config.dataDir))
         switches.push({ index: i, from, bot });
     }
@@ -292,33 +254,22 @@ export async function guidedSetup(
       throw new HarnessSwitchError(
         "Switch one bot's harness per save. Discard the other switch in Bots, then save again.",
       );
-    if (switches.length && used.size > 0)
-      throw new HarnessSwitchError(
-        "Save gateway or MCP credential changes separately before switching this bot's harness. Nothing was changed.",
-      );
     next = work.toString();
     try {
       for (const { index, from, bot } of switches) {
-        switchCommit = await prepareSetupSwitch({
-          configFile: file,
-          before: before.bots[from],
-          after: bot,
+        ({ switchCommit, next } = await applyBotHarnessSwitch({
+          file,
+          doc: work,
+          index,
+          previous: before.bots[from],
+          bot,
           explicitChoices: !!explicit.get(from),
           bots: config.bots,
           dataDir: config.dataDir,
           reservedPaths: config.reservedPaths,
-          env: options.env,
-        });
-        if (switchCommit.defaultsCleared) {
-          const path = ["bots", index, "agent"];
-          work.deleteIn([...path, "model"]);
-          work.deleteIn([...path, "effort"]);
-          next = work.toString();
-          const rechecked = inspectConfig(next, options);
-          if (rechecked.errors[index]?.length)
-            throw new Error(rechecked.errors[index].join("\n"));
-        }
-        switchCommit.saveOutgoing();
+          options,
+          pendingCount: used.size,
+        }));
       }
     } catch (error) {
       switchCommit?.release();
@@ -382,16 +333,19 @@ export async function guidedSetup(
       }
       // fio.yaml last: nothing can fail after it before the restart.
       if (plan) {
-        const { used } = plan;
-        const commit = (replace: () => void) =>
-          saveSecrets(before.dataDir, used, replace);
-        if (original === undefined) {
-          publishFirst(file, plan.next, commit);
-          console.log(`Saved ${file}.`);
-        } else {
-          const backup = publish(file, original, plan.next, commit, false);
-          console.log(`Saved ${file}. Backup at ${backup}.`);
-        }
+        const backup = publishSetupConfig({
+          file,
+          dataDir: before.dataDir,
+          original,
+          next: plan.next,
+          secrets: plan.used,
+          quiet: true,
+        });
+        console.log(
+          backup === undefined
+            ? `Saved ${file}.`
+            : `Saved ${file}. Backup at ${backup}.`,
+        );
       }
     } catch (error) {
       plan?.switchCommit?.release();
