@@ -730,10 +730,16 @@ export function whatsappCronCommand(
       : recentAgentHistory(store, scope);
     return (
       rows
-        .map(
-          (row) =>
-            `#${row.schedule_id ?? history[1]} · ${new Date(row.created_at).toISOString()} · ${row.state}${row.delivery ? " · " + row.delivery : ""}${(row.state === "succeeded" || row.state === "unverified") && row.result ? " · " + row.result.slice(0, 240) : ""}`,
-        )
+        .map((row) => {
+          const detail =
+            row.state === "failed"
+              ? row.error
+              : row.state === "succeeded" || row.state === "unverified"
+                ? row.result
+                : undefined;
+          const preview = detail?.slice(0, 240).replace(/[\uD800-\uDBFF]$/, "");
+          return `#${row.schedule_id ?? history[1]} · ${new Date(row.created_at).toISOString()} · ${row.state}${row.delivery ? " · " + row.delivery : ""}${preview ? " · " + preview : ""}`;
+        })
         .join("\n") || "No runs in this chat."
     );
   }

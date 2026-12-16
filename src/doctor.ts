@@ -22,9 +22,15 @@ const runErrors = new Set([
   "Interrupted while running",
   "Could not persist task result",
   "Task stopped or private chat no longer authorized.",
+  "Scheduled chat is no longer authorized.",
+  "Scheduled tool permission denied.",
+  "Empty agent response",
+  "Agent task failed",
   "Agent repeated the task instead of providing a result.",
   "Task interrupted during shutdown.",
   "Agent task timed out.",
+  "Agent request timed out.",
+  "Agent session setup failed.",
   "Agent exited before completing the task.",
   "Could not run the task. Check the agent and its configuration.",
 ]);
@@ -124,16 +130,23 @@ function readReadiness(dataDir: string, indexByName: Map<string, number>) {
 
 function runError(value: unknown) {
   if (typeof value !== "string" || !value) return null;
+  const [diagnostic] = value.split("\n\n", 1);
   if (
-    runErrors.has(value) ||
+    runErrors.has(diagnostic) ||
     /^Agent stopped: (?:max_tokens|max_turn_requests|refusal|cancelled)$/.test(
-      value,
+      diagnostic,
+    ) ||
+    /^Agent stopped before completing the turn: (?:max_tokens|max_turn_requests|refusal|cancelled|unknown stop reason)\.$/.test(
+      diagnostic,
+    ) ||
+    /^Could not run the task: (?:authentication required|resource not found|method not supported|invalid parameters|internal agent error|agent returned an error|ACP request failed)\.$/.test(
+      diagnostic,
     ) ||
     /^Scheduled (?:(?:read|edit|execute|delete|move|search|fetch) )?tool: (?:permission denied|partial result|result rejected|execution unfinished|execution failed)\.$/.test(
-      value,
+      diagnostic,
     )
   )
-    return value;
+    return diagnostic;
   return HIDDEN;
 }
 

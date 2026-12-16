@@ -8,7 +8,13 @@ import {
   type McpHealthOptions,
 } from "../src/agents/mcp-health.js";
 import { newRef } from "../src/secrets.js";
-import { http, SECRET, startHttpMcp, stdio } from "./fixtures/mcp-fakes.js";
+import {
+  answer,
+  http,
+  SECRET,
+  startHttpMcp,
+  stdio,
+} from "./fixtures/mcp-fakes.js";
 import { withDir } from "./helpers.js";
 
 function options(dir: string, extra: Partial<McpHealthOptions> = {}) {
@@ -42,6 +48,50 @@ test("an HTTP server that completes initialize and tools/list is connected with 
       assert.equal(server.headers[0]!["x-api-key"], SECRET + "-key");
     } finally {
       await server.close();
+    }
+  });
+});
+
+test("MCP health marks a tool count as partial only if there are pages left at the limit", async () => {
+  await withDir("fio-mcp-health-pages-", async (dir) => {
+    for (const total of [0, 20, 21]) {
+      let pages = 0;
+      const [result] = await checkMcpServers(
+        [http("paged", "https://example.invalid/mcp")],
+        options(dir, {
+          fetch: async (_url, init) => {
+            if (init?.method !== "POST")
+              return new Response(null, { status: 405 });
+            const request = JSON.parse(String(init.body));
+            if (request.method !== "tools/list") {
+              const reply = answer(request);
+              return reply
+                ? Response.json(reply)
+                : new Response(null, { status: 202 });
+            }
+            assert.equal(
+              request.params?.cursor,
+              pages ? String(pages) : undefined,
+            );
+            ++pages;
+            return Response.json({
+              jsonrpc: "2.0",
+              id: request.id,
+              result: {
+                tools: total
+                  ? [{ name: `tool${pages}`, inputSchema: { type: "object" } }]
+                  : [],
+                ...(pages < total && { nextCursor: String(pages) }),
+              },
+            });
+          },
+        }),
+      );
+      assert.equal(pages, total ? 20 : 1);
+      assert.equal(
+        describeMcpHealth(result!.health),
+        `connected (${Math.min(total, 20)}${total > 20 ? "+" : ""} tools)`,
+      );
     }
   });
 });

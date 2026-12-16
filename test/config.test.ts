@@ -11,6 +11,7 @@ import {
   parseConfig,
   inspectConfig,
 } from "../src/config.js";
+import { main } from "../src/main.js";
 import { withDir } from "./helpers.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -151,6 +152,26 @@ test("the config path comes from --config, then FIO_CONFIG, then ./fio.yaml", ()
   );
   assert.equal(configPath([], { FIO_CONFIG: "/b.yaml" }, "/w"), "/b.yaml");
   assert.equal(configPath([], {}, "/w"), "/w/fio.yaml");
+});
+
+test("an explicit config flag requires a path instead of falling back to FIO_CONFIG", () => {
+  for (const args of [["--config"], ["--config", ""]])
+    assert.throws(
+      () => configPath(args, { FIO_CONFIG: "/b.yaml" }, "/w"),
+      /--config requires a path/,
+    );
+});
+
+test("fio run rejects invalid CLI options before reading config", async () => {
+  await assert.rejects(main(["run", "--config"]), /--config.*argument missing/);
+  await assert.rejects(
+    main(["run", "--config", ""]),
+    /--config requires a path/,
+  );
+  await assert.rejects(
+    main(["run", "--unknown"]),
+    /Unknown option '--unknown'/,
+  );
 });
 
 test("cross-bot checks include default token names, rotated Telegram tokens, workspace and memory aliases", () => {

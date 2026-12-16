@@ -84,10 +84,6 @@ export class ScheduleController {
     return this.scheduleWorker;
   }
 
-  abortTask() {
-    this.taskAbort?.abort();
-  }
-
   forgetUnverifiedReports(chatId: string) {
     forgetUnverifiedReports(this.host.store, this.scheduleBot, chatId);
   }

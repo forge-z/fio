@@ -219,6 +219,60 @@ test("doctor is paste-safe in both formats and reads live and checkpointed SQLit
     assert.deepEqual(readdirSync(data).sort(), names);
   }));
 
+test("doctor reports fixed Smart Cron errors without dynamic notices or raw details", () =>
+  withDir("fio-doctor-crons-", async (dir) => {
+    const withheld = "recorded detail withheld";
+    const cases = [
+      [
+        "Scheduled chat is no longer authorized.",
+        "Scheduled chat is no longer authorized.",
+      ],
+      [
+        "Scheduled tool permission denied.",
+        "Scheduled tool permission denied.",
+      ],
+      ["Empty agent response", "Empty agent response"],
+      ["Agent request timed out.", "Agent request timed out."],
+      ["Agent session setup failed.", "Agent session setup failed."],
+      [
+        "Agent stopped before completing the turn: max_tokens.",
+        "Agent stopped before completing the turn: max_tokens.",
+      ],
+      [
+        `Could not run the task: authentication required.\n\n${SECRET}`,
+        "Could not run the task: authentication required.",
+      ],
+      [`Could not run the task: ${SECRET}.`, withheld],
+      [`Agent stopped before completing the turn: ${SECRET}.`, withheld],
+      [null, null],
+    ] as const;
+    const store = new Store(join(dir, "fio.sqlite"));
+    try {
+      for (const [id, [error]] of cases.entries()) {
+        store.run(
+          `INSERT INTO agent_runs
+             (bot,chat_id,schedule_id,text,trigger,state,created_at,updated_at,error)
+           VALUES ('test','chat',1,'task','manual','failed',?,?,?)`,
+          id,
+          id,
+          error,
+        );
+      }
+    } finally {
+      store.close();
+    }
+
+    const report = doctor(dir, ["--json"], { FIO_DATA_DIR: dir });
+    assert.equal(report.status, 0, report.stderr);
+    assert.deepEqual(
+      JSON.parse(report.stdout).sqlite.runs.recent.map(
+        (run: { error: string | null }) => run.error,
+      ),
+      cases.map(([, expected]) => expected).reverse(),
+    );
+    assert.ok(!report.stdout.includes(SECRET));
+  }));
+
 test("doctor reports missing files without creating them, and sanitizes invalid config and arguments", () =>
   withDir("fio-doctor-missing-", async (dir) => {
     const missing = doctor(dir, ["--json"]);

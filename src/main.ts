@@ -567,7 +567,6 @@ export async function main(argv: string[]) {
   }
   if (command === "telemetry") return telemetry(rest);
   if (command === "doctor") return doctor(rest);
-  const file = configPath(rest, process.env, process.cwd());
   if (command === "login") {
     const [name, option, path] = rest;
     if (!name?.trim() || name.startsWith("-")) throw new Error(USAGE);
@@ -579,11 +578,23 @@ export async function main(argv: string[]) {
         path.startsWith("-"))
     )
       throw new Error(USAGE);
+    const file = configPath(rest, process.env, process.cwd());
     return (await import("./profiles.js")).loginCommand(
       loginConfig(file),
       name,
     );
   }
+  let configArgs = rest;
+  if (command === "run") {
+    const { values, tokens } = parseArgs({
+      args: rest,
+      tokens: true,
+      options: { config: { type: "string" } },
+    });
+    if (tokens.length !== Object.keys(values).length) throw new Error(USAGE);
+    configArgs = values.config === undefined ? [] : ["--config", values.config];
+  }
+  const file = configPath(configArgs, process.env, process.cwd());
   if (command === "setup") {
     if (rest[0] === "web")
       return (await import("./web/setup.js")).setupWeb(file, rest.slice(1));

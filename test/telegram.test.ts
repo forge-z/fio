@@ -191,6 +191,47 @@ test("refused senders are bounded and hits refresh their position", async () => 
   }
 });
 
+test("invalid poll results keep backoff until a valid batch arrives", async () => {
+  const store = new Store(":memory:");
+  const readiness: GatewayReadiness[] = [];
+  let response = () => fail(500, "temporary error");
+  const tg = fakeTelegram(({ method }) =>
+    method === "getUpdates" ? response() : ok(true),
+  );
+  const channel = new TelegramChannel({
+    botName: "tg",
+    token: TOKEN,
+    allowedUserIds: [OWNER],
+    store,
+    autoPoll: false,
+    fetchImpl: tg.fetchImpl,
+    log: { info() {}, warn() {}, error() {} },
+  });
+  try {
+    await channel.start(
+      async () => assert.fail("no updates expected"),
+      undefined,
+      (state) => readiness.push(state),
+    );
+    assert.equal(await channel.pollOnce(), 2000);
+    response = () => ok({ unexpected: true });
+    assert.equal(await channel.pollOnce(), 4000);
+    assert.equal(await channel.pollOnce(), 8000);
+    assert.equal(readiness.at(-1)?.status, "degraded");
+    assert.equal(readiness.at(-1)?.reason, "invalid poll response");
+
+    response = () => ok([]);
+    assert.equal(await channel.pollOnce(), 0);
+    assert.equal(readiness.at(-1)?.status, "ready");
+    response = () => ok(null);
+    assert.equal(await channel.pollOnce(), 2000);
+    assert.equal(readiness.at(-1)?.reason, "invalid poll response");
+  } finally {
+    await channel.stop();
+    store.close();
+  }
+});
+
 test("polling persists the offset in SQLite, logs refused senders, and downloads photos", async () => {
   await withDir("fio-tg-poll-", async (dir) => {
     const store = new Store(join(dir, "fio.sqlite"));
