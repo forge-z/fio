@@ -154,12 +154,6 @@ export async function requestRestart(
   });
 }
 
-export const requestHarnessSwitch = (
-  file: string,
-  dataDir: string,
-  payload: HarnessSwitchRequest,
-): Promise<void> => requestRestart(file, dataDir, payload);
-
 export async function listenRestart(
   file: string,
   dataDir: string,

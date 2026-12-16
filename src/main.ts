@@ -41,7 +41,7 @@ const USAGE = `Usage:
   fio telemetry --bot <name> [--hours N]     Show bot usage (1-168h, default 24).
   fio check-whatsapp --bot <name>            Check a WhatsApp Agent API key.
 
-Scripted setup: fio setup agent | mcp | harness (see README).
+Scripted setup: fio setup agent | mcp | harness; fio setup web (see README).
 Config: --config, then FIO_CONFIG, then ./fio.yaml.
 Data dir: FIO_DATA_DIR, default ./data next to the config.`;
 
@@ -99,14 +99,14 @@ function channelFor(
   }
 }
 
-function checkPersona(bot: BotConfig, log: Logger) {
+function checkWorkspaceInstructions(bot: BotConfig, log: Logger) {
   if (
     !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].some((name) =>
       existsSync(join(bot.agent.cwd, name)),
     )
   )
     log.warn(
-      `no AGENTS.md or CLAUDE.md in ${bot.agent.cwd}; the agent runs without a persona file.`,
+      `No workspace instruction files (AGENTS.md, CLAUDE.md or GEMINI.md) in ${bot.agent.cwd}.`,
     );
 }
 
@@ -212,7 +212,7 @@ export async function run(
       const log = prefixed(stamp(), `[${bot.name}]`);
       let relay: Relay | undefined;
       try {
-        checkPersona(bot, log);
+        checkWorkspaceInstructions(bot, log);
         // Read once per bot start; an invalid configured soul fails closed.
         const soul = bot.soul ? loadSoul(config.dataDir, bot) : undefined;
         const channel = !file
@@ -490,6 +490,8 @@ export async function main(argv: string[]) {
       throw new Error(USAGE);
     return (await import("./setup.js")).setup(file);
   }
+  if (command !== "run" && command !== "chat" && command !== "check-whatsapp")
+    throw new Error(`unknown command "${command}"\n\n${USAGE}`);
   const config = inspectConfig(readFileSync(file, "utf8"), {
     env: process.env,
     baseDir: dirname(file),
@@ -521,17 +523,13 @@ export async function main(argv: string[]) {
       `--bot must name a bot in the config (${available.map((item) => item.name).join(", ")})`,
     );
   if (command === "chat") return run(config, [bot]);
-  if (command === "check-whatsapp") {
-    if (bot.channel.type !== "whatsapp_agent")
-      throw new Error(`${bot.name} is not a whatsapp_agent bot`);
-    const key = token(bot, config);
-    if (!key) throw new Error(`${bot.channel.tokenEnv} is not set`);
-    const check = await checkAgentKey(key);
-    console.log(`${check.result}${check.detail ? `: ${check.detail}` : ""}`);
-    process.exitCode = check.result === "ok" ? 0 : 1;
-    return;
-  }
-  throw new Error(`unknown command "${command}"\n\n${USAGE}`);
+  if (bot.channel.type !== "whatsapp_agent")
+    throw new Error(`${bot.name} is not a whatsapp_agent bot`);
+  const key = token(bot, config);
+  if (!key) throw new Error(`${bot.channel.tokenEnv} is not set`);
+  const check = await checkAgentKey(key);
+  console.log(`${check.result}${check.detail ? `: ${check.detail}` : ""}`);
+  process.exitCode = check.result === "ok" ? 0 : 1;
 }
 
 function invokedDirectly() {

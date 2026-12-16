@@ -209,7 +209,7 @@ test("compact CLI help and fio setup harness both work after merge resolution", 
       help.stdout,
       /Scripted setup: fio setup agent \| mcp \| harness/,
     );
-    assert.doesNotMatch(help.stdout, /\bsetup web\b/);
+    assert.match(help.stdout, /\bfio setup web\b/);
     assert.ok(help.stdout.trim().split("\n").length <= 12);
 
     const listed = cli(
@@ -227,6 +227,21 @@ test("compact CLI help and fio setup harness both work after merge resolution", 
       listed.stdout,
       /Claude Code\n• claude personal\n• claude work/,
     );
+  });
+});
+
+test("unknown top-level commands fail before loading config or looking up a bot", async () => {
+  await withDir("fio-int-cli-", async (dir) => {
+    for (const file of [join(dir, "missing.yaml"), "fio.example.yaml"]) {
+      const result = spawnSync(
+        process.execPath,
+        ["--import", TSX, "src/main.ts", "unknown", "--config", file],
+        { encoding: "utf8" },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /^unknown command "unknown"\n\nUsage:/);
+    }
   });
 });
 

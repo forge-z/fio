@@ -567,7 +567,7 @@ test("top-level help is concise while scripted setup commands still work", (t) =
   assert.match(help.output, /fio telemetry --bot <name> \[--hours N\]/);
   assert.match(help.output, /fio check-whatsapp --bot <name>/);
   assert.match(help.output, /Scripted setup: fio setup agent \| mcp/);
-  assert.doesNotMatch(help.output, /\bsetup web\b/);
+  assert.match(help.output, /\bfio setup web\b/);
   assert.doesNotMatch(
     help.output,
     /--add <id>|--bearer-env|--header-env|--model <id>|--effort <id>/,

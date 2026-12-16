@@ -271,12 +271,6 @@ function buildPickerOptions(
   };
 }
 
-export function harnessPickerChoices(
-  options: SwitchOptions,
-): HarnessPickerState {
-  return buildPickerOptions(load(options));
-}
-
 export async function harnessPickerChoicesAsync(
   options: SwitchOptions,
 ): Promise<HarnessPickerState> {

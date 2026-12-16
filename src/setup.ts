@@ -13,9 +13,7 @@ import { parseConfig } from "./config.js";
 import { harness, NEW_PRESETS, quote } from "./harnesses.js";
 
 export async function setup(file: string) {
-  const dir = process.env.FIO_DATA_DIR
-    ? resolve(process.env.FIO_DATA_DIR)
-    : join(dirname(file), "data");
+  const dir = resolve(dirname(file), process.env.FIO_DATA_DIR ?? "data");
   const input = setupInput();
   const { ask } = input;
   try {
