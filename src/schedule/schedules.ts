@@ -424,6 +424,7 @@ export function finishAgentRun(
   now: number,
   outcome: {
     result?: string;
+    routine?: boolean;
     error?: string;
     usage?: object;
     sessionId?: string;
@@ -442,10 +443,35 @@ export function finishAgentRun(
       ? "silent"
       : "succeeded";
   return transaction(store.db, () => {
+    // Compare only the last non-duplicate run. Alerts, failed deliveries,
+    // manual runs and changed task definitions all break the chain.
+    const routine = state === "succeeded" && outcome.routine === true;
+    const previous = routine
+      ? store.get<{ receipt: string | null }>(
+          `SELECT o.result AS receipt FROM agent_runs current
+       JOIN agent_runs previous ON previous.id=(
+         SELECT id FROM agent_runs WHERE schedule_id=current.schedule_id
+           AND id<current.id AND state!='duplicate' ORDER BY id DESC LIMIT 1)
+       JOIN outbox o ON o.agent_run_id=previous.id AND o.bot=current.bot
+         AND o.chat_id=current.chat_id AND o.schedule_id=current.schedule_id
+       WHERE current.id=? AND current.trigger='scheduled' AND previous.trigger='scheduled'
+         AND previous.bot=current.bot AND previous.chat_id=current.chat_id
+         AND previous.text=current.text AND previous.model IS current.model AND previous.effort IS current.effort
+         AND previous.state='succeeded' AND previous.routine=1 AND previous.result=?
+         AND o.state='sent'`,
+          run.id,
+          result,
+        )
+      : undefined;
+    const duplicate =
+      previous?.receipt &&
+      /^[1-9]\d*$/.test(previous.receipt) &&
+      Number.isSafeInteger(Number(previous.receipt));
     const finished = store.run(
-      `UPDATE agent_runs SET state=?,duration_ms=max(0,?-updated_at),updated_at=?,result=?,error=?,usage=?,session_id=?
+      `UPDATE agent_runs SET state=?,routine=?,duration_ms=max(0,?-updated_at),updated_at=?,result=?,error=?,usage=?,session_id=?
        WHERE id=? AND bot=? AND chat_id=? AND schedule_id=? AND state='running'`,
-      state,
+      duplicate ? "duplicate" : state,
+      Number(routine),
       now,
       now,
       state === "succeeded" ? result : null,
@@ -458,7 +484,7 @@ export function finishAgentRun(
       run.schedule_id,
     );
     if (!finished.changes) return false;
-    if (state !== "silent") {
+    if (!duplicate && state !== "silent") {
       const text = error
         ? `Agent task #${run.schedule_id} failed. Check /crons history.`
         : result;

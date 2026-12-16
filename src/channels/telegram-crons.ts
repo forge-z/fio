@@ -48,6 +48,8 @@ type Action =
         | "editText"
         | "history"
         | "recent"
+        | "preview"
+        | "confirmPreview"
         | "run"
         | "enqueue"
         | "delete"
@@ -79,6 +81,7 @@ const statuses: Record<string, string> = {
   queued: "Queued",
   running: "Running",
   silent: "Silent",
+  duplicate: "Duplicate · not sent",
   succeeded: "Succeeded",
   pending: "Queued",
   sending: "Sending",
@@ -422,6 +425,20 @@ function render(
               (agent ? "No runs yet." : "No deliveries yet."))
           );
         }
+        case "preview":
+          if (!agent) {
+            rows.push([back(detail)]);
+            return `Preview · reminder #${id}\n\n${row.text}`;
+          }
+          rows.push([
+            add("Confirm preview", { action: "confirmPreview" }),
+            back(detail),
+          ]);
+          return `Preview agent task #${id}? This runs real tools and may have external side effects. It is not a dry run. The result appears only here. History and timing stay unchanged.\nModel: ${row.model ?? "bot default"} · Effort: ${row.effort ?? "bot default"}\n\n${row.text}`;
+        case "confirmPreview":
+          if (!agent) throw new ScheduleError(expired);
+          rows.push([back(detail)]);
+          return row;
         case "run":
           rows.push([
             add("Confirm run now", { action: "enqueue" }),
@@ -456,6 +473,7 @@ function render(
     rows.push(
       [
         add(row.paused ? "Resume" : "Pause", { action: "toggle" }),
+        add("Preview", { action: "preview" }),
         add("Run now", { action: "run" }),
       ],
       [
@@ -539,6 +557,7 @@ export async function cronMenu(
   open: boolean,
   authorized: () => boolean,
   flush: () => void,
+  preview?: (row: Schedule) => boolean,
 ): Promise<string | undefined> {
   const botId = channel.telegramBotId;
   if (!botId || !channel.showMenu || !authorized()) return expired;
@@ -590,7 +609,7 @@ export async function cronMenu(
         input = message.text;
       }
     }
-    let text: string;
+    let text: string | Schedule;
     try {
       text = render(store, scope, menu, action, now, rows, input);
     } catch (error) {
@@ -621,7 +640,13 @@ export async function cronMenu(
   try {
     const result = transaction(store.db, prepare);
     if ("error" in result) return result.error;
-    const { menu, pending, text, editId, queued } = result;
+    const { menu, pending, editId, queued } = result;
+    const text =
+      typeof result.text === "string"
+        ? result.text
+        : preview?.(result.text)
+          ? "Running preview. Results will appear in this chat."
+          : "Agent busy. Try Preview again later.";
     if (queued) flush();
     let id: string;
     try {

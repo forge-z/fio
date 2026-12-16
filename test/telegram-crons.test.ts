@@ -596,7 +596,7 @@ scenario(
       ].join("\n"),
     );
     assert.deepEqual(labels(f.view()), [
-      ["Pause", "Run now"],
+      ["Pause", "Preview", "Run now"],
       ["Edit time", "Edit prompt"],
       ["History", "Delete…"],
       ["Edit model", "Edit effort"],

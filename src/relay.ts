@@ -63,6 +63,7 @@ import { agentEnv, type AgentConfig, type BotConfig } from "./config.js";
 import { SwitchBusy, type HarnessSwitchRequest } from "./restart.js";
 import {
   type AgentRun,
+  type Schedule,
   claimAgentRun,
   openScheduler,
   finishAgentRun,
@@ -468,12 +469,36 @@ export class Relay {
 
   // Manual and timed occurrences share one durable queue. A slow agent must
   // not block the normal outbox or a user's interactive session.
-  private async flushSchedules() {
+  private async flushSchedules(preview?: Schedule) {
     let worker = this.scheduleWorker;
     if (!worker) {
       let active = true;
       worker = (async () => {
         try {
+          if (preview) {
+            const outcome = await this.executeTask({
+              ...preview,
+              schedule_id: preview.id,
+            });
+            const report = !("result" in outcome)
+              ? "Failed: " + outcome.error
+              : outcome.result === "NOTHING"
+                ? "Silent (NOTHING)"
+                : outcome.result || "Failed: Empty agent response";
+            const snippet = report
+              .slice(0, 3900)
+              .replace(/[\uD800-\uDBFF]$/, "");
+            if (!this.stopped && this.allowedSchedule(preview.chat_id))
+              await this.channel
+                .showMenu?.(
+                  preview.chat_id,
+                  `Preview · agent task #${preview.id}\n\n${snippet}${report.length > snippet.length ? "…" : ""}`,
+                  [],
+                )
+                .catch(() =>
+                  this.log.warn("Could not display the task preview."),
+                );
+          }
           while (!this.stopped) {
             // Keep the ID until SQLite accepts the terminal state. A restart
             // independently recovers any remaining running row as uncertain.
@@ -520,7 +545,7 @@ export class Relay {
     await Promise.all([this.flush(), worker]);
   }
 
-  private async executeTask(run: AgentRun) {
+  private async executeTask(run: Omit<AgentRun, "id">) {
     const allowed = () => !this.stopped && this.allowedSchedule(run.chat_id);
     const denied = {
       error: "Task stopped or private chat no longer authorized.",
@@ -581,10 +606,16 @@ export class Relay {
       const instruction = notice
         ? notice + " " + reportMissing
         : "If there is nothing to report, reply with exactly NOTHING.";
+      const monitor = this.isTelegram && run.text.startsWith("[monitor]\n");
       const text = [
         context + this.header(this.channel.id, 1) + this.soulBlock(),
         "Execute this scheduled task now. Return only the finished result for this chat. Do not repeat the prompt, schedule more work or send messages yourself.",
         instruction,
+        ...(monitor
+          ? [
+              "Only for a successful, routine monitoring status, put [routine] alone on the first line before the report. Identical reports may be suppressed. Never mark alerts, changes, errors, incomplete checks or reminders.",
+            ]
+          : []),
         "",
         run.text,
       ].join("\n");
@@ -594,13 +625,19 @@ export class Relay {
         (update) => output.accept(update),
       );
       if (!allowed()) return denied;
-      const metadata = { sessionId, usage: response.usage };
+      const final = output.text.trim();
+      const report =
+        monitor && !notice && output.canBeSilent
+          ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
+          : undefined;
+      const routine = !!report && report !== "NOTHING";
+      const metadata = { sessionId, usage: response.usage, routine };
       if (response.stopReason !== "end_turn")
         return {
           ...metadata,
           error: withNotice("Agent stopped: " + response.stopReason),
         };
-      const raw = output.text.trim();
+      const raw = routine ? report : final;
       // Normalize only for failure detection. Never rewrite a substantive report.
       function unframe(result: string) {
         if (!notice) return result;
@@ -932,6 +969,13 @@ export class Relay {
           void this.flushSchedules().catch(() =>
             this.log.error("Schedule flush failed."),
           ),
+        (row) => {
+          if (this.scheduleWorker || !authorized()) return false;
+          void this.flushSchedules(row).catch(() =>
+            this.log.error("Preview failed."),
+          );
+          return true;
+        },
       );
       if (error && authorized()) this.say(this.chat(message), error);
     };

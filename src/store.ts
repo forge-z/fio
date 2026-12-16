@@ -231,6 +231,14 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='routine'",
+      )
+    )
+      this.db.exec(
+        "ALTER TABLE agent_runs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0",
+      );
     for (const [column, type] of Object.entries({
       kind: "TEXT NOT NULL DEFAULT 'reminder' CHECK(kind IN ('agent','reminder'))",
       model: "TEXT",

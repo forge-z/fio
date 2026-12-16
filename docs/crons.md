@@ -9,6 +9,12 @@ Open `/crons` in an authorized **private Telegram chat outside a topic**. Choose
 - **Create reminder** sends literal text without asking the model. For example, `/crons once 10 Check the draft` schedules a reminder ten minutes from now. Even the word `NOTHING` is delivered literally.
 - **Create agent task** runs instructions in a fresh session with the bot's workspace and available tools. Example: “Read briefing.txt. Report only unresolved items. If there are none, reply exactly NOTHING.” Ensure the file exists and the account can read it first. Do not assume the current chat is available. Tasks cannot ask for interactive approval, but tools may still change external data.
 
+### Preview and repeated reports
+
+Select a task and choose **Preview**. Reminders show the literal text immediately. For agent tasks, **Confirm preview** runs the agent with real tools that can change external data. The result appears only in this chat and may be truncated. Preview leaves history, delivery tracking and the next run unchanged. If a scheduled run becomes due during Preview, it can still run afterward and repeat side effects.
+
+For Telegram monitoring tasks, put `[monitor]` alone on the first line of the prompt. The agent is instructed to start routine reports with `[routine]` on a separate line. Fio removes that marker and skips a repeat only when the same task in the same chat previously delivered the identical report with a Telegram receipt. **History** shows these skips as **Duplicate**. Alerts, changed reports, errors and **Run now** break the sequence. Classification depends on the agent following the instructions. Leave off `[monitor]` when every report matters.
+
 ## Check the schedule
 
 Use `/crons list` to find the ID and next time (UTC). `/crons cron Europe/Lisbon 0 9 * * MON-FRI | Review the draft` creates a weekday reminder at 09:00 Lisbon time. An explicit bot `timezone` overrides the process zone for new recurring reminders without a supplied zone. Changing the default does not rewrite saved schedules. To cancel, use `/crons cancel 1` only if the listed ID is `1`.
