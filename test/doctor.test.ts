@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { stringify } from "yaml";
+import { Store } from "../src/store.js";
+import { SECRET, STDIO_MCP } from "./fixtures/mcp-fakes.js";
+import { TSX, withDir } from "./helpers.js";
+
+const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+
+function doctor(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  return spawnSync(
+    process.execPath,
+    ["--import", TSX, main, "doctor", ...args],
+    {
+      cwd,
+      env: { PATH: process.env.PATH, NODE_NO_WARNINGS: "1", ...env },
+      encoding: "utf8",
+      timeout: 10_000,
+    },
+  );
+}
+
+test("doctor is paste-safe in both formats and reads live and checkpointed SQLite state", () =>
+  withDir("fio-doctor-", async (dir) => {
+    const file = join(dir, "custom.yaml");
+    const data = join(dir, "state");
+    const sqlite = join(data, "fio.sqlite");
+    const botName = "private-bot-name";
+    const privateText = "private message and OAuth credential " + SECRET;
+    mkdirSync(data);
+    writeFileSync(
+      file,
+      stringify({
+        mcp_private_hosts: "private.host.example",
+        bots: [
+          {
+            name: botName,
+            channel: {
+              type: "telegram",
+              token_env: "TELEGRAM_BOT_TOKEN",
+              allowed_user_ids: [123456789],
+            },
+            agent: {
+              command: process.execPath,
+              args: [privateText],
+              env: { PROVIDER_TOKEN: "${PROVIDER_TOKEN}" },
+            },
+            mcp_servers: [
+              {
+                name: "private-mcp",
+                command: process.execPath,
+                args: ["--import", TSX, STDIO_MCP, "ok"],
+              },
+              {
+                name: "no-env",
+                type: "http",
+                url: "https://private.service.example/mcp",
+                bearer_env: "MCP_TOKEN",
+              },
+              {
+                name: "crashing",
+                command: process.execPath,
+                args: ["--import", TSX, STDIO_MCP, "exit"],
+                env: { FAKE_SECRET: "${PRESENT}" },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const since = new Date().toISOString();
+    writeFileSync(
+      join(data, "readiness.json"),
+      JSON.stringify({
+        pid: process.pid,
+        gateways: {
+          [botName]: {
+            gateway: "telegram",
+            status: "degraded",
+            reason: privateText,
+            since,
+          },
+        },
+      }),
+    );
+    const store = new Store(sqlite);
+    const now = Date.now();
+    try {
+      const addRun = store.db.prepare(`INSERT INTO agent_runs
+        (bot, chat_id, schedule_id, text, trigger, state, created_at, updated_at, result, error)
+        VALUES (?, 'private-chat', 1, ?, 'cron', ?, ?, ?, ?, ?)`);
+      for (const [i, [state, error]] of [
+        ["failed", privateText],
+        ["unverified", "Scheduled read tool: partial result."],
+        ["uncertain", "Interrupted while running"],
+        ["succeeded", privateText],
+      ].entries())
+        addRun.run(
+          botName,
+          privateText,
+          state,
+          now,
+          now + i,
+          privateText,
+          error,
+        );
+      const addItem = store.db.prepare(`INSERT INTO outbox
+        (bot, chat_id, text, state, created_at, updated_at, result)
+        VALUES (?, 'private-chat', ?, ?, ?, ?, ?)`);
+      for (const [state, offset] of [
+        ["pending", 0],
+        ["sending", 0],
+        ["sending", 360_000],
+        ["sent", 0],
+      ] as const)
+        addItem.run(
+          botName,
+          privateText,
+          state,
+          now - offset,
+          now - offset,
+          privateText,
+        );
+
+      const env = {
+        FIO_CONFIG: "wrong.yaml",
+        FIO_DATA_DIR: "state",
+        PRESENT: SECRET,
+      };
+      const result = doctor(dir, ["--json", "--config", file], env);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      const report = JSON.parse(result.stdout);
+      assert.deepEqual(report.config, {
+        status: "valid",
+        mcpPrivateHosts: { status: "valid", count: 1 },
+      });
+      assert.deepEqual(report.readiness, {
+        status: "present",
+        gateways: [
+          {
+            bot: 1,
+            gateway: "telegram",
+            status: "degraded",
+            reason: "recorded detail withheld",
+            since,
+          },
+        ],
+      });
+      assert.equal(report.sqlite.status, "readable");
+      assert.deepEqual(
+        report.sqlite.runs.recent.map(
+          ({ state, error }: { state: string; error: string }) => [
+            state,
+            error,
+          ],
+        ),
+        [
+          ["uncertain", "Interrupted while running"],
+          ["unverified", "Scheduled read tool: partial result."],
+          ["failed", "recorded detail withheld"],
+        ],
+      );
+      assert.deepEqual(
+        report.sqlite.outbox.items.map(
+          ({ id, status }: { id: number; status: string }) => [id, status],
+        ),
+        [
+          [3, "stuck"],
+          [1, "pending"],
+        ],
+      );
+      assert.equal(report.sqlite.outbox.pending, 1);
+      assert.equal(report.sqlite.outbox.sending, 2);
+      assert.equal(report.sqlite.outbox.stuck, 1);
+      assert.deepEqual(report.bots[0].missingEnv, [
+        "MCP_TOKEN",
+        "PROVIDER_TOKEN",
+        "TELEGRAM_BOT_TOKEN",
+      ]);
+      assert.equal(report.bots[0].harness, "responded");
+      assert.deepEqual(report.bots[0].mcp, [
+        { server: 1, state: "connected", tools: 2 },
+        { server: 2, state: "setup" },
+        { server: 3, state: "failed" },
+      ]);
+      assert.equal(
+        store.db.prepare("SELECT state FROM outbox WHERE id=3").get()?.state,
+        "sending",
+      );
+      assert.doesNotMatch(
+        result.stdout,
+        /private[-.]|private message|do-not-leak|123456789/i,
+      );
+    } finally {
+      store.db.close();
+    }
+    const before = readFileSync(sqlite);
+    const names = readdirSync(data).sort();
+    const result = doctor(dir, [], {
+      FIO_CONFIG: file,
+      FIO_DATA_DIR: "state",
+      PRESENT: SECRET,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.match(result.stdout, /fio\.sqlite: readable/);
+    assert.match(result.stdout, /Outbox: 1 pending, 2 sending \(1 stuck/);
+    assert.match(result.stdout, /MCP #1: connected \(2 tools\)/);
+    assert.doesNotMatch(
+      result.stdout,
+      /private[-.]|private message|do-not-leak|123456789/i,
+    );
+    assert.deepEqual(readFileSync(sqlite), before);
+    assert.deepEqual(readdirSync(data).sort(), names);
+  }));
+
+test("doctor reports missing files without creating them, and sanitizes invalid config and arguments", () =>
+  withDir("fio-doctor-missing-", async (dir) => {
+    const missing = doctor(dir, ["--json"]);
+    assert.equal(missing.status, 0, missing.stderr);
+    const report = JSON.parse(missing.stdout);
+    assert.equal(report.config.status, "missing");
+    assert.equal(report.readiness.status, "missing");
+    assert.equal(report.sqlite.status, "missing");
+    assert.deepEqual(readdirSync(dir), []);
+
+    writeFileSync(
+      join(dir, "fio.yaml"),
+      `mcp_private_hosts: https://${SECRET}.example/mcp\nbots: []\n`,
+    );
+    const invalid = doctor(dir, ["--json"]);
+    assert.equal(invalid.status, 0, invalid.stderr);
+    assert.equal(
+      JSON.parse(invalid.stdout).config.mcpPrivateHosts.status,
+      "invalid",
+    );
+    assert.ok(!invalid.stdout.includes(SECRET));
+
+    const badFlag = doctor(dir, [`--${SECRET}`]);
+    assert.equal(badFlag.status, 1);
+    assert.match(badFlag.stderr, /^Usage: fio doctor /);
+    assert.ok(!badFlag.stderr.includes(SECRET));
+  }));

@@ -4,6 +4,20 @@ Run `docker compose` commands from the project directory on the host. Run `fio` 
 
 ## Diagnose a missing reply
 
+Start with `fio doctor` (or `docker compose exec fio fio doctor`). Add `--json`
+for machine-readable output. It checks the configuration, missing environment
+variables, the saved gateway readiness snapshot, SQLite, recent Smart Cron
+failures, and pending or stuck deliveries. It reports up to 10 recent problem
+runs and 10 outbox items; a delivery still sending after five minutes is
+reported as stuck. A stale readiness snapshot refers to a PID no longer present.
+
+The report identifies bots and MCPs by their 1-based positions in `fio.yaml`.
+It omits credentials, message/report contents and raw errors; it shows recorded
+errors only when they match known, safe diagnostics. Harness probes run only
+`--version`; MCP probes initialize and list tools, but never call them or refresh
+Fio's OAuth credentials. Package runners are not started. Run doctor only with
+a configuration whose executables and MCP servers you trust.
+
 If `fio chat --bot desk` reports `ENOENT` for `/data/fio.yaml` on a fresh install, there is no saved configuration yet. The console needs a configured bot too. Finish [setup](../README.md#get-your-first-reply) or use the [offline example](setup-testing.md#with-docker) instead. Replace `desk` with your saved bot name, not the account tag.
 
 1. **Check the process.** Run `docker compose ps` and `docker compose logs --tail 80 fio` privately. Waiting for initial configuration? Complete [setup](../README.md#get-your-first-reply). A healthy process can still skip a disabled bot, invalid configuration or missing token. Read the line for your bot name.
