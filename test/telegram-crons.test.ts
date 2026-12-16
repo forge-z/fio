@@ -950,7 +950,7 @@ for (const [name, updates, expected] of [
   [
     "useful failure",
     [tool, { ...done, status: "failed" }, chunk("Could not verify.")],
-    "Could not verify.",
+    false,
   ],
   [
     "two tools",
@@ -963,12 +963,12 @@ for (const [name, updates, expected] of [
       { ...done, toolCallId: "t2" },
       chunk("Complete."),
     ],
-    "Complete.",
+    "Agent report (external effects unverified)\n\nComplete.",
   ],
   [
     "final",
     [chunk(narration), tool, done, chunk("Ready "), chunk("today.")],
-    "Ready today.",
+    "Agent report (external effects unverified)\n\nReady today.",
   ],
   ["message ids", [chunk(narration, "p"), chunk("\n\nNOTHING", "f")], null],
   [

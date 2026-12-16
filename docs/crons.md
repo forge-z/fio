@@ -24,4 +24,6 @@ Read the [owner restrictions and live compatibility warning](whatsapp-agent.md#c
 
 ## Why no message arrived
 
-Check **History** in the Telegram menu or `/crons history <id>` on WhatsApp. A successful agent task whose final answer is exactly `NOTHING` after trimming whitespace is recorded as `silent`. Progress is not a final answer. A reported failed, denied or unfinished tool prevents that marker from counting as silent success. An empty reply is not the marker. Silence alone does not prove a check ran or that an external action succeeded. Inspect the result before using **Run now**; another run can repeat side effects.
+Check **History** in the Telegram menu or `/crons history <id>` on WhatsApp. A final answer of exactly `NOTHING` after trimming whitespace is recorded as `silent` only for a successful run. Progress and empty replies do not count.
+
+A denied permission, failed or unfinished call, explicit partial result, or unavailable configured MCP credentials mark the run as failed even if the agent reports success. Fio suppresses that report and sends a failure notice. A completed tool call alone cannot confirm an external change. Fio labels reports from tools other than explicit reads as unverified. Check the destination before using **Run now** because a second run can repeat side effects.

@@ -307,18 +307,11 @@ for (const response of [
           await h.relay.tick();
           await h.relay.tick();
           const [row] = scheduleHistory(h.store, scope, 1);
-          assert.equal(
-            row.state,
-            !response.includes("report") ? "failed" : "succeeded",
-          );
-          assert.match(row.error ?? row.result!, warning);
-          if (response.includes("report"))
-            assert.ok(row.result?.endsWith(response));
+          assert.equal(row.state, "failed");
+          assert.equal(row.result, null);
+          assert.match(row.error!, warning);
           assert.equal(h.channel.sent.length, 1);
-          assert.match(
-            h.channel.texts()[0],
-            !response.includes("report") ? /failed/ : /report/,
-          );
+          assert.match(h.channel.texts()[0], /failed/);
           if (response === "reject") {
             assert.equal(prompts(dir).length, 0);
             assert.equal(
