@@ -119,6 +119,7 @@ const OUTBOX_RETRY_MS = 15_000;
 const SCHEDULE_POLL_MS = 15_000;
 const MENU_TTL_MS = 15 * 60_000;
 const MAX_MENUS = 128;
+const CHAT_CAP = 256;
 
 export const HELP_TEXT = [
   "Commands:",
@@ -213,6 +214,7 @@ interface ChatState {
   batchSenders?: string[];
   chain: Promise<void>;
   pendingSelections: Set<() => Promise<void>>;
+  pendingTasks: number;
   draining: boolean;
   setup?: AbortController;
   starting?: { controller: AbortController; pending: Promise<AcpAgent> };
@@ -233,6 +235,7 @@ interface ChatState {
   approval?: PendingApproval;
   /** Only the active handoff prompt needs an ACP session/cancel. */
   handoff?: string;
+  handoffRevision?: number;
   forceRotate: boolean;
   effortWarning?: string;
   /** MCP server names given to the last session this chat opened. */
@@ -416,13 +419,22 @@ export class Relay {
     );
     mkdirSync(this.bot.memoryDir, { recursive: true });
     mkdirSync(this.bot.agent.cwd, { recursive: true });
+    const clean = () => {
+      const now = this.now();
+      this.trimChats();
+      if (this.isTelegram) cleanupFiles(this.bot.agent.cwd, this.bot.name, now);
+      try {
+        this.store.pruneHistory(this.bot.name, now);
+        if (this.scheduleBot !== this.bot.name)
+          this.store.pruneHistory(this.scheduleBot, now);
+      } catch {
+        this.log.warn("History cleanup failed. Will retry.");
+      }
+    };
+    clean();
+    this.cleanupTimer = setInterval(clean, 60 * 60_000);
+    this.cleanupTimer.unref();
     if (this.isTelegram) {
-      const clean = () =>
-        cleanupFiles(this.bot.agent.cwd, this.bot.name, this.now());
-      clean();
-      this.cleanupTimer = setInterval(clean, 60 * 60_000);
-      this.cleanupTimer.unref();
-
       pruneCronMenus(
         this.store,
         this.bot.name,
@@ -1064,8 +1076,11 @@ export class Relay {
           this.isTelegram &&
           this.bot.channel.type === "telegram" &&
           this.bot.channel.allowedUserIds.length === 1
-        )
-          this.clickHarness(this.chat(message), message, token);
+        ) {
+          const chat = this.chat(message);
+          const pending = this.clickHarness(chat, message, token);
+          if (pending) this.trackChat(chat, pending);
+        }
         return;
       }
       if (
@@ -1101,9 +1116,7 @@ export class Relay {
       this.store.touchChat(this.bot.name, message.chatId, message.channel, now);
       return true;
     };
-    // A replayable album must not commit its dedupe key on a failed chat write.
-    if (!(message.mediaGroupId ? transaction(this.store.db, admit) : admit()))
-      return;
+    if (!transaction(this.store.db, admit)) return;
     const chat = this.chat(message);
     const previousInputId = chat.lastInputId;
     chat.lastInputId = message.messageId;
@@ -1287,7 +1300,17 @@ export class Relay {
       return;
     }
     if (!message.unsupported && text) {
-      const response = this.automatic.command(message);
+      const response = this.automatic.command(message, (query) => {
+        const files = this.handoffFiles(chat);
+        const count = this.store.forgetHandoffs(
+          this.bot.name,
+          chat.key,
+          query,
+          (path) => files.removeHandoff(path),
+        );
+        chat.handoffRevision = (chat.handoffRevision ?? 0) + 1;
+        return count;
+      });
       if (
         response !== undefined &&
         authorized() &&
@@ -1474,13 +1497,63 @@ export class Relay {
         queue: [],
         chain: Promise.resolve(),
         pendingSelections: new Set(),
+        pendingTasks: 0,
         draining: false,
         forceRotate: false,
         lastTyping: 0,
       };
-      this.chats.set(key, chat);
     }
+    this.chats.delete(key);
+    this.chats.set(key, chat);
+    this.trimChats(chat);
     return chat;
+  }
+
+  private trimChats(keep?: ChatState) {
+    if (this.stopped || this.chats.size <= CHAT_CAP) return;
+    const now = this.now();
+    const picker = this.harnessMenu;
+    const confirm = this.waHarnessConfirm;
+    for (const [key, chat] of this.chats) {
+      if (this.chats.size <= CHAT_CAP) break;
+      const menu = this.menus.get(key);
+      if (
+        chat === keep ||
+        chat.agent ||
+        chat.handoff ||
+        chat.turn ||
+        chat.draining ||
+        chat.queue.length ||
+        chat.pendingTasks ||
+        chat.approval ||
+        chat.setup ||
+        chat.starting ||
+        chat.forceRotate ||
+        chat.pendingSelections.size ||
+        (menu && menu.expiresAt > now) ||
+        (chat.threadId === undefined &&
+          ((picker?.chatId === chat.chatId && picker.expiresAt > now) ||
+            (confirm?.chatId === chat.chatId && confirm.expiresAt > now)))
+      )
+        continue;
+      this.chats.delete(key);
+      this.menus.delete(key);
+      clearTimeout(chat.idleTimer);
+      chat.files?.close();
+    }
+  }
+
+  private pinChat(chat: ChatState) {
+    chat.pendingTasks++;
+    return () => {
+      chat.pendingTasks--;
+      this.trimChats();
+    };
+  }
+
+  private trackChat(chat: ChatState, pending: Promise<unknown>) {
+    const release = this.pinChat(chat);
+    void pending.then(release, release);
   }
 
   private clearTemporary() {
@@ -1557,6 +1630,7 @@ export class Relay {
         if (busy) this.busyTasks--;
       }
     });
+    this.trackChat(chat, chat.chain);
   }
 
   private say(
@@ -2203,6 +2277,7 @@ export class Relay {
         }
         // Detach apply via setImmediate so this command releases its own
         // chat queue slot before publish and fresh busy/CAS checks.
+        const releaseChat = this.pinChat(chat);
         const timer = setImmediate(() => {
           this.cancelSwitch = undefined;
           if (this.stopped || (guard && !guard())) {
@@ -2212,28 +2287,33 @@ export class Relay {
                 chat,
                 "Harness switch cancelled. Use /harness to choose again.",
               );
+            releaseChat();
             return;
           }
-          void pending.apply().then(
-            (text) => {
-              if (!this.isWhatsApp || this.allowedWhatsAppOwner(chat.chatId))
-                this.notify(chat, text);
-            },
-            (error: unknown) => {
-              if (!this.isWhatsApp || this.allowedWhatsAppOwner(chat.chatId))
-                this.notify(
-                  chat,
-                  error instanceof HarnessSwitchError
-                    ? error.message
-                    : "Harness switch failed. The previous configuration was kept.",
-                );
-            },
-          );
+          void pending
+            .apply()
+            .then(
+              (text) => {
+                if (!this.isWhatsApp || this.allowedWhatsAppOwner(chat.chatId))
+                  this.notify(chat, text);
+              },
+              (error: unknown) => {
+                if (!this.isWhatsApp || this.allowedWhatsAppOwner(chat.chatId))
+                  this.notify(
+                    chat,
+                    error instanceof HarnessSwitchError
+                      ? error.message
+                      : "Harness switch failed. The previous configuration was kept.",
+                  );
+              },
+            )
+            .finally(releaseChat);
         });
         this.cancelSwitch = () => {
           clearImmediate(timer);
           this.cancelSwitch = undefined;
           pending.cancel();
+          releaseChat();
         };
       } catch (error) {
         reportError(error);
@@ -2324,14 +2404,13 @@ export class Relay {
       accountsDir: control.accountsDir,
     };
     if (action.kind === "back") {
-      void this.showHarnessPicker(chat, options, menu.messageId).catch(
+      return this.showHarnessPicker(chat, options, menu.messageId).catch(
         () => {},
       );
-      return;
     }
     // Bind the confirmation to the chat as it was when the target was picked.
     const lastInputId = chat.lastInputId;
-    void harnessPickerChoicesAsync(options).then(
+    return harnessPickerChoicesAsync(options).then(
       (state) => {
         if (this.stopped || gen !== this.harnessMenuGen) return;
         const matched =
@@ -2352,7 +2431,7 @@ export class Relay {
               action.consent !== this.currentContext(chat.chatId)?.offer))
         ) {
           if (action.kind === "pick")
-            void this.showHarnessPicker(chat, options, menu.messageId).catch(
+            return this.showHarnessPicker(chat, options, menu.messageId).catch(
               () => {},
             );
           else
@@ -2371,7 +2450,7 @@ export class Relay {
             matched,
             this.currentContext(chat.chatId)?.offer,
           );
-          void showMenu(chat.chatId, view.text, view.rows, menu.messageId)
+          return showMenu(chat.chatId, view.text, view.rows, menu.messageId)
             .then((id) => {
               if (this.stopped || gen !== this.harnessMenuGen) return;
               this.harnessMenu = {
@@ -2385,7 +2464,6 @@ export class Relay {
               };
             })
             .catch(() => {});
-          return;
         }
         this.harnessCommand(
           chat,
@@ -2459,6 +2537,7 @@ export class Relay {
           },
         );
         this.statusReplies.add(task);
+        this.trackChat(chat, task);
         void task.finally(() => this.statusReplies.delete(task));
         return;
       }
@@ -2545,10 +2624,11 @@ export class Relay {
     return source ? ["--import", import.meta.resolve("tsx"), script] : [script];
   }
 
-  private memoryServer(): acp.McpServerStdio {
+  private memoryServer(chat?: ChatState): acp.McpServerStdio {
     const args = this.serverScript("memory");
     args.push("--dir", this.bot.memoryDir);
     if (this.bot.timezone) args.push("--timezone", this.bot.timezone);
+    if (chat) args.push("--handoff-scope", chat.key);
     return { name: "fio-memory", command: process.execPath, args, env: [] };
   }
 
@@ -2557,7 +2637,7 @@ export class Relay {
     chat?: ChatState,
     signal?: AbortSignal,
   ) {
-    const servers: acp.McpServer[] = [this.memoryServer()];
+    const servers: acp.McpServer[] = [this.memoryServer(chat)];
     if (this.options.webSocket)
       servers.push({
         name: "fio-web",
@@ -2716,6 +2796,7 @@ export class Relay {
       chat.agent = undefined;
       chat.loaded = undefined;
       this.log.info("agent process exited.");
+      this.trimChats();
     });
     return agent;
   }
@@ -2728,7 +2809,7 @@ export class Relay {
       const agent = chat.agent;
       chat.agent = undefined;
       chat.loaded = undefined;
-      void agent.close();
+      this.trackChat(chat, agent.close());
     }, this.bot.agent.idleExitMinutes * 60_000);
     chat.idleTimer.unref?.();
   }
@@ -2778,7 +2859,7 @@ export class Relay {
 
   /**
    * Ends a session. The old session is asked for a handoff summary first; it
-   * is saved to `handoff/<timestamp>.md` and given to the next session's first
+   * is saved under `handoff/` and given to the next session's first
    * prompt. A session that cannot answer is ended without one.
    */
   private async rotate(
@@ -2788,6 +2869,7 @@ export class Relay {
     signal: AbortSignal,
   ) {
     const started = this.now();
+    const handoffRevision = chat.handoffRevision;
     let summary: string | undefined;
     let result: PromptResult | undefined;
     let failure: string | undefined;
@@ -2828,6 +2910,10 @@ export class Relay {
     // Closing an agent can reject the prompt or race a successful summary.
     // Keep the binding until the handoff has finished without cancellation.
     signal.throwIfAborted();
+    if (summary && chat.handoffRevision !== handoffRevision) {
+      summary = undefined;
+      failure = "memory was cleared during rotation";
+    }
     // Even agents advertising session/load can lose the session on close.
     const path = summary ? this.saveHandoff(chat, row, summary) : undefined;
     if (chat.agent && chat.loaded === row.session_id) {
@@ -2863,7 +2949,7 @@ export class Relay {
   }
 
   private saveHandoff(chat: ChatState, row: SessionRow, summary: string) {
-    const path = this.memory.saveHandoff(summary);
+    const path = this.handoffFiles(chat).saveHandoff(summary);
     this.store.saveHandoff(
       this.bot.name,
       chat.key,
@@ -2873,6 +2959,13 @@ export class Relay {
       this.now(),
     );
     return path;
+  }
+
+  private handoffFiles(chat: ChatState) {
+    return new MemoryFiles(this.bot.memoryDir, {
+      now: this.now,
+      handoffScope: chat.key,
+    });
   }
 
   private async applyPreferences(

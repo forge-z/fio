@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { HANDOFF_PROMPT } from "../src/relay.js";
 import {
   fakeBot,
@@ -71,6 +78,43 @@ test("rotation by turn count: handoff saved and included exactly once in the nex
         .map((row) => row.kind);
       assert.deepEqual(kinds, ["turn", "turn", "handoff", "turn", "turn"]);
     } finally {
+      await h.close();
+    }
+  });
+});
+
+test("/forget all prevents an in-flight rotation from saving a stale handoff", async () => {
+  await withDir("fio-rot-forget-", async (dir) => {
+    const gate = join(dir, "release-handoff");
+    const blocked = gate + ".blocked";
+    const bot = fakeBot(
+      dir,
+      {},
+      {
+        FAKE_SCRIPT: JSON.stringify([{ waitFor: gate }, "previous context"]),
+      },
+    );
+    const h = await harness(dir, bot);
+    try {
+      writeFileSync(gate, "");
+      await h.channel.push("hello");
+      await h.relay.idle();
+      unlinkSync(gate);
+      unlinkSync(blocked);
+      await h.channel.push("/new");
+      const deadline = Date.now() + 5000;
+      while (!existsSync(blocked) && Date.now() < deadline) await delay(10);
+      assert.ok(
+        existsSync(blocked),
+        "the agent is holding the handoff response",
+      );
+      await h.channel.push("/forget all");
+      writeFileSync(gate, "");
+      await h.relay.idle();
+      assert.equal(h.store.latestHandoff(bot.name, "42"), undefined);
+      assert.deepEqual(handoffFiles(bot.memoryDir), []);
+    } finally {
+      writeFileSync(gate, "");
       await h.close();
     }
   });

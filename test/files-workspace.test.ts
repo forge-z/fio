@@ -79,9 +79,14 @@ test("downloads are unique and retention respects ownership, links and bot bound
   assert.notEqual(first, second);
   assert.ok(!relative(scope, first).startsWith(".."));
   assert.equal(readFileForSend(scope, first).bytes.toString(), "ok");
+  const empty = saveDownload(scope, "empty.pdf", Buffer.alloc(0));
   const replaced = save(scope);
   rmSync(replaced);
   writeFileSync(replaced, "new");
+  const edited = save(scope);
+  writeFileSync(edited, "no");
+  const linked = save(scope);
+  linkSync(linked, join(root, "alias"));
   const other = save(fileScope(root, "other", "-42", 1));
   const kept = join(scope, "keep.pdf");
   writeFileSync(kept, "keep");
@@ -92,8 +97,11 @@ test("downloads are unique and retention respects ownership, links and bot bound
   assert.ok(existsSync(first));
   cleanupFiles(root, "bot", Date.now() + 86401000);
   assert.ok(!existsSync(first));
+  assert.ok(!existsSync(empty));
   for (const path of [other, kept, second, replaced])
     assert.ok(existsSync(path));
+  assert.equal(readFileForSend(scope, edited).bytes.toString(), "no");
+  assert.ok(existsSync(linked));
 });
 
 test("obvious key material and renamed credential downloads cannot be shared", (t) => {

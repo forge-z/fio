@@ -436,11 +436,16 @@ export class WhatsAppAgentGateway implements Channel {
     // empty answer (204) has nothing to save.
     if (!batch.messages.length && batch.nextOffset === this.state.offset)
       return 0;
+    let retry = false;
     for (const message of batch.messages) {
-      await this.handle(message);
+      const delivered = await this.handle(message);
       if (this.stoppedReason || this.closed) return "stop";
+      if (delivered === false) {
+        retry = true;
+        break;
+      }
     }
-    this.state.offset = batch.nextOffset;
+    if (!retry) this.state.offset = batch.nextOffset;
     try {
       this.saveState();
     } catch (error) {
@@ -449,7 +454,7 @@ export class WhatsAppAgentGateway implements Channel {
       );
       return "stop";
     }
-    return 0;
+    return retry ? 2000 : 0;
   }
 
   private async run() {
@@ -536,6 +541,7 @@ export class WhatsAppAgentGateway implements Channel {
       this.log.error(
         `WhatsApp agent: inbound failed (${error instanceof Error ? error.message : "unknown"}).`,
       );
+      return false;
     }
     done();
   }

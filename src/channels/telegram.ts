@@ -80,6 +80,7 @@ export const TELEGRAM_COMMANDS = [
 const CAPTION_LIMIT = 1024;
 const API = "https://api.telegram.org";
 const FILE_CAP = 10 * 1024 * 1024;
+const REFUSED_CAP = 1_000;
 const UNSUPPORTED =
   "I can read text, photos and voice messages, documents, audio and video here. This message type is not supported.";
 
@@ -591,21 +592,24 @@ export class TelegramChannel implements Channel {
     }
     this.nextOffset = Math.max(stored, this.nextOffset);
     let offset = this.nextOffset;
+    let retry = false;
     for (const update of updates) {
       const id =
         isRecord(update) && typeof update.update_id === "number"
           ? update.update_id
           : undefined;
-      if (id !== undefined) {
-        if (id < this.nextOffset) continue;
-        offset = Math.max(offset, id + 1);
-      }
-      await this.handle(update);
+      if (id !== undefined && id < this.nextOffset) continue;
+      const delivered = await this.handle(update);
       if (this.closed) return "stop";
+      if (delivered === false) {
+        retry = true;
+        break;
+      }
+      if (id !== undefined) offset = Math.max(offset, id + 1);
     }
     this.nextOffset = offset;
     this.commitOffset();
-    return this.albums.size || this.dispatching ? 250 : 0;
+    return retry || this.albums.size || this.dispatching ? 250 : 0;
   }
 
   // A higher getUpdates offset acknowledges the entire batch. Keep polling
@@ -656,11 +660,13 @@ export class TelegramChannel implements Channel {
     const parsed = parseUpdate(update, this.options.allowedUserIds);
     if (parsed.kind === "ignored") return;
     if (parsed.kind === "refused") {
-      if (!this.refused.has(parsed.senderId))
+      if (!this.refused.delete(parsed.senderId))
         this.log.info(
           `Telegram: refused a message from user id ${parsed.senderId}. Add it to allowed_user_ids to allow it.`,
         );
       this.refused.add(parsed.senderId);
+      if (this.refused.size > REFUSED_CAP)
+        this.refused.delete(this.refused.values().next().value!);
       return;
     }
     const message = parsed.message;
@@ -685,9 +691,15 @@ export class TelegramChannel implements Channel {
         this.albums.delete(key);
         this.dispatching++;
         void this.deliver(items)
-          .then((delivered) => {
-            if (!delivered) this.replayAlbums = true;
-          })
+          .then(
+            (delivered) => {
+              if (!delivered) this.replayAlbums = true;
+            },
+            () => {
+              this.replayAlbums = true;
+              this.log.error("Telegram: album dispatch failed.");
+            },
+          )
           .finally(() => {
             this.dispatching--;
           })
@@ -700,7 +712,7 @@ export class TelegramChannel implements Channel {
       this.albums.set(key, { items, timer });
       return;
     }
-    await this.deliver([parsed]);
+    return this.deliver([parsed]);
   }
 
   private async attach({ message, file }: Incoming): Promise<InboundMessage> {
@@ -810,6 +822,7 @@ export class TelegramChannel implements Channel {
       this.log.error(
         `Telegram: inbound failed (${error instanceof Error ? error.message : "unknown"}).`,
       );
+      return false;
     }
   }
 

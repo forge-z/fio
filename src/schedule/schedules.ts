@@ -333,8 +333,11 @@ function queueOccurrence(
     return;
   }
   store.run(
-    `INSERT INTO agent_runs(bot,chat_id,schedule_id,text,model,effort,trigger,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO agent_runs(id,bot,chat_id,schedule_id,text,model,effort,trigger,created_at,updated_at)
+     VALUES(max(
+       coalesce((SELECT max(id) FROM agent_runs),0),
+       coalesce((SELECT max(agent_run_id) FROM outbox WHERE agent_run_id IS NOT NULL),0)
+     )+1,?,?,?,?,?,?,?,?,?)`,
     bot,
     row.chat_id,
     row.id,

@@ -10,10 +10,13 @@ import {
   readSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { dirname, join, normalize, sep } from "node:path";
+import { lstat, open, opendir } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { dirname, join, normalize, relative, sep } from "node:path";
+import { inDirectory } from "../files/workspace.js";
 import { containsEntry, storable } from "./entries.js";
 
 /**
@@ -31,8 +34,12 @@ export const MEMORY_LIMIT = 8_000;
 export const READ_LIMIT = 64_000;
 export const SEARCH_OUTPUT_CAP = 4_000;
 const SEARCH_MAX_HITS = 20;
+const SEARCH_MAX_FILES = 64;
+const SEARCH_MAX_ENTRIES = 4096;
+const SEARCH_MAX_TERMS = 32;
 const HIT_TEXT_CAP = 300;
 const DAILY = /^\d{4}-\d{2}-\d{2}\.md$/;
+const HANDOFF_SCOPE = /^[0-9a-f]{64}-/;
 
 export interface SearchHit {
   path: string;
@@ -50,6 +57,67 @@ function appendLine(before: string, line: string) {
 
 function words(text: string) {
   return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+function searchTerms(query: string) {
+  return [...new Set(words(query.slice(0, SEARCH_OUTPUT_CAP)))]
+    .filter((term) => term.length >= 2 || /\d/.test(term))
+    .slice(0, SEARCH_MAX_TERMS);
+}
+
+function searchCap(limit: number) {
+  return Math.max(1, Math.min(SEARCH_MAX_HITS, Math.floor(limit) || 1));
+}
+
+function rankLines(
+  hits: SearchHit[],
+  path: string,
+  content: string,
+  terms: string[],
+  cap: number,
+) {
+  content.split("\n").forEach((text, index) => {
+    const tokens = words(text);
+    let distinct = 0;
+    let count = 0;
+    for (const term of terms) {
+      let matches = 0;
+      for (const token of tokens) if (token.startsWith(term)) matches++;
+      if (matches) distinct++;
+      count += matches;
+    }
+    if (!distinct) return;
+    const score = distinct * 100 + Math.min(count, 99);
+    if (hits.length >= cap && score <= hits[cap - 1]!.score) return;
+    const hit = { path, line: index + 1, text: text.trim(), score };
+    const before = hits.findIndex((existing) => existing.score < score);
+    hits.splice(before < 0 ? hits.length : before, 0, hit);
+    if (hits.length > cap) hits.pop();
+  });
+}
+
+function formatHits(hits: SearchHit[]) {
+  const out: string[] = [];
+  let size = 0;
+  for (const hit of hits) {
+    const text =
+      hit.text.length > HIT_TEXT_CAP
+        ? `${hit.text.slice(0, HIT_TEXT_CAP)}…`
+        : hit.text;
+    const line = `${hit.path}:${hit.line}: ${text}`;
+    if (size + line.length + 1 > SEARCH_OUTPUT_CAP) break;
+    out.push(line);
+    size += line.length + 1;
+  }
+  return out.join("\n");
+}
+
+function decodeRecall(data: Buffer, truncated: boolean, limit: number) {
+  const value = new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(data, { stream: truncated });
+  return truncated ? value + `\n[truncated at ${limit} bytes]` : value;
 }
 
 /** Atomic: write a temporary file, flush, rename. */
@@ -91,14 +159,74 @@ function readFile(path: string, limit: number, editing = false) {
       if (!n) throw new Error("Memory changed during read.");
       offset += n;
     }
-    const value = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(data, { stream: truncated });
-    return truncated ? value + `\n[truncated at ${limit} bytes]` : value;
+    return decodeRecall(data, truncated, limit);
   } finally {
     closeSync(fd);
   }
+}
+
+async function readRecall(path: string, limit: number) {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1)
+      throw new Error("Unsafe memory file.");
+    const data = Buffer.alloc(Math.min(limit, stat.size));
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesRead } = await file.read(data, offset, data.length - offset);
+      if (!bytesRead) throw new Error("Memory changed during read.");
+      offset += bytesRead;
+    }
+    return decodeRecall(data, stat.size > limit, limit);
+  } finally {
+    await file.close();
+  }
+}
+
+async function withRecallDirectory<T>(
+  path: string,
+  read: (dir: string) => Promise<T>,
+) {
+  if (!(await lstat(path)).isDirectory())
+    throw new Error("Unsafe memory directory.");
+  if (process.platform !== "linux") return read(path);
+  const dir = await open(
+    path,
+    constants.O_RDONLY |
+      constants.O_DIRECTORY |
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
+  );
+  try {
+    return await read(`/proc/self/fd/${dir.fd}`);
+  } finally {
+    await dir.close();
+  }
+}
+
+async function newestMarkdown(dir: string, accepts: (name: string) => boolean) {
+  const directory = await opendir(dir);
+  const names: string[] = [];
+  try {
+    for (let i = 0; i < SEARCH_MAX_ENTRIES; i++) {
+      const entry = await directory.read();
+      if (!entry) break;
+      if (
+        entry.isFile() &&
+        entry.name.endsWith(".md") &&
+        !entry.name.startsWith(".") &&
+        accepts(entry.name)
+      )
+        names.push(entry.name);
+    }
+  } finally {
+    await directory.close();
+  }
+  return names.sort().reverse();
 }
 
 function readOrEmpty(path: string, limit = READ_LIMIT) {
@@ -125,13 +253,29 @@ function listMarkdown(dir: string) {
 export class MemoryFiles {
   private readonly now: () => number;
   private readonly timezone?: string;
+  private readonly handoffPrefix: string | null;
 
   constructor(
     readonly dir: string,
-    options: { now?: () => number; timezone?: string } = {},
+    options: {
+      now?: () => number;
+      timezone?: string;
+      handoffScope?: string | null;
+    } = {},
   ) {
     this.now = options.now ?? Date.now;
     this.timezone = options.timezone;
+    this.handoffPrefix =
+      options.handoffScope === null
+        ? null
+        : options.handoffScope === undefined
+          ? ""
+          : createHash("sha256").update(options.handoffScope).digest("hex") +
+            "-";
+  }
+
+  private ownsHandoff(name: string) {
+    return (HANDOFF_SCOPE.exec(name)?.[0] ?? "") === this.handoffPrefix;
   }
 
   /** `YYYY-MM-DD` and `HH:MM` in the bot's zone. */
@@ -158,9 +302,13 @@ export class MemoryFiles {
   /** Every searchable file, by priority: MEMORY.md, PROFILE.md, newest handoff, newest daily. */
   private files() {
     checkDirectory(this.dir);
-    const handoffs = listMarkdown(join(this.dir, "handoff"))
-      .reverse()
-      .map((name) => `handoff/${name}`);
+    const handoffs =
+      this.handoffPrefix === null
+        ? []
+        : listMarkdown(join(this.dir, "handoff"))
+            .filter((name) => this.ownsHandoff(name))
+            .reverse()
+            .map((name) => `handoff/${name}`);
     const daily = listMarkdown(join(this.dir, "daily"))
       .filter((name) => DAILY.test(name))
       .reverse()
@@ -175,62 +323,70 @@ export class MemoryFiles {
    * daily notes) and line order.
    */
   searchHits(query: string, limit = 8): SearchHit[] {
-    const terms = [...new Set(words(query))].filter(
-      (term) => term.length >= 2 || /\d/.test(term),
-    );
+    const terms = searchTerms(query);
     if (!terms.length) return [];
-    const hits: Array<SearchHit & { order: number }> = [];
-    let order = 0;
-    for (const path of this.files()) {
-      let lines: string[];
+    const cap = searchCap(limit);
+    const hits: SearchHit[] = [];
+    for (const path of this.files().slice(0, SEARCH_MAX_FILES)) {
       try {
-        lines = this.read(path).split("\n");
+        rankLines(hits, path, this.read(path), terms, cap);
       } catch {
         continue;
       }
-      lines.forEach((text, index) => {
-        order += 1;
-        const tokens = words(text);
-        if (!tokens.length) return;
-        let distinct = 0;
-        let count = 0;
-        for (const term of terms) {
-          const matches = tokens.filter((token) =>
-            token.startsWith(term),
-          ).length;
-          if (matches) distinct += 1;
-          count += matches;
-        }
-        if (!distinct) return;
-        hits.push({
-          path,
-          line: index + 1,
-          text: text.trim(),
-          score: distinct * 100 + Math.min(count, 99),
-          order,
-        });
-      });
     }
-    hits.sort((a, b) => b.score - a.score || a.order - b.order);
-    const cap = Math.max(1, Math.min(SEARCH_MAX_HITS, Math.floor(limit)));
-    return hits.slice(0, cap).map(({ order: _order, ...hit }) => hit);
+    return hits;
   }
 
   /** `path:line: text` lines, each and all capped. */
   search(query: string, limit = 8) {
-    const out: string[] = [];
-    let size = 0;
-    for (const hit of this.searchHits(query, limit)) {
-      const text =
-        hit.text.length > HIT_TEXT_CAP
-          ? `${hit.text.slice(0, HIT_TEXT_CAP)}…`
-          : hit.text;
-      const line = `${hit.path}:${hit.line}: ${text}`;
-      if (size + line.length + 1 > SEARCH_OUTPUT_CAP) break;
-      out.push(line);
-      size += line.length + 1;
+    return formatHits(this.searchHits(query, limit));
+  }
+
+  async searchAsync(query: string, limit = 8) {
+    const terms = searchTerms(query);
+    if (!terms.length) return "";
+    const cap = searchCap(limit);
+    const hits: SearchHit[] = [];
+    const scan = async (dir: string, name: string, path = name) => {
+      try {
+        const content = await readRecall(
+          join(dir, name),
+          path === PROFILE_FILE ? PROFILE_LIMIT : READ_LIMIT,
+        );
+        rankLines(hits, path, content, terms, cap);
+      } catch {
+        // A missing or unsafe file is not searchable.
+      }
+    };
+    try {
+      await withRecallDirectory(this.dir, async (root) => {
+        await scan(root, MEMORY_FILE);
+        await scan(root, PROFILE_FILE);
+        let remaining = SEARCH_MAX_FILES - 2;
+        for (const folder of ["handoff", "daily"]) {
+          if (folder === "handoff" && this.handoffPrefix === null) continue;
+          try {
+            await withRecallDirectory(join(root, folder), async (dir) => {
+              const names = await newestMarkdown(dir, (name) =>
+                folder === "handoff"
+                  ? this.ownsHandoff(name)
+                  : DAILY.test(name),
+              );
+              for (const name of names.slice(0, remaining)) {
+                await scan(dir, name, `${folder}/${name}`);
+                remaining--;
+              }
+            });
+          } catch {
+            continue;
+          }
+          if (!remaining) break;
+        }
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    return out.join("\n");
+    return formatHits(hits);
   }
 
   /** A Markdown file inside the memory directory. */
@@ -258,6 +414,12 @@ export class MemoryFiles {
 
   read(path: string) {
     const file = this.resolve(path);
+    const [folder, name, nested] = relative(this.dir, file).split(sep);
+    if (
+      folder?.toLowerCase() === "handoff" &&
+      (!name || nested || !this.ownsHandoff(name))
+    )
+      throw new Error("No such memory file.");
     return readFile(
       file,
       file === join(this.dir, PROFILE_FILE) ? PROFILE_LIMIT : READ_LIMIT,
@@ -367,17 +529,33 @@ export class MemoryFiles {
     return { ok: true, bytes };
   }
 
-  /** Saves a session handoff summary as `handoff/<UTC timestamp>.md`. */
   saveHandoff(text: string) {
+    if (this.handoffPrefix === null) throw new Error("No handoff scope.");
     const stamp = new Date(this.now())
       .toISOString()
       .replace(/\.\d+Z$/, "Z")
       .replace(/:/g, "-");
-    let path = `handoff/${stamp}.md`;
+    const base = `handoff/${this.handoffPrefix}${stamp}`;
+    let path = `${base}.md`;
     for (let n = 2; statOrUndefined(join(this.dir, path)); n++)
-      path = `handoff/${stamp}-${n}.md`;
+      path = `${base}-${n}.md`;
     writeAtomically(this.resolve(path), `${text.trim()}\n`);
     return path;
+  }
+
+  removeHandoff(path: string) {
+    const name = /^handoff\/([^/\\]+\.md)$/.exec(path)?.[1];
+    if (!name || (HANDOFF_SCOPE.test(name) && !this.ownsHandoff(name)))
+      throw new Error("Unsafe handoff path.");
+    try {
+      if (process.platform === "linux") {
+        inDirectory(join(this.dir, "handoff"), false, (dir) =>
+          unlinkSync(join(dir, name)),
+        );
+      } else unlinkSync(this.resolve(path));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 }
 

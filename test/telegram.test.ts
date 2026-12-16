@@ -147,6 +147,49 @@ test("the allowlist refuses everyone else; an empty list refuses everyone", () =
   });
 });
 
+test("refused senders are bounded and hits refresh their position", async () => {
+  const store = new Store(":memory:");
+  const logs: string[] = [];
+  let updates: unknown[] = [];
+  const tg = fakeTelegram(({ method }) =>
+    ok(method === "getUpdates" ? updates : true),
+  );
+  const channel = new TelegramChannel({
+    botName: "tg",
+    token: TOKEN,
+    allowedUserIds: [OWNER],
+    store,
+    autoPoll: false,
+    fetchImpl: tg.fetchImpl,
+    log: { info: (line) => logs.push(line), warn() {}, error() {} },
+  });
+  try {
+    await channel.start(async () => assert.fail("refused sender delivered"));
+    const refused = channel["refused"];
+    const unauthorized = (id: number, senderId: number) =>
+      message(id, { text: "hello" }, senderId);
+    updates = Array.from({ length: 1000 }, (_, i) =>
+      unauthorized(i + 1, 2000 + i),
+    );
+    await channel.pollOnce();
+    assert.equal(refused.size, 1000);
+    const logged = logs.length;
+    updates = [unauthorized(1001, 2000), unauthorized(1002, 3000)];
+    await channel.pollOnce();
+    assert.equal(refused.size, 1000);
+    assert.equal(logs.length, logged + 1);
+    assert.ok(refused.has(2000));
+    assert.ok(!refused.has(2001));
+    updates = [unauthorized(1003, 2001)];
+    await channel.pollOnce();
+    assert.match(logs.at(-1)!, /user id 2001\b/);
+    assert.equal(refused.size, 1000);
+  } finally {
+    await channel.stop();
+    store.close();
+  }
+});
+
 test("polling persists the offset in SQLite, logs refused senders, and downloads photos", async () => {
   await withDir("fio-tg-poll-", async (dir) => {
     const store = new Store(join(dir, "fio.sqlite"));
@@ -221,6 +264,107 @@ test("polling persists the offset in SQLite, logs refused senders, and downloads
       store.close();
     }
   });
+});
+
+test("polling checkpoints the accepted prefix and retries a rejected message before later updates", async () => {
+  const store = new Store(":memory:");
+  const batch = [
+    message(1, { text: "accepted" }),
+    message(2, { text: "retry" }),
+    message(3, { text: "later" }),
+  ];
+  const tg = fakeTelegram((call) =>
+    call.method === "getUpdates"
+      ? ok(
+          batch.filter(
+            (update) => update.update_id >= Number(call.body.offset),
+          ),
+        )
+      : ok(true),
+  );
+  const channel = new TelegramChannel({
+    botName: "retry",
+    token: TOKEN,
+    allowedUserIds: [OWNER],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+  });
+  const attempts: string[] = [];
+  try {
+    await channel.start(async ({ text }) => {
+      attempts.push(text);
+      if (text === "retry" && attempts.length === 2)
+        throw new Error("admission failed");
+    });
+    const delay = await channel.pollOnce();
+    assert.ok(typeof delay === "number" && delay > 0);
+    assert.deepEqual(attempts, ["accepted", "retry"]);
+    assert.equal(store.getKv("telegram:offset:retry"), "502");
+    assert.equal(await channel.pollOnce(), 0);
+    assert.deepEqual(attempts, ["accepted", "retry", "retry", "later"]);
+    assert.equal(store.getKv("telegram:offset:retry"), "504");
+    assert.equal(await channel.pollOnce(), 0);
+    assert.deepEqual(
+      tg.calls
+        .filter((call) => call.method === "getUpdates")
+        .map((call) => call.body.offset),
+      [0, 502, 504],
+    );
+  } finally {
+    await channel.stop();
+    store.close();
+  }
+});
+
+test("a rejected album leaves its updates replayable", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const store = new Store(":memory:");
+  const tg = fakeTelegram((call) => {
+    if (call.method === "getUpdates")
+      return ok(
+        [1, 2].map((id) =>
+          message(id, {
+            media_group_id: "album",
+            photo: [{ file_id: "p" + id, width: 10, height: 10 }],
+          }),
+        ),
+      );
+    if (call.method === "getFile") return ok({ file_path: "photo.jpg" });
+    return new Response(Buffer.from([1]));
+  });
+  const channel = new TelegramChannel({
+    botName: "album",
+    token: TOKEN,
+    allowedUserIds: [OWNER],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+  });
+  const attempts: Array<string[] | undefined> = [];
+  try {
+    await channel.start(async (inbound) => {
+      attempts.push(inbound.albumMessageIds);
+      if (attempts.length === 1) throw new Error("admission failed");
+    });
+    assert.equal(await channel.pollOnce(), 250);
+    t.mock.timers.tick(400);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(attempts, [["1", "2"]]);
+    assert.equal(store.getKv("telegram:offset:album"), undefined);
+
+    assert.equal(await channel.pollOnce(), 250);
+    t.mock.timers.tick(400);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(attempts, [
+      ["1", "2"],
+      ["1", "2"],
+    ]);
+    assert.equal(store.getKv("telegram:offset:album"), "503");
+  } finally {
+    await channel.stop();
+    store.close();
+  }
 });
 
 test("sendText splits at 4096, replies only with the first part, and maps errors", async () => {

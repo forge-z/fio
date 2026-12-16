@@ -156,7 +156,13 @@ function setup(
 async function readState(dir: string) {
   return JSON.parse(
     await readFile(join(dir, "whatsapp-agent", "state.json"), "utf8"),
-  ) as { offset: number; startedAt: number; owner?: string; key: string };
+  ) as {
+    offset: number;
+    startedAt: number;
+    owner?: string;
+    key: string;
+    seen: Array<[string, number]>;
+  };
 }
 
 test("whatsapp_agent channel config: defaults, and invalid fields are refused with a clear message", () => {
@@ -262,6 +268,50 @@ test("first run skips history, admits new messages, saves the cursor and dedupes
     );
     assert.equal((await readState(dir)).offset, 4);
     await second.stop();
+  });
+});
+
+test("a rejected inbound leaves the cursor and its seen entry uncommitted", async () => {
+  await withDir("fio-wa-agent-retry-", async (dir) => {
+    const h = setup(
+      dir,
+      () =>
+        updates(
+          3,
+          ["accepted", "retry", "later"].map((id) =>
+            textMessage("wamid." + id, h.seconds(), id),
+          ),
+        ),
+      { readReceipts: false },
+    );
+    const gateway = h.make();
+    const attempts: string[] = [];
+    try {
+      await gateway.start(async ({ text }) => {
+        attempts.push(text);
+        if (text === "retry" && attempts.length === 2)
+          throw new Error("admission failed");
+      });
+      const delay = await gateway.pollOnce();
+      assert.ok(typeof delay === "number" && delay > 0);
+      assert.deepEqual(attempts, ["accepted", "retry"]);
+      const checkpoint = await readState(dir);
+      assert.equal(checkpoint.offset, 0);
+      assert.deepEqual(
+        checkpoint.seen.map(([id]) => id),
+        ["wamid.accepted"],
+      );
+
+      assert.equal(await gateway.pollOnce(), 0);
+      assert.deepEqual(attempts, ["accepted", "retry", "retry", "later"]);
+      assert.equal((await readState(dir)).offset, 3);
+      assert.deepEqual(
+        h.calls.map((call) => call.url.searchParams.get("offset")),
+        ["0", "0"],
+      );
+    } finally {
+      await gateway.stop();
+    }
   });
 });
 

@@ -562,7 +562,10 @@ export class AutomaticMemory {
   }
 
   /** undefined means ordinary relay input. Empty means consume silently. */
-  command(input: InboundMessage) {
+  command(
+    input: InboundMessage,
+    forgetHandoffs?: (query: string | undefined) => number,
+  ) {
     const match = /^\/(memory|forget|recall)(?:@[\w.]+)?(?:\s+(.+))?$/is.exec(
       input.text.trim(),
     );
@@ -621,7 +624,11 @@ export class AutomaticMemory {
           this.uses.delete(owner.id);
           this.windows.delete(owner.id);
           this.ranking.get(owner.id)?.abort();
-          return `Removed ${facts} automatic facts and ${entries} transcript entries.`;
+          const handoffs = command === "forget" ? forgetHandoffs?.(query) : 0;
+          return (
+            `Removed ${facts} automatic facts and ${entries} transcript entries.` +
+            (handoffs ? ` Removed ${handoffs} handoff summaries.` : "")
+          );
         });
       }
       if (!owner.enabled)

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -8,9 +16,10 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   MEMORY_LIMIT,
   MemoryFiles,
+  READ_LIMIT,
   SEARCH_OUTPUT_CAP,
 } from "../src/memory/files.js";
-import { TSX, withDir } from "./helpers.js";
+import { TSX, fakeBot, harness, readAgentLog, withDir } from "./helpers.js";
 
 const NOON = Date.UTC(2026, 11, 12, 12, 0, 0);
 
@@ -28,6 +37,19 @@ function seed(dir: string) {
   writeFileSync(
     join(dir, "handoff", "2026-12-11T10-00-00Z.md"),
     "User is migrating the bot to fio.\n",
+  );
+}
+
+function seedHistory(dir: string) {
+  mkdirSync(join(dir, "daily"), { recursive: true });
+  for (let year = 1900; year < 1980; year++)
+    writeFileSync(
+      join(dir, "daily", `${year}-01-01.md`),
+      year === 1900 ? "archivedneedle" : "",
+    );
+  writeFileSync(
+    join(dir, "daily", "1980-01-01.md"),
+    "recentneedle\n" + " ".repeat(READ_LIMIT) + "beyondlimit",
   );
 }
 
@@ -66,6 +88,56 @@ test("memory_search output is capped", async () => {
     const lines = output.trim().split("\n");
     assert.ok(lines.length <= 20, "at most 20 hits");
     assert.ok(lines.every((line) => line.length <= 400));
+  });
+});
+
+test("async memory search bounds reads and keeps the newest notes and scoped handoffs", async () => {
+  await withDir("fio-mem-async-", async (dir) => {
+    seedHistory(dir);
+    const files = new MemoryFiles(dir, { handoffScope: "topic-a" });
+    const own = files.saveHandoff("scopedneedle");
+    new MemoryFiles(dir, { handoffScope: "topic-b" }).saveHandoff(
+      "scopedneedle otherneedle",
+    );
+    writeFileSync(join(dir, "MEMORY.md"), "recentneedle");
+    writeFileSync(join(dir, "PROFILE.md"), "recentneedle");
+    assert.deepEqual((await files.searchAsync("recentneedle")).split("\n"), [
+      "MEMORY.md:1: recentneedle",
+      "PROFILE.md:1: recentneedle",
+      "daily/1980-01-01.md:1: recentneedle",
+    ]);
+    assert.equal(await files.searchAsync("archivedneedle beyondlimit"), "");
+    assert.equal(
+      await files.searchAsync("scopedneedle"),
+      `${own}:1: scopedneedle`,
+    );
+    assert.equal(await files.searchAsync("otherneedle"), "");
+    assert.equal(await files.searchAsync("!?"), "");
+  });
+});
+
+test("async memory search refuses links and skips undecodable files", async () => {
+  await withDir("fio-mem-async-links-", async (dir) => {
+    const root = join(dir, "memory");
+    mkdirSync(root);
+    mkdirSync(join(dir, "outside"));
+    const outside = join(dir, "outside", "2026-12-12.md");
+    writeFileSync(outside, "hiddenneedle");
+    const hardlinked = join(dir, "hardlinked.md");
+    writeFileSync(hardlinked, "hiddenneedle");
+    linkSync(hardlinked, join(root, "PROFILE.md"));
+    symlinkSync(outside, join(root, "MEMORY.md"));
+    symlinkSync(join(dir, "outside"), join(root, "daily"));
+    const files = new MemoryFiles(root);
+    const handoff = files.saveHandoff("hiddenneedle");
+    writeFileSync(join(root, handoff), Buffer.from([0xff]));
+    assert.equal(await files.searchAsync("hiddenneedle"), "");
+    const alias = join(dir, "alias");
+    symlinkSync(root, alias);
+    await assert.rejects(
+      new MemoryFiles(alias).searchAsync("hiddenneedle"),
+      /Unsafe memory directory/,
+    );
   });
 });
 
@@ -149,6 +221,7 @@ test("handoff summaries are saved under handoff/ with a UTC timestamp", async ()
 test("the fio-memory MCP server works over stdio", async () => {
   await withDir("fio-mem-mcp-", async (dir) => {
     seed(dir);
+    seedHistory(dir);
     const server = fileURLToPath(
       new URL("../src/memory/mcp-server.ts", import.meta.url),
     );
@@ -176,6 +249,11 @@ test("the fio-memory MCP server works over stdio", async () => {
         arguments: { query: "tea Ana", limit: 2 },
       });
       assert.match(text(found), /MEMORY\.md:1: - Ana prefers tea/);
+      const bounded = await client.callTool({
+        name: "memory_search",
+        arguments: { query: "recentneedle archivedneedle beyondlimit" },
+      });
+      assert.equal(text(bounded), "daily/1980-01-01.md:1: recentneedle");
       const noted = await client.callTool({
         name: "memory_note",
         arguments: { text: "from mcp" },
@@ -199,6 +277,121 @@ test("the fio-memory MCP server works over stdio", async () => {
       assert.equal(bad.isError, true);
     } finally {
       await client.close();
+    }
+  });
+});
+
+test("/forget removes only the requesting chat's matching handoffs from SQLite and live MCP", async () => {
+  await withDir("fio-mem-forget-handoff-", async (dir) => {
+    const bot = fakeBot(dir);
+    const h = await harness(dir, bot);
+    const files = (handoffScope?: string) =>
+      new MemoryFiles(bot.memoryDir, { handoffScope, now: () => NOON });
+    const owner = files("42");
+    const other = files("100");
+    function save(chat: string, memory: MemoryFiles, text: string) {
+      const path = memory.saveHandoff(text);
+      h.store.saveHandoff(bot.name, chat, "old", path, text, NOON);
+      return path;
+    }
+    const clients: Client[] = [];
+    try {
+      await h.channel.push("hello");
+      await h.relay.idle();
+      await h.channel.push("/new");
+      await h.relay.idle();
+      const rotated = h.store.latestHandoff(bot.name, "42")!;
+      assert.match(owner.read(rotated.path), /user likes tests/);
+      const matched = save("42", owner, "Projeto: migração Metalpar");
+      const legacy = save("42", files(), "Metalpar legacy migração");
+      const missing = save("42", owner, "Metalpar migração missing");
+      unlinkSync(join(bot.memoryDir, missing));
+      const kept = save("42", owner, "Metalpar planning");
+      const foreign = save("100", other, "Metalpar migração");
+      const topic = save(
+        "-100:topic:3",
+        files("-100:topic:3"),
+        "Topic private",
+      );
+      await h.channel.push("hello", "100");
+      await h.relay.idle();
+
+      for (const entry of readAgentLog(dir).filter(
+        (line) => line.method === "session/new",
+      )) {
+        const servers = entry.params.mcpServers as Array<{
+          name: string;
+          command: string;
+          args: string[];
+        }>;
+        const spec = servers.find((server) => server.name === "fio-memory")!;
+        const client = new Client({ name: "handoff-test", version: "1.0.0" });
+        clients.push(client);
+        await client.connect(
+          new StdioClientTransport({ ...spec, stderr: "pipe" }),
+        );
+      }
+      assert.equal(clients.length, 2);
+      const [mine, theirs] = clients;
+      const search = async (client: Client, query: string) => {
+        const result = await client.callTool({
+          name: "memory_search",
+          arguments: { query },
+        });
+        return (result.content as Array<{ text: string }>)[0]!.text;
+      };
+      const read = (client: Client, path: string) =>
+        client.callTool({ name: "memory_read", arguments: { path } });
+      assert.ok(owner.search("migração").includes(matched));
+      assert.equal(owner.search("legacy"), "");
+      assert.ok((await search(mine!, "migração")).includes(matched));
+      assert.ok(!(await search(mine!, "migração")).includes(foreign));
+      assert.ok((await search(theirs!, "migração")).includes(foreign));
+      assert.equal((await read(theirs!, matched)).isError, true);
+      assert.equal((await read(mine!, legacy)).isError, true);
+      assert.equal((await read(mine!, topic)).isError, true);
+
+      await h.channel.push("/forget metalpar MIGRACAO");
+      await h.relay.idle();
+      assert.match(h.channel.texts().at(-1)!, /Removed 3 handoff summaries/);
+      assert.equal(h.store.latestHandoff(bot.name, "42")?.path, kept);
+      assert.deepEqual(
+        h.store
+          .all<{ path: string }>(
+            "SELECT path FROM handoffs WHERE bot=? AND chat_id=? ORDER BY id",
+            bot.name,
+            "42",
+          )
+          .map((row) => row.path),
+        [rotated.path, kept],
+      );
+      assert.equal(existsSync(join(bot.memoryDir, matched)), false);
+      assert.equal(existsSync(join(bot.memoryDir, legacy)), false);
+      assert.equal(owner.search("migração"), "");
+      assert.equal(await search(mine!, "migração"), "No matches.");
+      assert.equal((await read(mine!, matched)).isError, true);
+
+      await h.channel.push("/memory off");
+      await h.relay.idle();
+      await h.channel.push("/forget all");
+      await h.relay.idle();
+      assert.equal(h.store.latestHandoff(bot.name, "42"), undefined);
+      assert.match(h.channel.texts().at(-1)!, /Removed 2 handoff summaries/);
+      assert.equal(owner.search("tests Metalpar"), "");
+      assert.equal(await search(mine!, "tests Metalpar"), "No matches.");
+      for (const path of [kept, rotated.path]) {
+        assert.equal(existsSync(join(bot.memoryDir, path)), false);
+        assert.equal((await read(mine!, path)).isError, true);
+      }
+      assert.equal(h.store.latestHandoff(bot.name, "100")?.path, foreign);
+      assert.ok((await search(theirs!, "migração")).includes(foreign));
+      assert.equal(
+        h.store.latestHandoff(bot.name, "-100:topic:3")?.path,
+        topic,
+      );
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+      await h.close();
     }
   });
 });
