@@ -133,8 +133,12 @@ test("scheduled permission requests cannot escalate or open interactive approval
         { outcome: "cancelled" },
       );
       assert.equal(h.store.all("SELECT 1 FROM approvals").length, 0);
+      assert.equal(
+        scheduleHistory(h.store, scope, 1)[0].error,
+        "Scheduled tool permission denied.",
+      );
       assert.deepEqual(h.channel.texts(), [
-        "Agent task #1 failed. Scheduled tool: permission denied. Check /crons history.",
+        "Agent task #1 failed. Check /crons history.",
       ]);
     } finally {
       await h.close();
@@ -260,10 +264,31 @@ test("restart waits for scheduled work and shutdown stops the running process wi
       assert.equal(h.relay.isIdle, true);
       assert.equal(h.relay.liveAgents(), 0);
       assert.equal(h.channel.sent.length, 0);
-      assert.notEqual(scheduleHistory(store, scope, 1)[0].state, "queued");
+      const [run] = scheduleHistory(store, scope, 1);
+      assert.equal(run.state, "uncertain");
+      assert.equal(run.error, "Task interrupted during shutdown.");
     } finally {
       await h.close();
       store.close();
+    }
+  }));
+
+test("a crashed agent records a safe, specific failure", () =>
+  withDir("fio-crashed-cron-", async (dir) => {
+    const h = await harness(dir, fakeBot(dir));
+    try {
+      createSchedule(h.store, scope, "CRASH", once, T0, {});
+      h.clock.now = due;
+      await h.relay.tick();
+      const [run] = scheduleHistory(h.store, scope, 1);
+      assert.equal(run.state, "failed");
+      assert.equal(run.error, "Agent exited before completing the task.");
+      assert.equal(run.result, null);
+      assert.deepEqual(h.channel.texts(), [
+        "Agent task #1 failed. Check /crons history.",
+      ]);
+    } finally {
+      await h.close();
     }
   }));
 

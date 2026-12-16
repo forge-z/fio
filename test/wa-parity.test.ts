@@ -164,18 +164,15 @@ for (const status of ["completed", "failed"])
         assert.match(response, /Queued/);
         assert.doesNotMatch(response, /progress|NOTHING/);
         const history = await h.say("/crons history 1");
-        assert.match(history, status === "completed" ? /silent/ : /failed/);
+        assert.match(history, /silent/);
         assert.doesNotMatch(history, /progress|NOTHING/);
-        assert.equal(
-          f.texts.filter((x) => x.includes("failed.")).length,
-          status === "failed" ? 1 : 0,
-        );
+        assert.equal(f.texts.filter((x) => x.includes("failed.")).length, 0);
       } finally {
         await h.close();
       }
     }),
   );
-test("WA receives an unverified agent report exactly once in its owner scope", () =>
+test("WA delivers a completed agent report exactly once after a failed tool", () =>
   withDir("wac-", async (dir) => {
     const f = fixture(dir, {
       FAKE_UPDATES: JSON.stringify([
@@ -200,10 +197,10 @@ test("WA receives an unverified agent report exactly once in its owner scope", (
       await h.say("/crons agent once 5 inspect");
       await h.say("/crons run 1");
       await h.relay.tick();
-      assert.match(await h.say("/crons history 1"), /unverified · sent/);
+      assert.match(await h.say("/crons history 1"), /succeeded · sent/);
       assert.equal(
-        f.texts.filter((text) =>
-          /report is unverified[\s\S]*updated edition/.test(text),
+        f.texts.filter(
+          (text) => text === "The public catalog lists an updated edition.",
         ).length,
         1,
       );
