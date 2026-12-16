@@ -110,6 +110,7 @@ export async function applyBotHarnessSwitch(params: {
   explicitChoices: boolean;
   bots: BotConfig[];
   dataDir: string;
+  mcpPrivateHosts: readonly string[];
   reservedPaths: string[];
   options: ParseOptions & { env: NodeJS.ProcessEnv };
   pendingCount: number;
@@ -123,6 +124,7 @@ export async function applyBotHarnessSwitch(params: {
     explicitChoices,
     bots,
     dataDir,
+    mcpPrivateHosts,
     reservedPaths,
     options,
     pendingCount,
@@ -138,6 +140,7 @@ export async function applyBotHarnessSwitch(params: {
     explicitChoices,
     bots,
     dataDir,
+    mcpPrivateHosts,
     reservedPaths,
     env: options.env,
   });

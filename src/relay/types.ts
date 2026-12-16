@@ -129,6 +129,7 @@ export interface ChatState {
 }
 
 export interface RelayOptions {
+  mcpPrivateHosts?: readonly string[];
   bot: BotConfig;
   channel: Channel;
   onReadiness?: (state: GatewayReadiness) => void;

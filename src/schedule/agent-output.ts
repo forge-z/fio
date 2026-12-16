@@ -1,25 +1,19 @@
-import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
+import { ReportGuard } from "./unverified.js";
 
 type Tool = Extract<
   SessionUpdate,
   { sessionUpdate: "tool_call" | "tool_call_update" }
 >;
 type Issue =
-  | "ambiguous call ID"
   | "execution failed"
   | "partial result"
   | "result rejected"
   | "permission denied";
 type Call = {
-  start: number;
-  end?: number;
-  label: string;
-  eligible: boolean;
-  key?: string;
+  kind?: Tool["kind"];
+  terminal: boolean;
   issue?: Issue;
-  success?: boolean;
 };
 
 function record(value: unknown): Record<string, unknown> {
@@ -27,6 +21,7 @@ function record(value: unknown): Record<string, unknown> {
     ? (value as Record<string, unknown>)
     : {};
 }
+
 function issue(value: unknown): Issue | undefined {
   const v = record(value);
   if (v.denied === true || v.permissionDenied === true)
@@ -39,117 +34,91 @@ function issue(value: unknown): Issue | undefined {
     record(v.truncation).truncated === true
   )
     return "partial result";
-  if (v.isError === true || v.success === false || v.ok === false)
+  if (
+    v.isError === true ||
+    v.success === false ||
+    v.ok === false ||
+    [v.exitCode, v.exit_code].some(
+      (code) => typeof code === "number" && code !== 0,
+    )
+  )
     return "result rejected";
 }
 
-// @openma/pi-acp 0.1.9: pending arguments are streamed fragments. Only
-// onToolStart supplies execution args and the resolved location. Never infer
-// identity from a title, or generalize this native contract to MCP tools.
-function readKey(update: Tool) {
-  const input = record(update.rawInput);
-  const { path, offset, limit } = input;
-  const location = update.locations?.[0]?.path;
-  if (
-    !location ||
-    update.locations?.length !== 1 ||
-    typeof path !== "string" ||
-    !/^[a-zA-Z0-9_./-]+$/.test(path) ||
-    !path
-      .split("/")
-      .every(
-        (part) =>
-          !["redacted", "masked", "hidden", "filtered", "omitted"].includes(
-            part.toLowerCase(),
-          ),
-      ) ||
-    !location.startsWith("/") ||
-    !(path.startsWith("/")
-      ? location === path
-      : location.endsWith("/" + path) && resolve(location) === location) ||
-    Object.keys(input).some((k) => !["path", "offset", "limit"].includes(k)) ||
-    [offset, limit].some(
-      (n) =>
-        n !== undefined &&
-        !(typeof n === "number" && Number.isSafeInteger(n) && n > 0),
-    )
-  )
-    return;
-  return createHash("sha256")
-    .update(JSON.stringify([location, path, offset, limit]))
-    .digest("hex");
-}
-function label(kind: Tool["kind"]) {
-  switch (kind) {
-    case "read":
-    case "edit":
-    case "execute":
-    case "delete":
-    case "move":
-    case "search":
-    case "fetch":
-      return kind + " tool";
-    default:
-      return "tool";
-  }
-}
-
-// Scheduled runs have a single delivery slot. Unlike interactive replies,
-// progress before a tool or a new ACP message is not a deliverable result.
 export class ScheduledOutput {
   text = "";
   denied = false;
-  mayHaveExternalEffects = false;
+  private hasNonText = false;
   private messageId?: string;
   private progressIds = new Set<string>();
-  private calls = new Map<string, Call>();
-  private sequence = 0;
-  private nativeReads = false;
-  setAdapter(info?: { name: string; version: string } | null) {
-    this.nativeReads =
-      info?.name === "openma-pi-acp" && info.version === "0.1.9";
-  }
-
-  get diagnostic() {
-    if (this.denied) return "Scheduled tool: permission denied.";
-    const successes = new Map<string, number>();
-    for (const call of this.calls.values())
-      if (call.success && call.eligible && call.key && !call.issue)
-        successes.set(call.key, call.start);
-    for (const [id, call] of this.calls) {
-      if (this.pending.has(id))
-        return `Scheduled ${call.label}: execution unfinished.`;
-      if (!call.issue) continue;
-      if (
-        call.issue === "execution failed" &&
-        call.eligible &&
-        call.key &&
-        (successes.get(call.key) ?? 0) > (call.end ?? Infinity)
-      )
-        continue;
-      return `Scheduled ${call.label}: ${call.issue}.`;
-    }
-  }
   private pending = new Set<string>();
+  private calls = new Map<string, Call>();
+  private guard = new ReportGuard();
 
-  get canBeSilent() {
-    return !this.diagnostic;
+  get mayHaveExternalEffects() {
+    for (const call of this.calls.values())
+      if (call.kind !== "read") return true;
+    return false;
+  }
+
+  get terminalFailure() {
+    if (this.denied) return "Scheduled tool: permission denied.";
+    const [id] = this.pending;
+    if (id !== undefined)
+      return this.describe(this.calls.get(id)!, "execution unfinished");
+  }
+
+  get adverseResult() {
+    for (const call of this.calls.values())
+      if (call.issue) return this.describe(call, call.issue);
+  }
+
+  private describe(call: Call, issue: string) {
+    const kind = call.kind;
+    const label =
+      kind &&
+      ["read", "edit", "execute", "delete", "move", "search", "fetch"].includes(
+        kind,
+      )
+        ? kind + " tool"
+        : "tool";
+    return `Scheduled ${label}: ${issue}.`;
+  }
+
+  canPreserve(task: string, prompt: string, final: string) {
+    return !this.hasNonText && this.guard.allows(task, prompt, final);
+  }
+
+  private boundary() {
+    this.guard.progress(this.text);
+    this.text = "";
+    this.hasNonText = false;
+    this.messageId = undefined;
   }
 
   accept(update: SessionUpdate) {
+    if (update.sessionUpdate === "agent_thought_chunk") {
+      if (this.messageId !== undefined) this.progressIds.add(this.messageId);
+      this.boundary();
+      if (update.content.type === "text")
+        this.guard.progress(update.content.text);
+      return;
+    }
     if (update.sessionUpdate === "agent_message_chunk") {
-      // A later completion cannot turn progress into a final answer.
-      if (this.pending.size) {
-        if (update.messageId != null) this.progressIds.add(update.messageId);
+      const id = update.messageId ?? undefined;
+      if (this.pending.size || (id !== undefined && this.progressIds.has(id))) {
+        if (id !== undefined) this.progressIds.add(id);
+        if (update.content.type === "text")
+          this.guard.progress(update.content.text);
         return;
       }
-      if (update.messageId != null) {
-        if (this.progressIds.has(update.messageId)) return;
-        if (this.messageId !== undefined && this.messageId !== update.messageId)
-          this.text = "";
-        this.messageId = update.messageId;
+      if (this.messageId !== id) {
+        if (this.messageId !== undefined) this.progressIds.add(this.messageId);
+        this.boundary();
       }
+      this.messageId = id;
       if (update.content.type === "text") this.text += update.content.text;
+      else this.hasNonText = true;
       return;
     }
     if (
@@ -159,81 +128,59 @@ export class ScheduledOutput {
       return;
 
     const id = update.toolCallId;
-    const step = ++this.sequence;
-    const initial = update.sessionUpdate === "tool_call";
-    let call = this.calls.get(id);
-    if (!call) {
-      call = {
-        start: step,
-        label: label(update.kind),
-        eligible:
-          this.nativeReads &&
-          initial &&
-          !!id.trim() &&
-          update.name === "read" &&
-          update.kind === "read",
-      };
-      this.calls.set(id, call);
-    } else if (initial || call.end !== undefined) {
-      call.eligible = false;
-      if (initial) call.issue ??= "ambiguous call ID";
-    }
-    if (
-      (update.kind != null && update.kind !== "read") ||
-      call.label !== "read tool"
-    )
-      this.mayHaveExternalEffects = true;
-    if (
-      update._meta != null ||
-      (update.name != null && update.name !== "read") ||
-      (update.kind != null && update.kind !== "read")
-    )
-      call.eligible = false;
-    if (update.status === "in_progress" && call.eligible) {
-      const key = readKey(update);
-      if (!key || call.key) call.eligible = false;
-      else call.key = key;
-    } else if (
-      call.key &&
-      (update.rawInput !== undefined ||
-        update.locations != null ||
-        update.status === "pending")
-    )
-      call.eligible = false;
-    if (
+    const start =
       update.sessionUpdate === "tool_call" ||
       update.status === "pending" ||
-      update.status === "in_progress"
-    ) {
+      update.status === "in_progress";
+    const terminal =
+      update.status === "failed" || update.status === "completed";
+    let call = this.calls.get(id);
+    if (!call && (start || terminal)) {
+      call = { kind: update.kind, terminal: false };
+      this.calls.set(id, call);
       if (this.messageId !== undefined) this.progressIds.add(this.messageId);
-      this.text = "";
-      this.messageId = undefined;
-      this.pending.add(update.toolCallId);
+      this.boundary();
+      if (!terminal) this.pending.add(id);
     }
 
     const result = record(update.rawOutput);
+    const wrapped = Object.hasOwn(result, "error") ? record(result.result) : {};
+    // Keep the explicit authorization signals from Claude's ACP v1 hook.
+    const hook = record(update._meta?.claudeCode);
+    const issues = [
+      result,
+      result.structuredContent,
+      result.details,
+      wrapped,
+      wrapped.structuredContent,
+      hook.toolResponse,
+    ].map(issue);
+    if (
+      issues.includes("permission denied") ||
+      hook.nonExecutionKind === "user-rejected"
+    )
+      this.denied = true;
     const problem =
-      issue(result) ?? issue(result.structuredContent) ?? issue(result.details);
-    if (problem) call.issue = problem;
-    if (result.redacted === true || result._meta != null) call.eligible = false;
-    if (update.status === "failed" || update.status === "completed") {
-      this.pending.delete(id);
-      call.end = step;
-      if (update.status === "failed") call.issue ??= "execution failed";
-      else
-        call.success =
-          (result.structuredContent === undefined ||
-            typeof result.structuredContent === "string") &&
-          Array.isArray(result.content) &&
-          result.content.length > 0 &&
-          result.content.every(
-            (item) =>
-              record(item).type === "text" &&
-              typeof record(item).text === "string",
-          ) &&
-          Object.keys(result).every((k) =>
-            ["content", "details", "isError", "structuredContent"].includes(k),
-          );
+      issues.find((value) => value !== undefined) ??
+      (result.error != null && result.error !== false && result.error !== ""
+        ? "result rejected"
+        : undefined);
+    this.guard.tool(update, update.status === "failed" || !!problem);
+    if (!call) {
+      if (!problem) return;
+      call = { kind: update.kind, terminal: false };
+      this.calls.set(id, call);
+      this.pending.add(id);
+      if (this.messageId !== undefined) this.progressIds.add(this.messageId);
+      this.boundary();
     }
+    if (update.kind != null && call.kind !== "other")
+      call.kind =
+        call.kind && call.kind !== update.kind ? "other" : update.kind;
+    call.issue ??= update.status === "failed" ? "execution failed" : problem;
+    if (terminal) {
+      call.terminal = true;
+      this.pending.delete(id);
+    } else if (!call.terminal && start) this.pending.add(id);
   }
 }

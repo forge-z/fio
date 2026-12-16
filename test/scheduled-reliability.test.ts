@@ -1,10 +1,14 @@
-import { ScheduledOutput } from "../src/schedule/agent-output.js";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { TelegramChannel } from "../src/channels/telegram.js";
+import { formatMarkdown } from "../src/channels/telegram-format.js";
 import { Relay } from "../src/relay.js";
-import { createSchedule } from "../src/schedule/schedules.js";
+import { ScheduledOutput } from "../src/schedule/agent-output.js";
+import {
+  createSchedule,
+  recentAgentHistory,
+} from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
 import { fakeBot, prompts, T0, withDir } from "./helpers.js";
 
@@ -20,6 +24,24 @@ const done = {
   status: "completed",
 };
 const report = "Everything was sent.";
+const editorial = [
+  "## A semana em tecnologia",
+  "A edição desta semana reúne uma análise das novas regras de transparência para plataformas digitais e uma entrevista sobre como pequenas redações investigam desinformação. A comparação mostra por que os dados de alcance precisam vir acompanhados de contexto.",
+  "| Artigo | Leitura estimada |",
+  "| --- | --- |",
+  "| O futuro das plataformas | 12 minutos |",
+  "| Como se verifica uma imagem | 8 minutos |",
+  "Vale começar pela entrevista: ela explica como uma fonte independente pode confirmar o local de uma fotografia sem repetir as afirmações da publicação original.",
+  "A análise principal mostra como a circulação de uma notícia varia quando o público encontra a matéria pela busca ou pela página inicial. As autoras comparam metodologias e discutem o que as publicações podem aprender com comunidades que já mantêm arquivos independentes.",
+  "Por fim, a coluna de leitura recomenda consultar a metodologia junto com as tabelas. Cada linha é uma observação sobre o material publicado; não é uma previsão de audiência nem uma medida do impacto futuro.",
+].join("\n\n");
+const englishReport = [
+  "## The weekly editorial review",
+  "The latest edition looks at what happens when cities make public datasets easier to inspect. Its opening essay compares transit agencies that publish complete route histories with agencies that offer only current maps. The examples show why a consistent update cadence can matter as much as the file format.",
+  "The companion feature follows a library looking back at twenty years of community newsletters. The librarians describe how they dealt with gaps in coverage and explain which inferences readers can reasonably draw from the surviving material.",
+  "| Article | Reading time |\n| --- | --- |\n| Reading the old routes | 14 minutes |\n| Keeping the neighborhood archive | 9 minutes |",
+  "Start with the library feature for a practical example. The essay offers more detail about publication schedules and the decisions that make long-running records easier to compare.",
+].join("\n\n");
 const chunk = (text: string, messageId?: string) => ({
   messageId,
   sessionUpdate: "agent_message_chunk",
@@ -63,7 +85,36 @@ const diagnostics: Record<string, string> = {
   mixed: "execution failed",
   "MCP partial": "partial result",
   "MCP negative result": "result rejected",
+  "no final after failure": "execution failed",
 };
+const adverse = new Set([
+  "read retry",
+  "other read",
+  "failed",
+  "late completion after failure",
+  "MCP error",
+  "mixed",
+  "MCP partial",
+  "MCP negative result",
+  "wrapped MCP rejection",
+  "completed with structured error",
+  "Bash alternative",
+  "TypeError then processing",
+  "multiple failures",
+  "English editorial",
+]);
+const failure = { ...done, status: "failed" };
+// Plain ACP events from the Codex ACP 2.16.1 MCP reporter/renderer shape.
+const codexLookup = (toolCallId: string, args: object) => ({
+  ...call,
+  toolCallId,
+  kind: "execute",
+  title: "mcp.github.getContent",
+  _meta: { is_mcp_tool_call: true },
+  rawInput: { server: "github", tool: "getContent", arguments: args },
+});
+const invalidLookup = codexLookup("a", { owner: "demo" });
+const correctedLookup = codexLookup("b", { owner: "demo", path: "index.md" });
 
 for (const [name, updates, final = true] of [
   ["read retry", [...attempts, retry, complete]],
@@ -81,6 +132,82 @@ for (const [name, updates, final = true] of [
     ],
   ],
   ["failed", [call, { ...done, status: "failed" }]],
+  [
+    "Codex editorial",
+    [
+      chunk("Vou verificar as fontes.", "progress"),
+      invalidLookup,
+      {
+        ...done,
+        status: "failed",
+        rawInput: invalidLookup.rawInput,
+        rawOutput: {
+          result: null,
+          error: {
+            message: "Missing required argument path; SYNTHETIC_SECRET",
+          },
+        },
+      },
+      correctedLookup,
+      {
+        ...done,
+        toolCallId: "b",
+        rawInput: correctedLookup.rawInput,
+        rawOutput: {
+          error: null,
+          result: {
+            _meta: null,
+            content: [{ type: "text", text: "Edition available" }],
+            structuredContent: { count: 12 },
+          },
+        },
+      },
+      chunk(editorial, "final"),
+    ],
+    false,
+  ],
+  [
+    "Bash alternative",
+    [
+      { ...call, kind: "execute", title: "Bash command" },
+      { ...done, rawOutput: { exit_code: 1, output: "command not found" } },
+      retry,
+      complete,
+    ],
+  ],
+  [
+    "TypeError then processing",
+    [
+      call,
+      { ...failure, rawOutput: "TypeError: object could not be processed" },
+      retry,
+      complete,
+    ],
+  ],
+  [
+    "multiple failures",
+    [call, failure, retry, { ...failure, toolCallId: "b" }],
+  ],
+  ["no final after failure", [call, failure], false],
+  [
+    "wrapped MCP rejection",
+    [call, { ...done, rawOutput: { error: null, result: { isError: true } } }],
+  ],
+  [
+    "completed with structured error",
+    [call, { ...done, rawOutput: { error: { message: "Lookup failed" } } }],
+  ],
+  [
+    "English editorial",
+    [call, failure, retry, complete, chunk(englishReport)],
+    false,
+  ],
+  ["terminal interruption", [call, failure, chunk(editorial)], false],
+  [
+    "duplicate out of order",
+    [done, call, done, chunk("Normal result.", "final"), done, call],
+    false,
+  ],
   ["denied", []],
   ["unfinished", [call]],
   ["missing access", []],
@@ -191,8 +318,12 @@ for (const [name, updates, final = true] of [
               }
             : {},
           {
-            FAKE_AGENT_INFO: "openma-pi-acp@0.1.9",
+            FAKE_AGENT_INFO:
+              name === "Codex editorial" || name === "wrapped MCP rejection"
+                ? "@agentclientprotocol/codex-acp@2.16.1"
+                : "openma-pi-acp@0.1.9",
             FAKE_PROBE_PERMISSION: name === "denied" ? "1" : "",
+            FAKE_INCOMPLETE: name === "terminal interruption" ? "1" : "",
             FAKE_UPDATES: JSON.stringify([
               ...updates,
               ...(final ? [chunk(report)] : []),
@@ -216,6 +347,7 @@ for (const [name, updates, final = true] of [
         );
         await relay.tick();
         await relay.idle();
+        await relay.tick();
       } finally {
         await relay.stop();
         store.close();
@@ -227,24 +359,50 @@ for (const [name, updates, final = true] of [
           result: string | null;
           error: string | null;
         }>("SELECT state,result,error FROM agent_runs")!;
-        if (name === "read retry" || name === "read retry silent") {
-          const silent = name === "read retry silent";
-          assert.equal(run.state, silent ? "silent" : "succeeded");
-          assert.equal(run.result, silent ? null : report);
-          assert.deepEqual(texts, silent ? [] : [report]);
-        } else if (name === "completed") {
+        if (name === "Codex editorial" || adverse.has(name)) {
+          const body =
+            name === "Codex editorial"
+              ? editorial
+              : name === "English editorial"
+                ? englishReport
+                : report;
+          assert.equal(run.state, "unverified");
+          assert.equal(run.result, body);
+          assert.equal(texts.length, 1);
+          assert.match(texts[0], /report is unverified/i);
+          assert.ok(texts[0].endsWith(formatMarkdown(body).text));
+          assert.doesNotMatch(texts[0], /SYNTHETIC_SECRET|Vou verificar/);
+          const scope = { bot: "test", chat_id: "42", timezone: "UTC" };
+          const [entry] = recentAgentHistory(reopened, scope);
+          assert.equal(entry.delivery, "sent");
+          assert.equal(entry.result, body);
+          assert.ok(entry.session_id);
+          assert.doesNotMatch(
+            JSON.stringify(entry),
+            /SYNTHETIC_SECRET|Vou verificar/,
+          );
+          assert.deepEqual(
+            recentAgentHistory(reopened, { ...scope, bot: "other" }),
+            [],
+          );
+          assert.deepEqual(
+            recentAgentHistory(reopened, { ...scope, chat_id: "99" }),
+            [],
+          );
+        } else if (name === "completed" || name === "duplicate out of order") {
           assert.equal(run.state, "succeeded");
           assert.match(run.result!, /agent report.*unverified/i);
           assert.equal(
             run.result,
-            "Agent report (external effects unverified)\n\n" + report,
+            "Agent report (external effects unverified)\n\n" +
+              (name === "completed" ? report : "Normal result."),
           );
           assert.deepEqual(texts, [run.result]);
         } else {
           assert.equal(run.state, "failed");
           assert.equal(run.result, null);
           assert.ok(run.error);
-          if (name === "other read") {
+          if (name === "read retry silent") {
             assert.equal(run.error, "Scheduled read tool: execution failed.");
             assert.deepEqual(texts, [
               "Agent task #1 failed. Scheduled read tool: execution failed. Check /crons history.",
@@ -262,7 +420,7 @@ for (const [name, updates, final = true] of [
             .all<{ text: string }>(
               "SELECT text FROM outbox WHERE agent_run_id=1 AND state='sent'",
             )
-            .map((row) => row.text),
+            .map((row) => formatMarkdown(row.text).text),
           texts,
         );
         assert.equal(prompts(dir).length, 1);
@@ -272,19 +430,19 @@ for (const [name, updates, final = true] of [
     }),
   );
 
-function collect(events: object[], version = "0.1.9") {
+function collect(events: object[]) {
   const output = new ScheduledOutput();
-  output.setAdapter({ name: "openma-pi-acp", version });
   for (const event of events)
     output.accept(event as Parameters<ScheduledOutput["accept"]>[0]);
   return output;
 }
-test("terminal failed allows collecting a final but not delivering it", () => {
+test("terminal failed allows collecting a final without clearing adverse evidence", () => {
   const out = collect([read, { ...done, status: "failed" }, chunk(report)]);
   assert.equal(out.text, report);
-  assert.equal(out.canBeSilent, false);
+  assert.match(out.adverseResult!, /execution failed/);
+  assert.equal(out.terminalFailure, undefined);
 });
-test("native evidence must be complete, later and unambiguous", () => {
+test("no later report can clear adverse tool evidence", () => {
   const failed = { ...done, status: "failed" };
   for (const [name, events] of Object.entries({
     missing: [{ ...read, rawInput: undefined }, failed, retry, complete],
@@ -353,22 +511,25 @@ test("native evidence must be complete, later and unambiguous", () => {
       { ...complete, rawOutput: { ...complete.rawOutput, redacted: true } },
     ],
   }))
-    assert.equal(collect(events).canBeSilent, false, name);
-  assert.equal(
-    collect([read, failed, retry, complete], "unknown").canBeSilent,
-    false,
-  );
+    assert.ok(
+      collect(events).adverseResult || collect(events).terminalFailure,
+      name,
+    );
 });
 
-test("duplicate initial IDs cannot share one completion", () => {
-  assert.equal(collect([read, read, done]).canBeSilent, false);
+test("duplicate initial and nonterminal updates cannot reopen a call", () => {
+  const output = collect([read, read, done, read, done, chunk(report)]);
+  assert.equal(output.terminalFailure, undefined);
+  assert.equal(output.adverseResult, undefined);
+  assert.equal(output.text, report);
 });
 
-test("native text content can complete a retry without optional structuredContent", () => {
+test("native text content can complete a later call without clearing an earlier failure", () => {
   const output = collect([
     ...attempts,
     retry,
     { ...complete, rawOutput: { content: complete.rawOutput.content } },
   ]);
-  assert.equal(output.canBeSilent, true);
+  assert.equal(output.terminalFailure, undefined);
+  assert.match(output.adverseResult!, /execution failed/);
 });

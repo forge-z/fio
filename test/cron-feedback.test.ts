@@ -202,6 +202,10 @@ test("only a delivered run for this private owner can receive feedback", (t) => 
   memory.telegramCronFeedback(input, "123");
   assert.equal(recall(), "");
   store.run("UPDATE schedules SET text='Weather'");
+  store.run("UPDATE agent_runs SET state='unverified'");
+  memory.telegramCronFeedback(input, "123");
+  assert.equal(recall(), "");
+  store.run("UPDATE agent_runs SET state='succeeded'");
   memory.telegramCronFeedback(input, "123");
   assert.ok(recall().includes(input.text));
   assert.equal(memory.telegramCronRecall("42", "New task", task.id), "");

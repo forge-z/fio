@@ -31,7 +31,6 @@ import {
 
 type Target = { id: number; hash: string };
 type Action =
-  | { action: "unverified"; run: number }
   | { action: "list"; page: number }
   | { action: "detail"; target?: Target }
   | { action: "pick"; step: TimeStep; agent?: boolean }
@@ -84,6 +83,7 @@ const statuses: Record<string, string> = {
   silent: "Silent",
   duplicate: "Duplicate · not sent",
   succeeded: "Succeeded",
+  unverified: "Completed · unverified",
   pending: "Queued",
   sending: "Sending",
   sent: "Delivered",
@@ -131,7 +131,10 @@ function historyLine(
     .join(" · ");
   // Reserve room for all eight entries, even for long results.
   if (item.state === "silent") return line;
-  const value = item.error || item.result;
+  const value =
+    item.state === "unverified"
+      ? item.result || item.error
+      : item.error || item.result;
   if (!value) return line;
   const preview = value.slice(0, 300).replace(/[\uD800-\uDBFF]$/, "");
   return line + "\n" + preview + (preview.length < value.length ? "…" : "");
@@ -250,7 +253,6 @@ function render(
   now: number,
   rows: InlineKeyboard,
   reply?: string,
-  report?: (id: number) => string | undefined,
 ) {
   const add = (text: string, next: Action) => {
     const callback_data = "cron:" + randomBytes(16).toString("hex");
@@ -320,28 +322,8 @@ function render(
   switch (action.action) {
     case "close":
       return "Menu closed. Use /crons to open it again.";
-    case "unverified": {
-      const item = recentAgentHistory(store, scope).find(
-        (r) => r.run_id === action.run && r.state === "failed",
-      );
-      const body = item && report?.(item.run_id);
-      if (!item || !body) throw new ScheduleError(expired);
-      rows.push([back({ action: "recent" })]);
-      return `${promptHeader}⚠️ Task #${item.schedule_id} FAILED · Tool execution failed.\n\nUnverified agent report — NOT CONFIRMATION\n\n${body
-        .split("\n")
-        .map((line) => "│ " + line)
-        .join("\n")}`;
-    }
     case "recent": {
       const runs = recentAgentHistory(store, scope);
-      for (const item of runs)
-        if (item.state === "failed" && report?.(item.run_id))
-          rows.push([
-            add(`View unverified · #${item.schedule_id} · run ${item.run_id}`, {
-              action: "unverified",
-              run: item.run_id,
-            }),
-          ]);
       rows.push([back(list)]);
       return (
         `Recent agent runs · ${zone}\n\n` +
@@ -580,7 +562,6 @@ export async function cronMenu(
   authorized: () => boolean,
   flush: () => void,
   preview?: (row: Schedule) => boolean,
-  report?: (id: number) => string | undefined,
 ): Promise<string | undefined> {
   const botId = channel.telegramBotId;
   if (!botId || !channel.showMenu || !authorized()) return expired;
@@ -634,7 +615,7 @@ export async function cronMenu(
     }
     let text: string | Schedule;
     try {
-      text = render(store, scope, menu, action, now, rows, input, report);
+      text = render(store, scope, menu, action, now, rows, input);
     } catch (error) {
       // A refused action must stay refused on replay even if a pending
       // delivery finishes or space becomes available later. The owner
@@ -658,7 +639,6 @@ export async function cronMenu(
       text,
       editId: menu.prompt ? undefined : editId,
       queued: action.action === "enqueue",
-      privateView: action.action === "unverified",
     };
   };
   try {
@@ -676,12 +656,7 @@ export async function cronMenu(
     try {
       id = await channel.showMenu(scope.chat_id, text, rows, editId);
     } catch {
-      if (
-        result.privateView ||
-        !editId ||
-        !authorized() ||
-        store.getKv(key) !== pending
-      )
+      if (!editId || !authorized() || store.getKv(key) !== pending)
         throw new Error();
       id = await channel.showMenu(scope.chat_id, text, rows);
     }

@@ -254,6 +254,7 @@ async function runPrepared(
       if (
         !parsed.errors.flat().length &&
         parsed.dataDir === current.dataDir &&
+        isDeepStrictEqual(parsed.mcpPrivateHosts, current.mcpPrivateHosts) &&
         parsed.bots.length === current.bots.length &&
         parsed.bots.every((bot, i) => sameBot(bot, current.bots[i]!))
       )
@@ -315,6 +316,7 @@ async function runPrepared(
           log,
           onReadiness: report,
           allBots: config.bots,
+          mcpPrivateHosts: config.mcpPrivateHosts,
           soul,
           webSocket: web?.path,
           harness: file
@@ -385,6 +387,10 @@ async function runPrepared(
       if (
         next.errors.flat().length ||
         next.dataDir !== active.config.dataDir ||
+        !isDeepStrictEqual(
+          next.mcpPrivateHosts,
+          active.config.mcpPrivateHosts,
+        ) ||
         !isDeepStrictEqual(next.reservedPaths, active.reservedPaths) ||
         next.bots.length !== active.config.bots.length ||
         !nextBot ||
@@ -531,6 +537,7 @@ function loginConfig(file: string): ReturnType<typeof inspectConfig> {
         bots: [],
         errors: [],
         reservedPaths: [],
+        mcpPrivateHosts: [],
       };
     if (stat.isFile())
       return inspectConfig(readFileSync(file, "utf8"), {

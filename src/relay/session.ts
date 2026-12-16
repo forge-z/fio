@@ -188,6 +188,7 @@ export class SessionController {
         shutdown: this.host.shutdownSignal,
         botName: this.host.bot.name,
         proxy: agent.mcpProxy,
+        privateHosts: this.host.options.mcpPrivateHosts,
         log: (line) => this.host.log.warn(line),
         onUnavailable: (index) => unavailable.push(index + 1),
       },
@@ -660,7 +661,10 @@ export class SessionController {
       capabilities,
       cwd: this.host.bot.agent.cwd,
       signal: this.host.shutdownSignal,
-      oauth: { shutdown: this.host.shutdownSignal },
+      oauth: {
+        shutdown: this.host.shutdownSignal,
+        privateHosts: this.host.options.mcpPrivateHosts,
+      },
       ...this.host.options.mcpHealth,
     });
     this.mcpHealthCache = { key, at: now, result };

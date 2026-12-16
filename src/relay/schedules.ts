@@ -12,14 +12,16 @@ import {
   digest,
   enqueueDue,
   finishAgentRun,
+  forgetUnverifiedReports,
   markRunUncertain,
   openScheduler,
   ScheduleError,
   whatsappCronCommand,
   type AgentRun,
+  type AgentRunOutcome,
   type Schedule,
 } from "../schedule/schedules.js";
-import { ReportGuard } from "../schedule/unverified.js";
+import { unverifiedReport, withheldReport } from "../schedule/unverified.js";
 import type { Store } from "../store.js";
 import { denyPermission } from "./approvals.js";
 import { scheduleNamespace } from "./outbox.js";
@@ -57,17 +59,6 @@ export interface ScheduleHost {
 }
 
 export class ScheduleController {
-  // Bounded, relay-local and never written to the menu, history or outbox.
-  private reports = new Map<
-    number,
-    {
-      chat: string;
-      owner: string;
-      body: string;
-      expires: number;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
   private scheduleWorker?: Promise<void>;
   private releaseScheduler?: () => void;
   taskAbort?: AbortController;
@@ -96,37 +87,29 @@ export class ScheduleController {
     this.taskAbort?.abort();
   }
 
-  reportOwner(chat: string) {
-    if (
-      this.host.isStopped() ||
-      !this.host.allowedTelegramUser(chat) ||
-      !this.host.channel.telegramBotId
-    )
-      return;
+  private reportOwnerRevision(chat: string) {
+    if (this.host.isStopped() || !this.host.allowedSchedule(chat)) return;
     try {
       const row = this.host.store.get<{
         revision: number;
         enabled: number;
         id: number;
       }>(
-        "SELECT id,revision,enabled FROM memory_owners WHERE bot=? AND channel='telegram' AND chat_id=? AND sender_id=?",
+        "SELECT id,revision,enabled FROM memory_owners WHERE bot=? AND channel=? AND chat_id=? AND sender_id=?",
         this.host.bot.name,
+        this.host.channel.id,
         chat,
         chat,
       );
       if (!row || row.enabled === 1)
-        return `${this.host.channel.telegramBotId}:${row?.id ?? 0}:${row?.revision ?? 0}`;
+        return `${row?.id ?? 0}:${row?.revision ?? 0}`;
     } catch {
       /* No disclosure on storage failure. */
     }
   }
 
-  discardReports(chat?: string) {
-    for (const [id, value] of this.reports)
-      if (!chat || value.chat === chat) {
-        clearTimeout(value.timer);
-        this.reports.delete(id);
-      }
+  forgetUnverifiedReports(chatId: string) {
+    forgetUnverifiedReports(this.host.store, this.scheduleBot, chatId);
   }
 
   prepareStart() {
@@ -164,7 +147,6 @@ export class ScheduleController {
   }
 
   beginStop() {
-    this.discardReports();
     clearInterval(this.scheduleTimer);
     this.taskAbort?.abort();
   }
@@ -218,17 +200,6 @@ export class ScheduleController {
           this.host.log.error("Preview failed."),
         );
         return true;
-      },
-      (id) => {
-        const value = this.reports.get(id);
-        if (
-          value &&
-          authorized() &&
-          value.chat === message.chatId &&
-          value.expires > this.host.now() &&
-          value.owner === this.reportOwner(message.chatId)
-        )
-          return value.body;
       },
     );
     if (error && authorized()) this.host.say(this.host.chat(message), error);
@@ -299,15 +270,24 @@ export class ScheduleController {
       worker = (async () => {
         try {
           if (preview) {
-            const outcome = await this.executeTask({
-              ...preview,
-              schedule_id: preview.id,
-            });
-            const report = !("result" in outcome)
-              ? "Failed: " + outcome.error
-              : outcome.result === "NOTHING"
-                ? "Silent (NOTHING)"
-                : outcome.result || "Failed: Empty agent response";
+            const owner = this.reportOwnerRevision(preview.chat_id);
+            const outcome = await this.executeTask(
+              {
+                ...preview,
+                schedule_id: preview.id,
+              },
+              owner,
+            );
+            const report = outcome.unverified
+              ? outcome.result &&
+                owner === this.reportOwnerRevision(preview.chat_id)
+                ? unverifiedReport(outcome.result)
+                : withheldReport
+              : outcome.error
+                ? "Failed: " + outcome.error
+                : outcome.result === "NOTHING"
+                  ? "Silent (NOTHING)"
+                  : outcome.result || "Failed: Empty agent response";
             const snippet = report
               .slice(0, 3900)
               .replace(/[\uD800-\uDBFF]$/, "");
@@ -343,41 +323,24 @@ export class ScheduleController {
               this.host.now(),
             );
             if (!run) break;
-            const owner = this.reportOwner(run.chat_id);
-            const outcome = await this.executeTask(run);
-            const body =
-              "unverified" in outcome &&
-              owner &&
-              owner === this.reportOwner(run.chat_id) &&
-              this.reports.size < 64
-                ? outcome.unverified
-                : undefined;
+            const owner = this.reportOwnerRevision(run.chat_id);
+            const outcome = await this.executeTask(run, owner);
+            if (
+              outcome.unverified &&
+              owner !== this.reportOwnerRevision(run.chat_id)
+            )
+              outcome.result = undefined;
             const completedAt = this.host.now();
             // Retry only the guarded transaction, never the agent or its tools.
             for (let attempt = 1; attempt <= 2; attempt++) {
               try {
-                const saved = finishAgentRun(
+                finishAgentRun(
                   this.host.store,
                   this.scheduleBot,
                   run,
                   completedAt,
-                  { ...outcome, hasPrivateReport: !!body },
+                  outcome,
                 );
-                if (saved && body && owner) {
-                  const ttl = 15 * 60_000;
-                  const timer = setTimeout(
-                    () => this.reports.delete(run.id),
-                    ttl,
-                  );
-                  timer.unref();
-                  this.reports.set(run.id, {
-                    chat: run.chat_id,
-                    owner,
-                    body,
-                    expires: completedAt + ttl,
-                    timer,
-                  });
-                }
                 break;
               } catch {
                 if (attempt === 2) {
@@ -398,7 +361,10 @@ export class ScheduleController {
     await Promise.all([this.host.flush(), worker]);
   }
 
-  private async executeTask(run: Omit<AgentRun, "id">) {
+  private async executeTask(
+    run: Omit<AgentRun, "id">,
+    ownerRevision?: string,
+  ): Promise<AgentRunOutcome> {
     const allowed = () =>
       !this.host.isStopped() && this.host.allowedSchedule(run.chat_id);
     const denied = {
@@ -470,7 +436,7 @@ export class ScheduleController {
         context +
           this.host.header(this.host.channel.id, 1) +
           this.host.soulBlock(),
-        "Execute this scheduled task now. Return only the finished result for this chat. Do not repeat the prompt, schedule more work or send messages yourself.",
+        "Execute this scheduled task now. Return only the finished result for this chat, without progress, credentials, raw tool data or diagnostic traces. Do not repeat the prompt, schedule more work or send messages yourself.",
         instruction,
         ...(monitor
           ? [
@@ -480,53 +446,54 @@ export class ScheduleController {
         "",
         run.text,
       ].join("\n");
-      output.setAdapter(agent.info);
-      const guard =
-        this.host.isTelegram() &&
-        agent.info?.name === "@agentclientprotocol/claude-agent-acp" &&
-        agent.info.version === "0.118.1"
-          ? new ReportGuard()
-          : undefined;
       const response = await agent.prompt(
         sessionId,
         [{ type: "text", text }],
-        (update) => {
-          output.accept(update);
-          guard?.accept(update);
-        },
+        (update) => output.accept(update),
       );
+      signal.throwIfAborted();
       if (!allowed()) return denied;
       const final = output.text.trim();
-      const report =
-        monitor && !notice && output.canBeSilent
-          ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
-          : undefined;
-      const routine = !!report && report !== "NOTHING";
+      const terminalFailure = output.terminalFailure;
+      const adverseResult = output.adverseResult;
+      const report = monitor
+        ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
+        : undefined;
+      const routine =
+        !!report &&
+        report !== "NOTHING" &&
+        !notice &&
+        !terminalFailure &&
+        !adverseResult;
       const metadata = { sessionId, usage: response.usage, routine };
       if (response.stopReason !== "end_turn")
         return {
           ...metadata,
           error: withNotice("Agent stopped: " + response.stopReason),
         };
-      const raw = routine ? report : final;
-      // Normalize only for failure detection. Never rewrite a substantive report.
-      // A final message cannot override incomplete or failed tool evidence.
-      const toolDiagnostic = output.diagnostic;
-      if (toolDiagnostic)
+      const raw = routine || adverseResult ? report || final : final;
+      const toolDiagnostic = terminalFailure || adverseResult;
+      if (toolDiagnostic && (terminalFailure || !raw || raw === "NOTHING"))
         return {
           ...metadata,
           error: withNotice(toolDiagnostic),
           toolDiagnostic,
-          unverified:
-            !notice && !output.denied
-              ? guard?.report(run.text, final, text)
-              : undefined,
         };
       if (notice) return { ...metadata, error: notice };
       if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))
         return {
           ...metadata,
           error: "Agent repeated the task instead of providing a result.",
+        };
+      if (adverseResult)
+        return {
+          ...metadata,
+          unverified: adverseResult,
+          result:
+            ownerRevision !== undefined &&
+            output.canPreserve(run.text, text, raw)
+              ? raw
+              : undefined,
         };
       return {
         ...metadata,

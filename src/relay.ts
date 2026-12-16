@@ -293,6 +293,7 @@ export class Relay {
           botName: this.bot.name,
           shutdown: this.shutdown.signal,
           log: (line) => this.log.warn(line),
+          privateHosts: this.options.mcpPrivateHosts,
         },
       );
   }
@@ -843,12 +844,17 @@ export class Relay {
         });
         if (
           response !== undefined &&
-          authorized() &&
+          (authorized() || this.allowedWhatsAppOwner(message.chatId)) &&
+          message.senderId === message.chatId &&
+          !message.forwarded &&
+          /^(?:Removed \d|Automatic memory and transcript (?:paused|off))/.test(
+            response,
+          ) &&
           /^\/(?:forget|memory(?:@[\w.]+)?\s+off|recall(?:@[\w.]+)?\s+clear)\b/i.test(
             text,
           )
         )
-          this.schedules.discardReports(message.chatId);
+          this.schedules.forgetUnverifiedReports(message.chatId);
         if (response !== undefined) {
           if (response) replyToSender(response);
           return true;

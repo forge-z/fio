@@ -106,7 +106,14 @@ export async function flushOutbox(
           allowed?.(row.chat_id);
       if (!authorized)
         throw new ChannelNotSent("Telegram destination no longer authorized.");
-      const sent = await channel.sendText(row.chat_id, row.text, {
+      const text =
+        row.agent_run_id != null
+          ? store.get<{ text: string }>(
+              "SELECT text FROM outbox WHERE id=?",
+              row.id,
+            )!.text
+          : row.text;
+      const sent = await channel.sendText(row.chat_id, text, {
         ...(delivery?.literal && { literal: true }),
         ...(channel.id === "whatsapp" &&
           delivery && { active: delivery.active }),
