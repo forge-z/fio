@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { whatsappCronCommand } from "../src/schedule/schedules.js";
+import { Store } from "../src/store.js";
 import { prompts, withDir } from "./helpers.js";
 import { fixture, owner } from "./wa-fixture.js";
 
@@ -60,3 +62,49 @@ test("official WA keeps schedule syntax behind explicit help", () =>
       await h.close();
     }
   }));
+
+test("WhatsApp cron history shows failure reasons and keeps successful reports", () => {
+  const store = new Store(":memory:");
+  const scope = { bot: "test", chat_id: owner, timezone: "UTC" };
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const date = new Date(now).toISOString();
+  const history = (input: string) =>
+    whatsappCronCommand(store, scope, input, now);
+  try {
+    assert.equal(history("history"), "No runs in this chat.");
+    for (const [id, state, result, error] of [
+      [1, "succeeded", "Finished report.", null],
+      [2, "failed", null, "Agent task timed out."],
+      [3, "failed", null, null],
+    ] as const) {
+      store.run(
+        `INSERT INTO agent_runs
+           (bot,chat_id,schedule_id,text,trigger,state,created_at,updated_at,result,error)
+         VALUES (?,?,?,'task','manual',?,?,?, ?,?)`,
+        scope.bot,
+        scope.chat_id,
+        id,
+        state,
+        now,
+        now,
+        result,
+        error,
+      );
+    }
+    assert.equal(
+      history("history 2"),
+      `#2 · ${date} · failed · Agent task timed out.`,
+    );
+    assert.equal(
+      history("history"),
+      [
+        `#3 · ${date} · failed`,
+        `#2 · ${date} · failed · Agent task timed out.`,
+        `#1 · ${date} · succeeded · Finished report.`,
+      ].join("\n"),
+    );
+    assert.equal(history("history 4"), "No runs in this chat.");
+  } finally {
+    store.close();
+  }
+});

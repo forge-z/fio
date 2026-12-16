@@ -1215,6 +1215,7 @@ export function configPath(
 ) {
   const flag = argv.indexOf("--config");
   const value = flag >= 0 ? argv[flag + 1] : undefined;
+  if (flag >= 0 && !value?.trim()) throw new Error("--config requires a path");
   return resolve(cwd, value ?? env.FIO_CONFIG ?? "fio.yaml");
 }
 

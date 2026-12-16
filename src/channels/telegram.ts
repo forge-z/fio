@@ -531,9 +531,9 @@ export class TelegramChannel implements Channel {
     if (this.closed || this.stoppedReason) return "stop";
     const stored = Number(this.options.store.getKv(this.offsetKey) ?? 0);
     const timeout = this.options.pollSeconds ?? 25;
-    let updates: unknown[];
+    let updates: unknown;
     try {
-      updates = (await this.call(
+      updates = await this.call(
         "getUpdates",
         {
           offset: stored,
@@ -542,17 +542,17 @@ export class TelegramChannel implements Channel {
         },
         (timeout + 15) * 1000,
         this.abort.signal,
-      )) as unknown[];
+      );
     } catch (error) {
       if (this.closed || this.stoppedReason) return "stop";
       return this.pollFailure(error);
     }
     if (this.closed || this.stoppedReason) return "stop";
-    this.failures = 0;
     if (!Array.isArray(updates)) {
       this.health.set("degraded", "invalid poll response");
-      return 0;
+      return this.pollBackoff();
     }
+    this.failures = 0;
     if (!updates.length) {
       this.health.set("ready", "poll succeeded");
       return 0;
@@ -621,12 +621,16 @@ export class TelegramChannel implements Channel {
       }
     }
     this.health.set("degraded", "poll failed");
-    this.failures += 1;
+    const wait = this.pollBackoff();
     if (this.failures === 1 || this.failures % 20 === 0)
       this.log.warn(
         `Telegram: poll failed (${error instanceof Error ? error.message : "error"}); retrying.`,
       );
-    return Math.min(60_000, 2000 * 2 ** Math.min(this.failures - 1, 5));
+    return wait;
+  }
+
+  private pollBackoff() {
+    return Math.min(60_000, 2000 * 2 ** Math.min(this.failures++, 5));
   }
 
   private async handle(update: unknown) {

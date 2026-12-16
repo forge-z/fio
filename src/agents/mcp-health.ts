@@ -22,7 +22,7 @@ import { SessionSetupError } from "./options.js";
  * sends `initialize` and `tools/list`. Never `tools/call`.
  */
 export type McpHealth =
-  | { state: "connected"; tools: number }
+  | { state: "connected"; tools: number; partial?: true }
   | { state: "unauthorized" }
   | { state: "forbidden" }
   | { state: "signin" }
@@ -150,7 +150,7 @@ async function checkMcpServer(
       cursor = result.nextCursor;
       if (!cursor) break;
     }
-    return { state: "connected", tools };
+    return { state: "connected", tools, ...(cursor && { partial: true }) };
   };
   try {
     return await Promise.race([
@@ -245,7 +245,7 @@ function classify(error: unknown, http: boolean): McpHealth {
 export function describeMcpHealth(health: McpHealth): string {
   switch (health.state) {
     case "connected":
-      return `connected (${health.tools} tool${health.tools === 1 ? "" : "s"})`;
+      return `connected (${health.tools}${health.partial ? "+" : ""} tool${health.tools === 1 && !health.partial ? "" : "s"})`;
     case "unauthorized":
       return "needs sign-in (access was refused)";
     case "forbidden":
