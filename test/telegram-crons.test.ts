@@ -931,13 +931,11 @@ const done = {
   toolCallId: "t1",
   status: "completed",
 };
-const reasons: Record<string, string> = {
-  denied: "permission denied",
-  "tool error payload": "result rejected",
-  "parallel failure": "execution failed",
-  "useful failure": "execution failed",
-  "failed tool": "execution failed",
-  "incomplete tool": "execution unfinished",
+const diagnostics: Record<string, string> = {
+  denied: "Scheduled tool permission denied.",
+  "incomplete tool": "Empty agent response",
+  "no final": "Empty agent response",
+  "prompt echo": "Agent repeated the task instead of providing a result.",
 };
 const printUpdates = [
   chunk(narration),
@@ -953,7 +951,7 @@ for (const [name, updates, expected] of [
   [
     "tool error payload",
     [tool, { ...done, rawOutput: { isError: true } }, chunk("NOTHING")],
-    false,
+    null,
   ],
   [
     "parallel failure",
@@ -964,7 +962,7 @@ for (const [name, updates, expected] of [
       { ...done, toolCallId: "t2" },
       chunk("NOTHING"),
     ],
-    false,
+    null,
   ],
   [
     "useful failure",
@@ -982,12 +980,12 @@ for (const [name, updates, expected] of [
       { ...done, toolCallId: "t2" },
       chunk("Complete."),
     ],
-    "Agent report (external effects unverified)\n\nComplete.",
+    "Complete.",
   ],
   [
     "final",
     [chunk(narration), tool, done, chunk("Ready "), chunk("today.")],
-    "Agent report (external effects unverified)\n\nReady today.",
+    "Ready today.",
   ],
   ["message ids", [chunk(narration, "p"), chunk("\n\nNOTHING", "f")], null],
   [
@@ -1003,10 +1001,15 @@ for (const [name, updates, expected] of [
   [
     "failed tool",
     [chunk(narration), tool, { ...done, status: "failed" }, chunk("NOTHING")],
-    false,
+    null,
   ],
   ["incomplete tool", [chunk(narration), tool, chunk("NOTHING")], false],
   ["no final", [chunk(narration), tool, done], false],
+  [
+    "credential terminology without a credential",
+    [chunk("The bearer token is valid.")],
+    "The bearer token is valid.",
+  ],
   [
     "prompt echo",
     [chunk(narration), tool, done, chunk("Synthetic task")],
@@ -1033,35 +1036,28 @@ for (const [name, updates, expected] of [
         f.clock.now += 60000;
         await Promise.all([f.relay.tick(), f.relay.tick()]);
         await f.relay.idle();
-        const row = f.store.get<{ state: string; result: string | null }>(
-          "select state,result from agent_runs",
-        )!;
-        const unverified = name === "useful failure";
+        const row = f.store.get<{
+          state: string;
+          result: string | null;
+          error: string | null;
+        }>("select state,result,error from agent_runs")!;
         assert.deepEqual(
           f.texts,
-          unverified
-            ? [
-                "⚠️ Some operations failed or returned incomplete results. The following report is unverified.\n\n" +
-                  expected,
-              ]
-            : expected === null
-              ? []
-              : expected === false
-                ? [
-                    `Agent task #1 failed. ${reasons[name] ? `Scheduled tool: ${reasons[name]}. ` : ""}Check /crons history.`,
-                  ]
-                : [expected],
+          expected === null
+            ? []
+            : expected === false
+              ? ["Agent task #1 failed. Check /crons history."]
+              : [expected],
         );
         assert.equal(
           row.state,
-          unverified
-            ? "unverified"
-            : expected === null
-              ? "silent"
-              : expected === false
-                ? "failed"
-                : "succeeded",
+          expected === null
+            ? "silent"
+            : expected === false
+              ? "failed"
+              : "succeeded",
         );
+        assert.equal(row.error, diagnostics[name] ?? null);
         assert.equal(row.result, expected || null);
         assert.equal(
           readAgentLog(dir).filter((l) => l.method === "session/prompt").length,
@@ -1223,457 +1219,111 @@ async function failedCron(
   await f.poll(f.message("/crons"));
   await f.poll(f.callback(f.token(/Recent runs/)));
 }
-test("unverified Claude report goes directly to the owner and is not marked successful", () =>
-  withDir("fio-private-report-", async (dir) => {
-    const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
+test("failed execute tool does not withhold a Portuguese newsletter summary", () =>
+  withDir("fio-newsletter-", async (dir) => {
+    const newsletter = [
+      "✅ A newsletter de hoje foi entregue com sucesso.",
+      "Confirmei diretamente no Nightmail.",
+      "- Campanha de 16/12/2026",
+      "- Conclusão às 17h32",
+      "- 4 de 4 entregas confirmadas",
+      "- Nenhuma rejeição ou pendência",
+      "Não houve reenvio nem duplicidade.",
+    ].join("\n");
+    const calls = executorCalls.map((call) =>
+      call.sessionUpdate === "tool_call" ? { ...call, kind: "execute" } : call,
+    );
+    const f = fixture(
+      dir,
+      claudeEnv([
+        ...calls.slice(0, 2),
+        {
+          ...calls[2],
+          rawOutput: {
+            exitCode: 17,
+            message: "Não foi possível conferir 4 de 4 entregas no histórico.",
+          },
+        },
+        ...calls.slice(3, 5),
+        {
+          ...calls[5],
+          rawOutput: {
+            date: "16/12/2026",
+            time: "17h32",
+            count: 4,
+            status: "4 de 4 entregas confirmadas",
+          },
+        },
+        chunk(newsletter),
+      ]),
+    );
     await f.start();
     try {
-      await failedCron(f);
+      await failedCron(f, "Verifique a campanha de hoje.");
       assert.equal(f.texts.length, 1);
-      assert.match(f.texts[0], /failed.*unverified[\s\S]*three new articles/i);
-      assert.match(f.view().text, /Completed · unverified.*Delivered/);
-      assert.ok(f.view().text.includes(useful));
-      assert.doesNotMatch(f.view().text, /PRIVATE_|tools.synthetic/);
-      assert.doesNotMatch(
-        JSON.stringify(f.view().reply_markup),
-        /View unverified/,
-      );
-      const previous = f.views.length;
-      await f.poll(f.callback(f.token(/Back/), {}, { ...owner, id: 100 }));
-      assert.equal(f.views.length, previous);
-      assert.equal(
-        f.store.get<{ n: number }>(
-          "SELECT count(*) n FROM agent_runs WHERE state='unverified' AND routine=0 AND result IS NOT NULL AND error='Scheduled tool: execution failed.'",
-        )?.n,
-        1,
-      );
-      assert.equal(
-        f.store.get<{ n: number }>(
-          "SELECT count(*) n FROM outbox WHERE agent_run_id=1 AND state='sent'",
-        )?.n,
-        1,
-      );
-      assert.ok(
-        !JSON.stringify(f.store.all("SELECT * FROM kv")).includes(useful),
-      );
-      assert.equal(
-        readAgentLog(dir).filter((l) => l.method === "session/prompt").length,
-        1,
+      assert.equal(f.texts[0], newsletter);
+      assert.deepEqual(
+        {
+          ...f.store.get<Record<string, string | null>>(
+            "SELECT state, result, error FROM agent_runs",
+          ),
+        },
+        {
+          state: "succeeded",
+          result: newsletter,
+          error: null,
+        },
       );
     } finally {
       await f.close();
     }
   }));
 
-function toolText(index: 2 | 5, text: string) {
-  return {
-    ...executorCalls[index],
-    rawOutput: [{ type: "text", text }],
-    content: [
-      {
-        type: "content",
-        content: {
-          type: "text",
-          text: index === 2 ? "```\n" + text + "\n```" : text,
+test("cron replaces a response containing credentials before storage and delivery", () =>
+  withDir("fio-cron-credential-", async (dir) => {
+    const f = fixture(
+      dir,
+      claudeEnv([
+        ...executorCalls,
+        chunk(useful + "\nAuthorization: Bearer synthetic-fixture"),
+      ]),
+    );
+    await f.start();
+    try {
+      await failedCron(f);
+      const result = "Report omitted because it contained credentials.";
+      assert.deepEqual(f.texts, [result]);
+      assert.deepEqual(
+        {
+          ...f.store.get<Record<string, string | null>>(
+            "SELECT state, result, error FROM agent_runs",
+          ),
         },
-      },
-    ],
-  };
-}
-for (const [label, events, task, permission] of [
-  ["nothing", [...executorCalls, chunk("NOTHING")]],
-  ["unsafe final", [...executorCalls, chunk(useful + " sk-verysecretvalue")]],
-  [
-    "markup",
-    [
-      ...executorCalls,
-      chunk(useful + ' <a href="https://invalid.test">click</a>'),
-    ],
-  ],
-  [
-    "raw error",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "internal diagnostic marker"),
-      ...executorCalls.slice(3),
-      chunk("Internal diagnostic marker."),
-    ],
-  ],
-  ["too many lines", [...executorCalls, chunk("word\n".repeat(396) + "end")]],
-  ["permission", [...executorCalls, chunk(useful)], undefined, true],
-  [
-    "nonexecution",
-    [
-      ...executorCalls.slice(0, 2),
-      {
-        ...executorCalls[2],
-        _meta: {
-          claudeCode: {
-            toolName: "mcp__executor__call",
-            nonExecutionKind: "user-rejected",
-          },
-        },
-      },
-      ...executorCalls.slice(3),
-      chunk(useful),
-    ],
-  ],
-  [
-    "pending",
-    [...executorCalls, { ...executorCalls[0], toolCallId: "c" }, chunk(useful)],
-  ],
-  [
-    "only progress",
-    [...executorCalls.slice(0, 5), chunk(useful), executorCalls[5]],
-  ],
-  [
-    "mixed progress",
-    [
-      chunk("Checking..."),
-      ...executorCalls.slice(0, 4),
-      chunk("Checking records"),
-      ...executorCalls.slice(4),
-      chunk("Checking records. Three articles found."),
-    ],
-  ],
-  [
-    "short excerpt",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "internal marker ZEBRA"),
-      ...executorCalls.slice(3),
-      chunk("The reference is ZEBRA."),
-    ],
-  ],
-  [
-    "hook denial",
-    [
-      ...executorCalls,
-      {
-        sessionUpdate: "tool_call_update",
-        toolCallId: "b",
-        _meta: {
-          claudeCode: {
-            toolName: "mcp__executor__call",
-            toolResponse: { denied: true },
-          },
-        },
-      },
-      chunk(useful),
-    ],
-  ],
-  [
-    "display only",
-    [
-      ...executorCalls.slice(0, 2),
-      {
-        ...executorCalls[2],
-        content: [
-          {
-            type: "content",
-            content: { type: "text", text: "Internal diagnostic marker" },
-          },
-        ],
-      },
-      ...executorCalls.slice(3),
-      chunk("Internal diagnostic marker."),
-    ],
-  ],
-  [
-    "intermediate display",
-    [
-      executorCalls[0],
-      {
-        ...executorCalls[1],
-        content: [
-          {
-            type: "content",
-            content: { type: "text", text: "Internal diagnostic marker" },
-          },
-        ],
-      },
-      ...executorCalls.slice(2),
-      chunk("Internal diagnostic marker."),
-    ],
-  ],
-  [
-    "embedded excerpt",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "ZEBRA"),
-      ...executorCalls.slice(3),
-      chunk("The reference is ZEBRA123."),
-    ],
-  ],
-  [
-    "unsafe input",
-    [
-      executorCalls[0],
-      { ...executorCalls[1], rawInput: { password: "SYNTHETIC" } },
-      ...executorCalls.slice(2),
-      chunk("The reference is SYNTHETIC."),
-    ],
-  ],
-  [
-    "failed input copied into final",
-    [
-      ...executorCalls.slice(0, 2),
-      { ...executorCalls[2], rawInput: { query: "opaque fixture phrase" } },
-      ...executorCalls.slice(3),
-      chunk("The attempted lookup was opaque fixture phrase."),
-    ],
-  ],
-  [
-    "thought copied into final",
-    [
-      ...executorCalls,
-      {
-        sessionUpdate: "agent_thought_chunk",
-        content: { type: "text", text: "Private planning detail" },
-      },
-      chunk("The reference is private planning detail."),
-    ],
-  ],
-  [
-    "tool boundary",
-    [
-      chunk("ZEBRA"),
-      executorCalls[0],
-      chunk("Checking"),
-      ...executorCalls.slice(1),
-      chunk("The reference is ZEBRA."),
-    ],
-  ],
-  [
-    "tiny identifier",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "ZX"),
-      ...executorCalls.slice(3),
-      chunk("The reference is ZX123."),
-    ],
-  ],
-  [
-    "embedded diagnostic",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "refZEBRA"),
-      ...executorCalls.slice(3),
-      chunk("The reference is ZEBRA."),
-    ],
-  ],
-  [
-    "opt out progress",
-    [chunk("Off the record"), ...executorCalls, chunk("Há duas notícias.")],
-  ],
-  [
-    "opt out output",
-    [
-      ...executorCalls.slice(0, 5),
-      toolText(5, "Do not store this."),
-      chunk("Há duas notícias."),
-    ],
-  ],
-  [
-    "mixed identifier",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "refAbcd"),
-      ...executorCalls.slice(3),
-      chunk("The reference is Abcd."),
-    ],
-  ],
-  [
-    "split opt out",
-    [
-      ...executorCalls.slice(0, 5),
-      {
-        ...executorCalls[5],
-        rawOutput: [
-          { type: "text", text: "Do not" },
-          { type: "text", text: " store this." },
-        ],
-      },
-      chunk("Há duas notícias."),
-    ],
-  ],
-  [
-    "identifier suffix",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "refAbcd"),
-      ...executorCalls.slice(3),
-      chunk("The reference is AbcdX."),
-    ],
-  ],
-  [
-    "progress opt out across messages",
-    [
-      chunk("Do not", "a"),
-      chunk(" store this.", "b"),
-      ...executorCalls,
-      chunk("Há duas notícias."),
-    ],
-  ],
-  [
-    "opt out across tools",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "Do not"),
-      ...executorCalls.slice(3, 5),
-      toolText(5, "store this."),
-      chunk("Há duas notícias."),
-    ],
-  ],
-  [
-    "mismatched display",
-    [
-      ...executorCalls.slice(0, 2),
-      {
-        ...executorCalls[2],
-        content: [
-          { type: "content", content: { type: "text", text: "Do not" } },
-        ],
-      },
-      chunk("store this."),
-      ...executorCalls.slice(3),
-      chunk("Há duas notícias."),
-    ],
-  ],
-  [
-    "short code",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "refzx"),
-      ...executorCalls.slice(3),
-      chunk("The reference is ZX89."),
-    ],
-  ],
-  [
-    "mixed boundaries",
-    [
-      chunk("Do", "a"),
-      chunk("not st", "b"),
-      chunk("ore this.", "c"),
-      ...executorCalls,
-      chunk("Há duas notícias."),
-    ],
-  ],
-  [
-    "fresh narration",
-    [
-      ...executorCalls,
-      chunk("Still checking the latest news.", "fresh"),
-      {
-        sessionUpdate: "agent_thought_chunk",
-        content: { type: "text", text: "Next step" },
-      },
-    ],
-  ],
-  [
-    "short embedded prose",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "refabc"),
-      ...executorCalls.slice(3),
-      chunk("Abcxyz appears unusual."),
-    ],
-  ],
-  [
-    "numeric diagnostic",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "3"),
-      ...executorCalls.slice(3),
-      chunk(useful),
-    ],
-  ],
-  ["numeric progress", [chunk("3"), ...executorCalls, chunk(useful)]],
-  ["translated count", [chunk("três"), ...executorCalls, chunk(useful)]],
-  [
-    "foreign diagnostic",
-    [
-      ...executorCalls.slice(0, 2),
-      toolText(2, "drei Beiträge"),
-      ...executorCalls.slice(3),
-      chunk(useful),
-    ],
-  ],
-  [
-    "completed diagnostic",
-    [
-      ...executorCalls.slice(0, 5),
-      toolText(5, "Error: drei Beiträge"),
-      chunk(useful),
-    ],
-  ],
-  ["repeated progress", [chunk(useful), ...executorCalls, chunk(useful)]],
-  ["no later completion", [...executorCalls.slice(0, 3), chunk(useful)]],
-  [
-    "task opt out",
-    [...executorCalls, chunk(useful)],
-    "Check the edition. Do not store this.",
-  ],
-  ["body opt out", [...executorCalls, chunk(useful + " Não guarde isso.")]],
-  ["routine marker", [...executorCalls, chunk("[routine]\n" + useful)]],
-  [
-    "partial",
-    [
-      ...executorCalls.slice(0, 5),
-      { ...executorCalls[5], rawOutput: { partial: true } },
-      chunk(useful),
-    ],
-  ],
-] as const)
-  test("adverse report privacy and lifecycle: " + label, () =>
-    withDir("fio-block-", async (dir) => {
-      const f = fixture(dir, {
-        ...claudeEnv([...events]),
-        FAKE_PROBE_PERMISSION: permission ? "1" : "",
-      });
-      await f.start();
-      try {
-        await failedCron(f, task);
-        assert.equal(f.texts.length, 1);
-        assert.match(f.texts[0], /failed/i);
-        const shouldDeliver = [
-          "numeric diagnostic",
-          "numeric progress",
-          "translated count",
-          "foreign diagnostic",
-          "completed diagnostic",
-          "no later completion",
-          "partial",
-        ].includes(label);
-        if (shouldDeliver) assert.match(f.texts[0], /report is unverified/i);
-        else {
-          assert.equal(
-            f.store.get<{ result: string | null }>(
-              "SELECT result FROM agent_runs",
-            )?.result,
-            null,
-          );
-          assert.doesNotMatch(
-            JSON.stringify([f.views, f.texts]),
-            /new articles|Há duas notícias/i,
-          );
-        }
-        assert.doesNotMatch(
-          JSON.stringify([f.views, f.texts]),
-          /View unverified|PRIVATE_|verysecretvalue|internal diagnostic/i,
-        );
-      } finally {
-        await f.close();
-      }
-    }),
-  );
+        { state: "succeeded", result, error: null },
+      );
+      assert.doesNotMatch(
+        JSON.stringify(f.store.all("SELECT text FROM outbox")),
+        /synthetic-fixture/,
+      );
+    } finally {
+      await f.close();
+    }
+  }));
+
 for (const reason of ["restart", "forget", "off"] as const)
-  test("unverified report retention: " + reason, () =>
+  test("legacy unverified report retention: " + reason, () =>
     withDir("fio-expire-", async (dir) => {
       const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
       await f.start();
       try {
         await failedCron(f);
+        f.store.run(
+          "UPDATE agent_runs SET state='unverified', error='Scheduled tool: execution failed.'",
+        );
+        await f.poll(f.message("/crons"));
+        await f.poll(f.callback(f.token(/Recent runs/)));
+        assert.match(f.view().text, /Completed · unverified/);
+        assert.ok(f.view().text.includes(useful));
         if (reason === "restart") await f.restart();
         else
           await f.poll(
@@ -1749,26 +1399,9 @@ test("Executor execute supports a content-only post-tool hook and a split final"
     }
   }));
 
-test("private report disabled when owner already opted out", () =>
-  withDir("fio-off-", async (dir) => {
-    const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
-    await f.start();
-    try {
-      await f.poll(f.message("/memory off"));
-      await failedCron(f);
-      assert.doesNotMatch(
-        JSON.stringify([f.views, f.texts]),
-        /View unverified|new articles|report is unverified/,
-      );
-    } finally {
-      await f.close();
-    }
-  }));
-
 for (const delivery of ["failed", "uncertain"] as const)
   test(
-    "unverified report keeps execution separate from Telegram delivery: " +
-      delivery,
+    "cron report keeps execution separate from Telegram delivery: " + delivery,
     () =>
       withDir("fio-unverified-send-", async (dir) => {
         const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
@@ -1776,7 +1409,7 @@ for (const delivery of ["failed", "uncertain"] as const)
         try {
           f.failDelivery(delivery);
           await failedCron(f);
-          assert.match(f.view().text, /Completed · unverified/i);
+          assert.match(f.view().text, /Succeeded/i);
           assert.match(
             f.view().text,
             new RegExp("Telegram: .*" + delivery, "i"),
@@ -1795,7 +1428,7 @@ for (const delivery of ["failed", "uncertain"] as const)
       }),
   );
 
-test("Preview shows an unverified report without creating a run or delivery", () =>
+test("Preview shows the final report without creating a run or delivery", () =>
   withDir("fio-unverified-preview-", async (dir) => {
     const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
     await f.start();
@@ -1812,10 +1445,7 @@ test("Preview shows an unverified report without creating a run or delivery", ()
       await f.poll(f.callback(f.token(/Check the edition/)));
       await f.poll(f.callback(f.token(/^Preview$/)));
       await f.poll(f.callback(f.token(/Confirm preview/)));
-      assert.match(
-        f.view().text,
-        /Preview[\s\S]*unverified[\s\S]*three new articles/,
-      );
+      assert.match(f.view().text, /Preview[\s\S]*three new articles/);
       assert.deepEqual(f.store.all("SELECT * FROM agent_runs"), []);
       assert.deepEqual(f.store.all("SELECT * FROM outbox"), []);
       assert.deepEqual(f.texts, []);

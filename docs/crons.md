@@ -32,6 +32,6 @@ Read the [owner restrictions and live compatibility warning](whatsapp-agent.md#c
 
 Check **History** in the Telegram menu or `/crons history <id>` on WhatsApp. A final answer of exactly `NOTHING` after trimming whitespace is recorded as `silent` only for a successful run. Progress and empty replies do not count.
 
-When the agent finishes after a failed call or explicit partial result, Fio keeps and sends eligible reports with an **unverified** warning. A later successful call doesn't erase an earlier failure, and these reports aren't used for routine deduplication or feedback learning. If Fio can't safely send the report, it sends a notice instead. A denied permission, unfinished call, interrupted run, or unavailable configured MCP credentials still causes a failed run.
+When the agent finishes its turn with a final response, Fio records it as `succeeded` and sends it even if an intermediate tool call failed. If the response contains credentials, Fio sends a notice in place of the response. Terminal problems such as denied permission, a crash, a timeout, an incomplete turn, an empty response, or a repeated prompt are recorded as `failed`, with the reason in History. A shutdown during a run is recorded as `uncertain`. Older `unverified` runs are still visible in History.
 
 History shows the run outcome separately from whether its message was delivered. A completed tool call alone cannot confirm an external change. Check the destination before using **Run now** because a second run can repeat side effects.

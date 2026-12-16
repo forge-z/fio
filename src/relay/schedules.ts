@@ -1,10 +1,12 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited } from "../agents/acp.js";
+import { acpFailureReason, AgentTimeout } from "../agents/errors.js";
 import { SessionSetupError } from "../agents/options.js";
 import type { Channel, InboundMessage, Logger } from "../channels/channel.js";
 import { cronMenu, pruneCronMenus } from "../channels/telegram-crons.js";
 import type { BotConfig } from "../config.js";
 import type { AutomaticMemory } from "../memory/automatic.js";
+import { containsCredential } from "../memory/entries.js";
 import { ScheduledOutput } from "../schedule/agent-output.js";
 import {
   claimAgentRun,
@@ -21,7 +23,6 @@ import {
   type AgentRunOutcome,
   type Schedule,
 } from "../schedule/schedules.js";
-import { unverifiedReport, withheldReport } from "../schedule/unverified.js";
 import type { Store } from "../store.js";
 import { denyPermission } from "./approvals.js";
 import { scheduleNamespace } from "./outbox.js";
@@ -85,27 +86,6 @@ export class ScheduleController {
 
   abortTask() {
     this.taskAbort?.abort();
-  }
-
-  private reportOwnerRevision(chat: string) {
-    if (this.host.isStopped() || !this.host.allowedSchedule(chat)) return;
-    try {
-      const row = this.host.store.get<{
-        revision: number;
-        enabled: number;
-        id: number;
-      }>(
-        "SELECT id,revision,enabled FROM memory_owners WHERE bot=? AND channel=? AND chat_id=? AND sender_id=?",
-        this.host.bot.name,
-        this.host.channel.id,
-        chat,
-        chat,
-      );
-      if (!row || row.enabled === 1)
-        return `${row?.id ?? 0}:${row?.revision ?? 0}`;
-    } catch {
-      /* No disclosure on storage failure. */
-    }
   }
 
   forgetUnverifiedReports(chatId: string) {
@@ -270,24 +250,15 @@ export class ScheduleController {
       worker = (async () => {
         try {
           if (preview) {
-            const owner = this.reportOwnerRevision(preview.chat_id);
-            const outcome = await this.executeTask(
-              {
-                ...preview,
-                schedule_id: preview.id,
-              },
-              owner,
-            );
-            const report = outcome.unverified
-              ? outcome.result &&
-                owner === this.reportOwnerRevision(preview.chat_id)
-                ? unverifiedReport(outcome.result)
-                : withheldReport
-              : outcome.error
-                ? "Failed: " + outcome.error
-                : outcome.result === "NOTHING"
-                  ? "Silent (NOTHING)"
-                  : outcome.result || "Failed: Empty agent response";
+            const outcome = await this.executeTask({
+              ...preview,
+              schedule_id: preview.id,
+            });
+            const report = outcome.error
+              ? "Failed: " + outcome.error
+              : outcome.result === "NOTHING"
+                ? "Silent (NOTHING)"
+                : outcome.result || "Failed: Empty agent response";
             const snippet = report
               .slice(0, 3900)
               .replace(/[\uD800-\uDBFF]$/, "");
@@ -323,13 +294,7 @@ export class ScheduleController {
               this.host.now(),
             );
             if (!run) break;
-            const owner = this.reportOwnerRevision(run.chat_id);
-            const outcome = await this.executeTask(run, owner);
-            if (
-              outcome.unverified &&
-              owner !== this.reportOwnerRevision(run.chat_id)
-            )
-              outcome.result = undefined;
+            const outcome = await this.executeTask(run);
             const completedAt = this.host.now();
             // Retry only the guarded transaction, never the agent or its tools.
             for (let attempt = 1; attempt <= 2; attempt++) {
@@ -363,22 +328,22 @@ export class ScheduleController {
 
   private async executeTask(
     run: Omit<AgentRun, "id">,
-    ownerRevision?: string,
   ): Promise<AgentRunOutcome> {
     const allowed = () =>
       !this.host.isStopped() && this.host.allowedSchedule(run.chat_id);
-    const denied = {
-      error: "Task stopped or private chat no longer authorized.",
-    };
-    if (!allowed()) return denied;
+    const unavailable = (): AgentRunOutcome =>
+      this.host.isStopped()
+        ? { interrupted: true, error: "Task interrupted during shutdown." }
+        : { error: "Scheduled chat is no longer authorized." };
+    if (!allowed()) return unavailable();
     const controller = new AbortController();
     this.taskAbort = controller;
     const deadline = setTimeout(() => controller.abort(), 15 * 60_000);
     let sessionId: string | undefined;
     let agent: AcpAgent | undefined;
     let notice: string | undefined;
-    const withNotice = (message: string) =>
-      notice ? notice + "\n\n" + message : message;
+    const withNotice = (error: string) =>
+      notice ? error + "\n\n" + notice : error;
     const output = new ScheduledOutput();
     try {
       agent = await AcpAgent.start({
@@ -396,7 +361,7 @@ export class ScheduleController {
         },
         sessionTimeoutMs: 120_000,
       });
-      if (!allowed()) return denied;
+      if (!allowed()) return unavailable();
       // An OAuth refresh may be shared by other sessions. Stop waiting for
       // it on cancellation without cancelling the other callers' refresh.
       const { signal } = controller;
@@ -410,13 +375,13 @@ export class ScheduleController {
         }),
       ]);
       signal.throwIfAborted();
-      if (!allowed()) return denied;
+      if (!allowed()) return unavailable();
       notice = resolved.notice;
       ({ sessionId } = await agent.newSession(
         this.host.bot.agent.cwd,
         resolved.servers,
       ));
-      if (!allowed()) return denied;
+      if (!allowed()) return unavailable();
       // Read-only: the cron prompt is never captured as the owner's words.
       const context = !this.host.isTelegram()
         ? ""
@@ -452,74 +417,71 @@ export class ScheduleController {
         (update) => output.accept(update),
       );
       signal.throwIfAborted();
-      if (!allowed()) return denied;
+      if (!allowed()) return unavailable();
       const final = output.text.trim();
-      const terminalFailure = output.terminalFailure;
-      const adverseResult = output.adverseResult;
       const report = monitor
         ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
         : undefined;
-      const routine =
-        !!report &&
-        report !== "NOTHING" &&
-        !notice &&
-        !terminalFailure &&
-        !adverseResult;
-      const metadata = { sessionId, usage: response.usage, routine };
+      const metadata = { sessionId, usage: response.usage };
+      if (output.denied)
+        return {
+          ...metadata,
+          error: withNotice("Scheduled tool permission denied."),
+        };
       if (response.stopReason !== "end_turn")
         return {
           ...metadata,
-          error: withNotice("Agent stopped: " + response.stopReason),
+          error: withNotice(
+            `Agent stopped before completing the turn: ${
+              [
+                "max_tokens",
+                "max_turn_requests",
+                "refusal",
+                "cancelled",
+              ].includes(response.stopReason)
+                ? response.stopReason
+                : "unknown stop reason"
+            }.`,
+          ),
         };
-      const raw = routine || adverseResult ? report || final : final;
-      const toolDiagnostic = terminalFailure || adverseResult;
-      if (toolDiagnostic && (terminalFailure || !raw || raw === "NOTHING"))
-        return {
-          ...metadata,
-          error: withNotice(toolDiagnostic),
-          toolDiagnostic,
-        };
-      if (notice) return { ...metadata, error: notice };
+      const raw = report && report !== "NOTHING" ? report : final;
+      if (!raw)
+        return { ...metadata, error: withNotice("Empty agent response") };
       if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))
         return {
           ...metadata,
-          error: "Agent repeated the task instead of providing a result.",
+          error: withNotice(
+            "Agent repeated the task instead of providing a result.",
+          ),
         };
-      if (adverseResult)
+      if (containsCredential(raw))
         return {
           ...metadata,
-          unverified: adverseResult,
-          result:
-            ownerRevision !== undefined &&
-            output.canPreserve(run.text, text, raw)
-              ? raw
-              : undefined,
+          result: "Report omitted because it contained credentials.",
         };
       return {
         ...metadata,
-        result:
-          output.mayHaveExternalEffects && raw && raw !== "NOTHING"
-            ? "Agent report (external effects unverified)\n\n" + raw
-            : raw,
+        routine: !!report && report !== "NOTHING" && !notice,
+        result: raw,
       };
     } catch (error) {
       if (controller.signal.aborted)
         return {
           sessionId,
-          error: withNotice(
-            this.host.isStopped()
-              ? "Task interrupted during shutdown."
-              : "Agent task timed out.",
-          ),
+          ...(this.host.isStopped()
+            ? unavailable()
+            : { error: withNotice("Agent task timed out.") }),
         };
       return {
         sessionId,
         error: withNotice(
-          error instanceof SessionSetupError
-            ? error.message
-            : error instanceof AgentExited
-              ? "Agent exited before completing the task."
-              : "Could not run the task. Check the agent and its configuration.",
+          error instanceof AgentExited
+            ? "Agent exited before completing the task."
+            : error instanceof AgentTimeout
+              ? "Agent request timed out."
+              : error instanceof SessionSetupError
+                ? "Agent session setup failed."
+                : `Could not run the task: ${acpFailureReason(error)}.`,
         ),
       };
     } finally {

@@ -24,6 +24,7 @@ const done = {
   status: "completed",
 };
 const report = "Everything was sent.";
+
 const editorial = [
   "## A semana em tecnologia",
   "A edição desta semana reúne uma análise das novas regras de transparência para plataformas digitais e uma entrevista sobre como pequenas redações investigam desinformação. A comparação mostra por que os dados de alcance precisam vir acompanhados de contexto.",
@@ -76,33 +77,20 @@ const complete = {
   },
 };
 const diagnostics: Record<string, string> = {
-  failed: "execution failed",
-  denied: "permission denied",
-  unfinished: "execution unfinished",
-  "late completion after failure": "execution failed",
-  "parallel unfinished": "execution unfinished",
-  "MCP error": "result rejected",
-  mixed: "execution failed",
-  "MCP partial": "partial result",
-  "MCP negative result": "result rejected",
-  "no final after failure": "execution failed",
+  denied: "Scheduled tool permission denied.",
+  "terminal interruption":
+    "Agent stopped before completing the turn: max_tokens.",
+  "no final after failure": "Empty agent response",
+  unfinished: "Empty agent response",
+  "parallel unfinished": "Empty agent response",
+  "pending update without initial call": "Empty agent response",
+  "split claim": "Empty agent response",
+  "split marker": "Empty agent response",
+  "split before call": "Empty agent response",
+  "premature report": "Empty agent response",
+  "premature silence": "Empty agent response",
+  "overlapping calls with premature report": "Empty agent response",
 };
-const adverse = new Set([
-  "read retry",
-  "other read",
-  "failed",
-  "late completion after failure",
-  "MCP error",
-  "mixed",
-  "MCP partial",
-  "MCP negative result",
-  "wrapped MCP rejection",
-  "completed with structured error",
-  "Bash alternative",
-  "TypeError then processing",
-  "multiple failures",
-  "English editorial",
-]);
 const failure = { ...done, status: "failed" };
 // Plain ACP events from the Codex ACP 2.16.1 MCP reporter/renderer shape.
 const codexLookup = (toolCallId: string, args: object) => ({
@@ -359,19 +347,35 @@ for (const [name, updates, final = true] of [
           result: string | null;
           error: string | null;
         }>("SELECT state,result,error FROM agent_runs")!;
-        if (name === "Codex editorial" || adverse.has(name)) {
+        const diagnostic = diagnostics[name];
+        if (name === "read retry silent") {
+          assert.deepEqual(
+            { ...run },
+            { state: "silent", result: null, error: null },
+          );
+          assert.deepEqual(texts, []);
+        } else if (diagnostic) {
+          assert.deepEqual(
+            { ...run },
+            { state: "failed", result: null, error: diagnostic },
+          );
+          assert.deepEqual(texts, [
+            "Agent task #1 failed. Check /crons history.",
+          ]);
+        } else {
           const body =
             name === "Codex editorial"
               ? editorial
               : name === "English editorial"
                 ? englishReport
-                : report;
-          assert.equal(run.state, "unverified");
-          assert.equal(run.result, body);
-          assert.equal(texts.length, 1);
-          assert.match(texts[0], /report is unverified/i);
-          assert.ok(texts[0].endsWith(formatMarkdown(body).text));
-          assert.doesNotMatch(texts[0], /SYNTHETIC_SECRET|Vou verificar/);
+                : name === "duplicate out of order"
+                  ? "Normal result."
+                  : report;
+          assert.deepEqual(
+            { ...run },
+            { state: "succeeded", result: body, error: null },
+          );
+          assert.deepEqual(texts, [formatMarkdown(body).text]);
           const scope = { bot: "test", chat_id: "42", timezone: "UTC" };
           const [entry] = recentAgentHistory(reopened, scope);
           assert.equal(entry.delivery, "sent");
@@ -389,31 +393,6 @@ for (const [name, updates, final = true] of [
             recentAgentHistory(reopened, { ...scope, chat_id: "99" }),
             [],
           );
-        } else if (name === "completed" || name === "duplicate out of order") {
-          assert.equal(run.state, "succeeded");
-          assert.match(run.result!, /agent report.*unverified/i);
-          assert.equal(
-            run.result,
-            "Agent report (external effects unverified)\n\n" +
-              (name === "completed" ? report : "Normal result."),
-          );
-          assert.deepEqual(texts, [run.result]);
-        } else {
-          assert.equal(run.state, "failed");
-          assert.equal(run.result, null);
-          assert.ok(run.error);
-          if (name === "read retry silent") {
-            assert.equal(run.error, "Scheduled read tool: execution failed.");
-            assert.deepEqual(texts, [
-              "Agent task #1 failed. Scheduled read tool: execution failed. Check /crons history.",
-            ]);
-          } else {
-            const reason = diagnostics[name];
-            if (reason) assert.equal(run.error, `Scheduled tool: ${reason}.`);
-            assert.deepEqual(texts, [
-              `Agent task #1 failed. ${reason ? `Scheduled tool: ${reason}. ` : ""}Check /crons history.`,
-            ]);
-          }
         }
         assert.deepEqual(
           reopened
@@ -436,100 +415,30 @@ function collect(events: object[]) {
     output.accept(event as Parameters<ScheduledOutput["accept"]>[0]);
   return output;
 }
-test("terminal failed allows collecting a final without clearing adverse evidence", () => {
+test("a failed tool ends the progress boundary and allows a final response", () => {
   const out = collect([read, { ...done, status: "failed" }, chunk(report)]);
   assert.equal(out.text, report);
-  assert.match(out.adverseResult!, /execution failed/);
-  assert.equal(out.terminalFailure, undefined);
-});
-test("no later report can clear adverse tool evidence", () => {
-  const failed = { ...done, status: "failed" };
-  for (const [name, events] of Object.entries({
-    missing: [{ ...read, rawInput: undefined }, failed, retry, complete],
-    missingIdentity: [{ ...read, name: undefined }, failed, retry, complete],
-    masked: [read, retry].flatMap((c, i) => [
-      {
-        ...c,
-        rawInput: { path: "[REDACTED]" },
-        locations: [{ path: "/tmp/[REDACTED]" }],
-      },
-      i ? complete : failed,
-    ]),
-    wrongScope: [
-      read,
-      failed,
-      { ...retry, _meta: { pi: { parentToolCallId: "x" } } },
-      complete,
-    ],
-    differentLocation: [
-      read,
-      failed,
-      { ...retry, locations: [{ path: "/other" }] },
-      complete,
-    ],
-    parallel: [read, retry, failed, complete],
-    reused: [read, failed, read, done, retry, complete],
-    denied: [read, { ...failed, rawOutput: { denied: true } }, retry, complete],
-    partial: [
-      read,
-      failed,
-      retry,
-      {
-        ...complete,
-        rawOutput: {
-          ...complete.rawOutput,
-          details: { truncation: { truncated: true } },
-        },
-      },
-    ],
-    pending: [read, failed, retry, complete, { ...call, toolCallId: "c" }],
-    write: [{ ...read, kind: "edit" }, failed, retry, complete],
-    otherFailure: [
-      read,
-      failed,
-      retry,
-      complete,
-      { ...call, toolCallId: "c" },
-      { ...failed, toolCallId: "c" },
-    ],
-    unknownInput: [
-      read,
-      failed,
-      { ...retry, rawInput: { ...read.rawInput, scope: "other" } },
-      complete,
-    ],
-    emptySuccess: [
-      read,
-      failed,
-      retry,
-      { ...complete, rawOutput: { content: [null] } },
-    ],
-    redactedResult: [
-      read,
-      failed,
-      retry,
-      { ...complete, rawOutput: { ...complete.rawOutput, redacted: true } },
-    ],
-  }))
-    assert.ok(
-      collect(events).adverseResult || collect(events).terminalFailure,
-      name,
-    );
+  assert.equal(out.denied, false);
 });
 
 test("duplicate initial and nonterminal updates cannot reopen a call", () => {
-  const output = collect([read, read, done, read, done, chunk(report)]);
-  assert.equal(output.terminalFailure, undefined);
-  assert.equal(output.adverseResult, undefined);
-  assert.equal(output.text, report);
+  assert.equal(
+    collect([read, read, done, read, done, chunk(report)]).text,
+    report,
+  );
 });
 
-test("native text content can complete a later call without clearing an earlier failure", () => {
-  const output = collect([
-    ...attempts,
-    retry,
-    { ...complete, rawOutput: { content: complete.rawOutput.content } },
-  ]);
-  assert.equal(output.terminalFailure, undefined);
-  assert.match(output.adverseResult!, /execution failed/);
+test("tool updates and hooks preserve explicit permission denials", () => {
+  for (const update of [
+    { ...done, rawOutput: { denied: true } },
+    { ...done, _meta: { claudeCode: { nonExecutionKind: "user-rejected" } } },
+    {
+      ...done,
+      _meta: { claudeCode: { toolResponse: { permissionDenied: true } } },
+    },
+  ]) {
+    const output = collect([read, update, chunk(report)]);
+    assert.equal(output.denied, true);
+    assert.equal(output.text, report);
+  }
 });

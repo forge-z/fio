@@ -269,7 +269,7 @@ for (const response of [
   missingNotice + " Report any part of the task you could not complete.",
 ])
   test(
-    "cron retains healthy tools and reports missing credentials once for " +
+    "cron retains healthy tools and separates missing MCP access from its outcome for " +
       response,
     () =>
       withDir("fio-cron-mcp-", async (dir) => {
@@ -307,11 +307,23 @@ for (const response of [
           await h.relay.tick();
           await h.relay.tick();
           const [row] = scheduleHistory(h.store, scope, 1);
-          assert.equal(row.state, "failed");
-          assert.equal(row.result, null);
-          assert.match(row.error!, warning);
-          assert.equal(h.channel.sent.length, 1);
-          assert.match(h.channel.texts()[0], /failed/);
+          if (["reject", "incomplete", "check both"].includes(response)) {
+            assert.equal(row.state, "failed");
+            assert.equal(row.result, null);
+            assert.match(row.error!, warning);
+            assert.equal(h.channel.sent.length, 1);
+            assert.match(h.channel.texts()[0], /failed/);
+          } else if (response === "NOTHING") {
+            assert.equal(row.state, "silent");
+            assert.equal(row.result, null);
+            assert.equal(row.error, null);
+            assert.equal(h.channel.sent.length, 0);
+          } else {
+            assert.equal(row.state, "succeeded");
+            assert.equal(row.result, response);
+            assert.equal(row.error, null);
+            assert.equal(h.channel.sent.length, 1);
+          }
           if (response === "reject") {
             assert.equal(prompts(dir).length, 0);
             assert.equal(

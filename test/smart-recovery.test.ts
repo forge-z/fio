@@ -90,7 +90,10 @@ for (const reason of ["timeout", "shutdown"])
           readAgentLog(dir).some((l) => l.method === "session/new"),
           false,
         );
-        assert.equal(scheduleHistory(h.store, scope, 1)[0].state, "failed");
+        assert.equal(
+          scheduleHistory(h.store, scope, 1)[0].state,
+          reason === "shutdown" ? "uncertain" : "failed",
+        );
       } finally {
         setup.resolve([]);
         await h.close();

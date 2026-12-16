@@ -242,7 +242,7 @@ test("alerts, changes, errors, edits and manual runs break a routine sequence", 
     }
   }));
 
-test("unverified outcomes are sent and break the routine deduplication chain", () =>
+test("completed routine reports still deduplicate after intermediate tool failures", () =>
   withDir("notify-", async (dir) => {
     const f = await fixture(dir, T0);
     try {
@@ -264,10 +264,7 @@ test("unverified outcomes are sent and break the routine deduplication chain", (
       }
       f.answer(routine);
       await f.tick();
-      assert.deepEqual(
-        f.texts.map((text) => text.includes("report is unverified")),
-        [false, true, true, false],
-      );
+      assert.deepEqual(f.texts, ["Online"]);
       assert.deepEqual(
         f.store
           .all<{ state: string; routine: number }>(
@@ -276,9 +273,9 @@ test("unverified outcomes are sent and break the routine deduplication chain", (
           .map(({ state, routine }) => [state, routine]),
         [
           ["succeeded", 1],
-          ["unverified", 0],
-          ["unverified", 0],
-          ["succeeded", 1],
+          ["duplicate", 1],
+          ["duplicate", 1],
+          ["duplicate", 1],
         ],
       );
     } finally {
