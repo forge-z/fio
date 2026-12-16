@@ -122,7 +122,7 @@ test("first run, independent Claude profiles, hidden gateways, discard, root sav
     );
     assert.equal(two.channel.type, "whatsapp_agent");
     const before = readFileSync(file, "utf8");
-    await session(file, "2", "2", "1", "3", "1", "", "", ...apply);
+    await session(file, "2", "2", "1", "2", "1", "", "", ...apply);
     assert.equal(readFileSync(file, "utf8"), before);
     assert.match(
       output.join("\n"),
@@ -133,7 +133,7 @@ test("first run, independent Claude profiles, hidden gateways, discard, root sav
       "2",
       "2",
       "1",
-      "3",
+      "2",
       "1",
       "123:rotation",
       "73",
@@ -197,7 +197,7 @@ test("same editable form selects model and dependent thinking from fake ACP only
     await listening(t, file);
     await session(file, "2", "2", "1", "b", "b", "s");
     assert.deepEqual(readAgentLog(cwd), []);
-    await session(file, "2", "2", "1", "2", "", "2", "2", ...apply);
+    await session(file, "2", "2", "1", "1", "", "2", "2", ...apply);
     const [bot] = loadConfig(file).bots;
     assert.equal(bot.agent.model, "deep");
     assert.equal(bot.agent.effort, "high");
@@ -288,7 +288,7 @@ test("switches between named profiles without carrying provider overrides, refus
       "2",
       "2",
       "1",
-      "3",
+      "2",
       "1",
       "999:different",
       "b",
@@ -301,7 +301,7 @@ test("switches between named profiles without carrying provider overrides, refus
       /Use the same Telegram bot or create a new bot/,
     );
     // Remove account (two Claude accounts) refuses the bound one.
-    await session(file, "1", "3", "1", "s", "2", "2", "1", "2", "2", ...apply);
+    await session(file, "1", "3", "1", "s", "2", "2", "1", "1", "2", ...apply);
     const edited = loadConfig(file).bots[0];
     assert.notEqual(
       edited.agent.env.FIO_PROFILE,
@@ -354,7 +354,7 @@ test("a stale or locked config does not publish new credentials", async (t) =>
     mkdirSync(file + ".lock");
     // The failed apply keeps drafts at the root; the next prompt has no input.
     await assert.rejects(
-      session(file, "2", "2", "1", "3", "1", "123:rotation", "42", ...apply),
+      session(file, "2", "2", "1", "2", "1", "123:rotation", "42", ...apply),
       /Missing input for Choice/,
     );
     assert.match(
@@ -412,7 +412,7 @@ test("an implicit legacy bot name binds private MCP references to its effective 
       "2",
       "2",
       "1",
-      "4",
+      "3",
       "1",
       "fake-composio",
       "s",

@@ -811,7 +811,7 @@ test("fio setup configures the Executor CLI over a TTY with a synthetic CLI", as
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.stdin.end("2\n2\n1\n4\n3\nwork\ny\ns\ns\ns\ns\n");
+    child.stdin.end("2\n2\n1\n3\n3\nwork\ny\ns\ns\ns\ns\n");
     const status = await new Promise((r) => child.once("exit", r));
     assert.equal(status, 0, stderr + "\n" + stdout);
     const text = readFileSync(file, "utf8");

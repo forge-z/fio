@@ -759,7 +759,7 @@ fs.writeFileSync("started","")
         ["Choice: ", "2"],
         ["Choice: ", "2"],
         ["Bot number: ", "1"],
-        ["Choice: ", "2"],
+        ["Choice: ", "1"],
         ["Harness (Enter keeps current): ", ""],
       ],
     );

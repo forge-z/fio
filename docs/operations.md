@@ -21,7 +21,7 @@ Run `docker compose exec fio fio setup` in a terminal. For an existing bot, choo
 2. Review **Unsaved changes**. Press `s` at the root (**Save and restart**) to apply staged changes together and request one restart. With no changes there is no restart. [New accounts and sign-in](harness-switching.md#add-or-repair-a-login) take effect immediately, not at root save.
 3. Read the result. If only some sections were written, check **Already saved**, correct the problem and save again. If restart is unconfirmed, inspect the running service and logs before restarting manually.
 
-Bot names are permanent. To change gateways on a bot with history, create a new bot instead. Switch only one existing bot's harness per save, separately from changes to that bot's gateway or MCP credentials.
+Set the name in **New bot**. It is permanent and appears only in the editor title when you edit the bot. To change gateways on a bot with history, create a new bot instead. Switch only one existing bot's harness per save, separately from changes to that bot's gateway or MCP credentials.
 
 After setup, check `/status` again. Changing an environment variable requires recreating the container. For an image update, back up first, then use `docker compose up -d --build` with the same project and volume. Check the bot again after startup.
 
