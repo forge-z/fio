@@ -418,7 +418,11 @@ export class Relay {
       this.oauthRefresh = startMcpOauthRefresh(
         this.bot.mcpServers,
         dirname(this.store.file),
-        { shutdown: this.shutdown.signal, log: (line) => this.log.warn(line) },
+        {
+          botName: this.bot.name,
+          shutdown: this.shutdown.signal,
+          log: (line) => this.log.warn(line),
+        },
       );
   }
 
@@ -2537,6 +2541,7 @@ export class Relay {
       {
         signal,
         shutdown: this.shutdown.signal,
+        botName: this.bot.name,
         proxy: agent.mcpProxy,
         log: (line) => this.log.warn(line),
         onUnavailable: (index) => unavailable.push(index + 1),
@@ -3533,6 +3538,7 @@ export class Relay {
     if (cached && cached.key === key && now - cached.at < MCP_HEALTH_TTL_MS)
       return cached.result;
     const result = checkMcpServers(this.bot.mcpServers, {
+      botName: this.bot.name,
       env: this.options.env ?? process.env,
       dataDir: dirname(this.store.file),
       capabilities,

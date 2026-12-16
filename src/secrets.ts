@@ -3,6 +3,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -15,7 +16,7 @@ import {
 import { join } from "node:path";
 
 type Gateway = "telegram" | "whatsapp_agent";
-type McpKind = "composio" | "executor" | "oauth" | "custom";
+type McpKind = "composio" | "executor" | "oauth" | "custom" | "login";
 type Kind = Gateway | McpKind;
 
 function binding(bot: string, nonce: string) {
@@ -42,7 +43,7 @@ export function newRef(kind: Kind, bot?: string) {
 }
 
 const mcpRef =
-  /^FIO_SAVED_(COMPOSIO|EXECUTOR|OAUTH|CUSTOM)_([A-F0-9]{24})_([A-F0-9]{20})$/;
+  /^FIO_SAVED_(COMPOSIO|EXECUTOR|OAUTH|CUSTOM|LOGIN)_([A-F0-9]{24})_([A-F0-9]{20})$/;
 export function secretKind(name: string) {
   const match =
     mcpRef.exec(name) ??
@@ -74,17 +75,17 @@ function valid(value: string) {
     !/[\r\n\0]/.test(value)
   );
 }
-// Opaque references are never exported into process.env. An ordinary name
-// belongs to the legacy environment, a missing private reference fails closed.
-export function readSecret(dataDir: string, name: string) {
-  if (!secretKind(name)) return;
-  try {
+function readPrivate(path: string) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const fd = openSync(
-      join(directory(dataDir), name),
+      path,
       constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
     );
     try {
       const stat = fstatSync(fd);
+      // Rotation can replace a credential or release its reservation after open.
+      // Never consume the detached inode; validate the current path from scratch.
+      if (stat.nlink === 0) continue;
       if (
         !stat.isFile() ||
         stat.nlink !== 1 ||
@@ -93,24 +94,97 @@ export function readSecret(dataDir: string, name: string) {
         stat.size > limit
       )
         throw invalid();
-      const value = readFileSync(fd, "utf8");
-      if (!valid(value)) throw invalid();
-      return value;
+      return readFileSync(fd, "utf8");
     } finally {
       closeSync(fd);
     }
+  }
+  throw invalid();
+}
+// Opaque references are never exported into process.env. An ordinary name
+// belongs to the legacy environment, a missing private reference fails closed.
+export function readSecret(dataDir: string, name: string) {
+  if (!secretKind(name)) return;
+  try {
+    const value = readPrivate(join(directory(dataDir), name));
+    if (!valid(value)) throw invalid();
+    return value;
   } catch {
     throw invalid();
   }
 }
+
+function syncDirectory(dir: string) {
+  const fd = openSync(dir, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// An empty reservation can mean an active exchange OR a crashed owner.
+// Never reclaim one by age or PID. Only its creator may release it.
+export function refreshGuard(dataDir: string, name: string) {
+  function path(key: string) {
+    if (
+      !["login", "oauth"].includes(secretKind(name) ?? "") ||
+      !/^[a-f0-9]{64}$/.test(key)
+    )
+      throw invalid();
+    return join(directory(dataDir), "." + name + "." + key);
+  }
+  return {
+    state(key: string) {
+      const file = path(key);
+      try {
+        const value = readPrivate(file);
+        if (!value) return "pending";
+        if (value === "ambiguous" || value === "denied") return value;
+        throw invalid();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw invalid();
+      }
+    },
+    reserve(key: string) {
+      const file = path(key);
+      let fd: number;
+      try {
+        fd = openSync(file, "wx", 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
+        throw invalid();
+      }
+      try {
+        syncDirectory(directory(dataDir));
+      } catch {
+        closeSync(fd);
+        unlinkSync(file);
+        throw invalid();
+      }
+      return (failure?: "ambiguous" | "denied") => {
+        try {
+          if (failure) writeFileSync(fd, failure, { flush: true });
+          else unlinkSync(file);
+        } finally {
+          closeSync(fd);
+        }
+      };
+    },
+  };
+}
+
 function write(dataDir: string, name: string, value: string, refresh: boolean) {
   if (!secretKind(name) || !valid(value)) throw invalid();
   const dir = directory(dataDir, true);
   const path = join(dir, name);
   const tmp = join(dir, "." + randomBytes(16).toString("hex"));
   writeFileSync(tmp, value, { flag: "wx", mode: 0o600, flush: true });
-  if (refresh) renameSync(tmp, path);
-  else
+  if (refresh) {
+    renameSync(tmp, path);
+    // Persist the replacement before releasing the old generation.
+    syncDirectory(dir);
+  } else
     try {
       linkSync(tmp, path);
     } finally {
@@ -147,7 +221,10 @@ export function refreshSecret(
   previous: string,
   next: string,
 ) {
-  if (secretKind(name) !== "oauth" || readSecret(dataDir, name) !== previous)
+  if (
+    (secretKind(name) !== "oauth" && secretKind(name) !== "login") ||
+    readSecret(dataDir, name) !== previous
+  )
     throw invalid();
   write(dataDir, name, next, true);
 }
@@ -175,7 +252,7 @@ export function allowsHeader(
   if (!match || (bot !== undefined && binding(bot, match[2]) !== match[3]))
     return false;
   const kind = match[1].toLowerCase();
-  if (kind === "custom")
+  if (kind === "custom" || kind === "login")
     return header === undefined && !Object.keys(headersEnv).length;
   if (kind === "oauth" && Object.keys(headersEnv).length) return false;
   return kind === "composio"

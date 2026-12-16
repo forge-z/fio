@@ -6,6 +6,11 @@ import { warnPiHttpMcp } from "./harnesses.js";
 import { SECTION_END, sectionAction } from "./setup-menu.js";
 import { newRef, secretKind } from "./secrets.js";
 import {
+  beginCustomOauthLogin,
+  completeCustomOauthPaste,
+  ClientIdRequiredError,
+} from "./custom-oauth.js";
+import {
   beginMcpOauthLogin,
   completeOauthPaste,
   executorOauthUrl,
@@ -63,7 +68,10 @@ function managed(row: unknown) {
   }
   if (row.get("type") !== "http") return;
   const bearer = row.get("bearer_env");
-  if (typeof bearer === "string" && secretKind(bearer) === "custom")
+  if (
+    typeof bearer === "string" &&
+    (secretKind(bearer) === "custom" || secretKind(bearer) === "login")
+  )
     return { kind: "custom" as const, ref: bearer };
   const composio = row.get("url") === composioUrl;
   if (!composio && row.get("url") !== EXECUTOR_MCP_URL) return;
@@ -79,6 +87,8 @@ function pickItem<T>(items: readonly T[], input: string) {
 function serverLabel(row: unknown, info: ReturnType<typeof managed>) {
   const raw = isMap(row) ? row.get("name") : undefined;
   const name = typeof raw === "string" ? raw.trim() : "";
+  if (info?.kind === "custom" && secretKind(info.ref) === "login")
+    return `${name || "unnamed"} (custom, OAuth)`;
   if (!info || info.kind === "custom") return `${name || "unnamed"} (custom)`;
   const provider = providers.find((p) => p.kind === info.kind)!;
   return `${name || provider.name} (${provider.label})`;
@@ -118,6 +128,52 @@ async function signIn(io: Input, link: string, options: OauthOptions) {
       return JSON.stringify(
         await completeOauthPaste(credential, callback, options),
       );
+  } catch (error) {
+    if (!(error instanceof McpOauthError)) throw error;
+    console.log(error.message);
+  }
+}
+
+async function customSignIn(
+  io: Input,
+  resource: string,
+  bot: string,
+  name: string,
+  options: OauthOptions,
+) {
+  try {
+    const login = { ...options, resource, bot, name };
+    let result;
+    try {
+      result = await beginCustomOauthLogin(login);
+    } catch (error) {
+      if (!(error instanceof ClientIdRequiredError)) throw error;
+      console.log(error.message);
+      const clientId = (
+        await io.read("Public client ID (hidden): ", true, true)
+      ).trim();
+      if (!clientId || sectionAction(clientId) === "back") return;
+      result = await beginCustomOauthLogin({
+        ...login,
+        clientId,
+        expectedRedirectUri: error.redirectUri,
+        expectedIssuer: error.issuer,
+      });
+    }
+    const { url, credential } = result;
+    const callback = await io.read(
+      [
+        "Open this link to sign in. Check the server and permissions before you approve.",
+        url,
+        "Paste the final browser URL even if the page fails to load (hidden): ",
+      ].join("\n"),
+      true,
+      true,
+    );
+    if (!callback || sectionAction(callback) === "back") return;
+    return JSON.stringify(
+      await completeCustomOauthPaste(credential, callback, options),
+    );
   } catch (error) {
     if (!(error instanceof McpOauthError)) throw error;
     console.log(error.message);
@@ -428,38 +484,64 @@ export async function mcpMenu(
       console.log("That MCP URL is already configured.");
       continue;
     }
-    const optional =
-      kind === "custom" && (!existing?.info || existing.url !== url);
-    const hidden = kind !== "oauth";
-    const hints = hidden ? ["hidden"] : [];
-    if (optional) hints.push("Enter for no token");
-    else if (existing) hints.push("Enter to keep");
-    const suffix = hints.length ? ` (${hints.join(", ")})` : "";
-    const value = (
-      await io.read(
-        `${kind === "custom" ? "Bearer token" : label}${suffix}: `,
-        hidden,
+    let secret = "";
+    let credentialKind: typeof kind | "login" = kind;
+    if (kind === "custom") {
+      console.log(
+        "1 - No authentication\n2 - API key or Bearer token\n3 - Sign in with OAuth\nb - Back",
+      );
+      const method = await io.read(
+        existing?.url === url
+          ? "Authentication (Enter to keep): "
+          : "Authentication: ",
         false,
-        hidden ? undefined : { publicUrl: publicConnection },
-      )
-    ).trim();
-    if (value === "b" || (!value && !optional)) continue;
-    let secret = value;
-    if (kind === "oauth") {
-      const credential = await signIn(io, value, options);
-      if (!credential) continue;
-      secret = credential;
-    } else if (kind === "custom" && value) {
-      secret = JSON.stringify({ url, token: value });
+        true,
+        { choices: ["1", "2", "3", "b"] },
+      );
+      if (method === "2") {
+        const token = (
+          await io.read("API key or Bearer token (hidden): ", true, true)
+        ).trim();
+        if (!token || sectionAction(token) === "back") continue;
+        if (/[^!-~]/.test(token)) {
+          console.log("Invalid credential.");
+          continue;
+        }
+        secret = JSON.stringify({ url, token });
+      } else if (method === "3") {
+        const credential = await customSignIn(io, url, botName, name, options);
+        if (!credential) continue;
+        secret = credential;
+        credentialKind = "login";
+      } else if (method !== "1") continue;
+    } else {
+      const hidden = kind !== "oauth";
+      const hints = hidden ? ["hidden"] : [];
+      if (existing) hints.push("Enter to keep");
+      const suffix = hints.length ? ` (${hints.join(", ")})` : "";
+      const value = (
+        await io.read(
+          `${label}${suffix}: `,
+          hidden,
+          false,
+          hidden ? undefined : { publicUrl: publicConnection },
+        )
+      ).trim();
+      if (value === "b" || !value) continue;
+      if (kind === "oauth") {
+        const credential = await signIn(io, value, options);
+        if (!credential) continue;
+        secret = credential;
+      } else secret = value;
     }
     if (
-      (hidden && /[^!-~]/.test(value)) ||
+      (kind !== "custom" && kind !== "oauth" && /[^!-~]/.test(secret)) ||
       Buffer.byteLength(secret) > 128 * 1024
     ) {
       console.log("Invalid credential.");
       continue;
     }
-    const ref = secret ? newRef(kind, botName) : undefined;
+    const ref = secret ? newRef(credentialKind, botName) : undefined;
     if (existing) {
       const row = servers.items[existing.index] as YAMLMap;
       if (kind === "custom") row.set("url", url);

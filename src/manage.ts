@@ -296,6 +296,7 @@ export async function manage(file: string, area: string, argv: string[]) {
     if (!bot.mcpServers.length) console.log("No extra MCP servers.");
     // A real handshake (initialize, tools/list) per server. Never tools/call.
     const checked = await checkMcpServers(bot.mcpServers, {
+      botName: bot.name,
       env: process.env,
       dataDir: config.dataDir,
       cwd: bot.agent.cwd,

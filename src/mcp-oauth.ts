@@ -3,6 +3,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { request } from "node:https";
 import { isIP } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { refreshGuard } from "./secrets.js";
 import { LocalPageError, publicAddress, type LookupHost } from "./web/local.js";
 
 export const EXECUTOR_MCP_URL = "https://mcp.executor.sh/mcp";
@@ -18,6 +20,7 @@ export interface OauthDiagnostic {
 }
 export class McpOauthError extends Error {
   diagnostic?: OauthDiagnostic;
+  retryable = false;
   constructor(
     message?: string,
     readonly category = "invalid",
@@ -27,13 +30,13 @@ export class McpOauthError extends Error {
 }
 class TransportError extends McpOauthError {
   constructor(category: "timeout" | "network") {
-    super("Executor request failed. Try again.", category);
+    super("The sign-in request failed. Try again.", category);
   }
 }
 class HttpError extends McpOauthError {
   constructor(status: number) {
     super(
-      "Executor sign-in could not be verified.",
+      "Sign-in could not be verified.",
       [502, 503, 504].includes(status) ? "unavailable" : "denied",
     );
   }
@@ -46,9 +49,7 @@ export interface OauthOptions {
   now?: number;
   delay?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
-export interface McpOauthCredential {
-  type: "oauth";
-  executorUrl: string;
+interface OAuthGrant {
   resource: string;
   clientId: string;
   tokenEndpoint: string;
@@ -57,20 +58,31 @@ export interface McpOauthCredential {
   access?: string;
   refresh?: string;
   expires?: number;
+  grantBinding?: string;
+}
+export interface CustomOauthCredential extends OAuthGrant {
+  type: "custom-oauth";
+  bot: string;
+  name: string;
+  requireIssuer?: boolean;
+}
+export interface McpOauthCredential extends OAuthGrant {
+  type: "oauth";
+  executorUrl: string;
   connectionId?: string;
   organizationId?: string;
   mode?: string;
-  grantBinding?: string;
 }
+export type OauthCredential = McpOauthCredential | CustomOauthCredential;
 
 function check(
   condition: unknown,
-  message = "Executor sign-in could not be verified.",
+  message = "Sign-in could not be verified.",
   category?: string,
 ): asserts condition {
   if (!condition) throw new McpOauthError(message, category);
 }
-function text(value: unknown): value is string {
+export function text(value: unknown): value is string {
   return (
     typeof value === "string" && value.length > 0 && !/[\s\p{Cc}]/u.test(value)
   );
@@ -85,6 +97,10 @@ function https(value: unknown) {
     return;
   const url = new URL(value);
   if (!url.username && !url.password && !url.port) return url;
+}
+export function customHttps(value: unknown) {
+  if (typeof value === "string" && /^https:\/\/[^/?#@]+(?:[/?]|$)/i.test(value))
+    return https(value);
 }
 export function executorOauthUrl(value: unknown) {
   const url = https(value);
@@ -168,7 +184,7 @@ const pause = (
     );
   });
 const live = (cancel?: AbortSignal) =>
-  check(!cancel?.aborted, "Executor refresh stopped.", "cancelled");
+  check(!cancel?.aborted, "Token refresh stopped.", "cancelled");
 
 // Connect to the checked address, keeping the original host for TLS and Host.
 function pinned(url: URL, address: string, init: RequestInit) {
@@ -220,19 +236,24 @@ function pinned(url: URL, address: string, init: RequestInit) {
     req.end(init.body?.toString());
   });
 }
-async function send(
+export async function send(
   target: unknown,
   options: OauthOptions,
   body?: URLSearchParams | string,
-  bearer?: string,
-  exchange?: Progress,
+  {
+    bearer,
+    exchange,
+    probe,
+  }: { bearer?: string; exchange?: Progress; probe?: boolean } = {},
 ) {
   const signal = AbortSignal.timeout(15000);
   const { url, address } = await endpoint(target, options, signal);
   const init: RequestInit = {
     method: body ? "POST" : "GET",
     headers: {
-      accept: "application/json",
+      accept: probe
+        ? "application/json, text/event-stream"
+        : "application/json",
       ...(body
         ? {
             "content-type":
@@ -251,6 +272,7 @@ async function send(
   // committing this exchange to the drain and dispatching its POST.
   if (exchange) {
     live(exchange.cancel);
+    exchange.beforeDispatch?.();
     exchange.dispatched = true;
   }
   try {
@@ -268,9 +290,99 @@ async function send(
     throw new TransportError(signal.aborted ? "timeout" : "network");
   }
 }
-async function json(response: Response) {
+export async function json(response: Response) {
   if (!response.ok) throw new HttpError(response.status);
   return record(await response.json().catch(() => undefined));
+}
+// RFC 9700 mix-up defense when the server does not promise an iss parameter.
+export function customRedirectUri(issuer: string, requireIssuer?: boolean) {
+  if (requireIssuer) return MCP_OAUTH_REDIRECT_URI;
+  const hash = createHash("sha256").update(issuer).digest("hex");
+  return `${MCP_OAUTH_REDIRECT_URI}/${hash}`;
+}
+export function startPkce(
+  authorize: URL,
+  clientId: string,
+  resource: string,
+  scope?: string,
+  now = Date.now(),
+  redirectUri = MCP_OAUTH_REDIRECT_URI,
+) {
+  const verifier = randomBytes(32).toString("base64url");
+  const state = randomBytes(16).toString("base64url");
+  for (const [key, value] of Object.entries({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    code_challenge_method: "S256",
+    state,
+    resource,
+    ...(scope ? { scope } : {}),
+  }))
+    authorize.searchParams.set(key, value);
+  return { state, verifier, createdAt: now };
+}
+// Executor accepts separate public HTTPS endpoints advertised by its issuer.
+// Custom logins additionally bind both endpoints to the issuer's origin.
+export async function authorizationEndpoints(
+  as: Record<string, unknown>,
+  customOrigin: string | undefined,
+  options: OauthOptions,
+) {
+  if (customOrigin !== undefined)
+    check(
+      customHttps(as.authorization_endpoint)?.origin === customOrigin &&
+        customHttps(as.token_endpoint)?.origin === customOrigin,
+    );
+  const { url: authorize } = await endpoint(as.authorization_endpoint, options);
+  const { url: token } = await endpoint(as.token_endpoint, options);
+  if (customOrigin === undefined) return { authorize, token };
+  // Custom callbacks can only read the query. Reject conflicting modes
+  // and parameters that could override the current flow (e.g. request_uri).
+  let hasMode = false;
+  for (const [key, value] of authorize.searchParams) {
+    const name = key.toLowerCase();
+    if (name === "response_mode") {
+      check(!hasMode && value === "query");
+      hasMode = true;
+      continue;
+    }
+    check(
+      ![
+        "request",
+        "request_uri",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "code",
+        "code_verifier",
+        "resource",
+        "scope",
+        "redirect_uri",
+        "client_id",
+        "state",
+        "response_type",
+        "code_challenge",
+        "code_challenge_method",
+      ].includes(name),
+    );
+  }
+  return { authorize, token };
+}
+export function registrationRequest(
+  scope?: string,
+  redirectUri = MCP_OAUTH_REDIRECT_URI,
+) {
+  return JSON.stringify({
+    client_name: "Fio",
+    redirect_uris: [redirectUri],
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+    application_type: "native",
+    scope,
+  });
 }
 export async function beginMcpOauthLogin(
   options: OauthOptions & { resource: string },
@@ -325,38 +437,16 @@ export async function beginMcpOauthLogin(
         (Array.isArray(methods) && methods.includes(method)),
     );
   }
-  const { url: authorize } = await endpoint(as.authorization_endpoint, options);
-  const { url: token } = await endpoint(as.token_endpoint, options);
+  const { authorize, token } = await authorizationEndpoints(
+    as,
+    undefined,
+    options,
+  );
   const registration = await json(
-    await send(
-      as.registration_endpoint,
-      options,
-      JSON.stringify({
-        client_name: "Fio",
-        redirect_uris: [MCP_OAUTH_REDIRECT_URI],
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-        application_type: "native",
-        scope,
-      }),
-    ),
+    await send(as.registration_endpoint, options, registrationRequest(scope)),
   );
   const clientId = registration.client_id;
   check(text(clientId));
-  const verifier = randomBytes(32).toString("base64url");
-  const state = randomBytes(16).toString("base64url");
-  for (const [key, value] of Object.entries({
-    response_type: "code",
-    client_id: clientId,
-    redirect_uri: MCP_OAUTH_REDIRECT_URI,
-    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
-    code_challenge_method: "S256",
-    state,
-    resource,
-    scope,
-  }))
-    authorize.searchParams.set(key, value);
   const credential: McpOauthCredential = {
     type: "oauth",
     clientId,
@@ -364,7 +454,7 @@ export async function beginMcpOauthLogin(
     resource,
     issuer: issuer.href,
     tokenEndpoint: token.href,
-    pending: { state, verifier, createdAt: options.now ?? Date.now() },
+    pending: startPkce(authorize, clientId, resource, scope, options.now),
   };
   return { credential, url: authorize.href };
 }
@@ -417,18 +507,75 @@ export function sameExecutorGrant(
   );
 }
 
+// Keep the authorization server separate from the resource server. A
+// stored endpoint is untrusted on every read, including a timer refresh.
+function boundIssuer(c: CustomOauthCredential) {
+  const issuer = customHttps(c.issuer);
+  const token = customHttps(c.tokenEndpoint);
+  return !!issuer && !c.issuer.includes("?") && token?.origin === issuer.origin;
+}
+
+export function verifiedCustomOauth(
+  c: CustomOauthCredential | undefined,
+  bot: string | undefined,
+  name: string,
+  url: string,
+) {
+  return !!(
+    c &&
+    c.type === "custom-oauth" &&
+    bot &&
+    c.bot === bot &&
+    c.name === name &&
+    c.resource === url &&
+    customHttps(url) &&
+    !url.includes("?") &&
+    boundIssuer(c) &&
+    text(c.clientId) &&
+    text(c.refresh) &&
+    text(c.grantBinding) &&
+    !c.pending
+  );
+}
+
+export function oauthResource(c: OauthCredential) {
+  return c.type === "oauth" ? c.executorUrl : c.resource;
+}
+
+export function sameOauthGrant(
+  current: OauthCredential,
+  initial: OauthCredential,
+) {
+  if (initial.type === "oauth")
+    return current.type === "oauth" && sameExecutorGrant(current, initial);
+  return (
+    current.type === "custom-oauth" &&
+    verifiedCustomOauth(current, initial.bot, initial.name, initial.resource) &&
+    current.grantBinding === initial.grantBinding &&
+    current.clientId === initial.clientId &&
+    current.issuer === initial.issuer &&
+    current.tokenEndpoint === initial.tokenEndpoint
+  );
+}
+
 interface Progress {
   stage: OauthDiagnostic["stage"];
   rotated: boolean;
   cancel?: AbortSignal;
   dispatched?: boolean;
+  beforeDispatch?: () => void;
 }
-async function exchange(
-  c: McpOauthCredential,
+async function exchange<C extends OauthCredential>(
+  c: C,
   fields: Record<string, string>,
   options: OauthOptions,
   at: Progress = { stage: "token", rotated: false },
-): Promise<McpOauthCredential> {
+): Promise<C> {
+  if (c.type === "custom-oauth")
+    check(
+      boundIssuer(c) && customHttps(c.resource) && !c.resource.includes("?"),
+      "Invalid sign-in destination.",
+    );
   at.stage = "token";
   const form = new URLSearchParams({
     ...fields,
@@ -436,7 +583,7 @@ async function exchange(
     resource: c.resource,
   });
   const tokens = await json(
-    await send(c.tokenEndpoint, options, form, undefined, at),
+    await send(c.tokenEndpoint, options, form, { exchange: at }),
   );
   const access = tokens.access_token;
   const refresh = tokens.refresh_token ?? c.refresh;
@@ -451,17 +598,54 @@ async function exchange(
       text(refresh) &&
       Number.isSafeInteger(ttl * 1000) &&
       ttl > 0,
-    "Executor did not return usable access and refresh tokens.",
+    "The service did not return usable access and refresh tokens.",
   );
+  at.rotated = fields.grant_type === "refresh_token" && refresh !== c.refresh;
+  const next = {
+    ...c,
+    access,
+    refresh,
+    expires: (options.now ?? Date.now()) + ttl * 1000,
+    grantBinding: c.grantBinding ?? randomBytes(16).toString("hex"),
+  };
+  if (c.type === "oauth")
+    Object.assign(
+      next,
+      await executorIdentity(
+        c,
+        access,
+        options,
+        at,
+        fields.grant_type === "refresh_token",
+      ),
+    );
+  else
+    check(
+      /^[!-~]+$/.test(access) &&
+        (tokens.resource === undefined || tokens.resource === c.resource) &&
+        (tokens.iss === undefined || tokens.iss === c.issuer),
+      "The token does not match this sign-in.",
+      "mismatch",
+    );
+  delete next.pending;
+  return next;
+}
+
+async function executorIdentity(
+  c: McpOauthCredential,
+  access: string,
+  options: OauthOptions,
+  at: Progress,
+  refreshing: boolean,
+) {
   const who = new URL(c.executorUrl);
   who.pathname += "/whoami";
   at.stage = "whoami";
-  at.rotated = fields.grant_type === "refresh_token" && refresh !== c.refresh;
   // The issuer may already have consumed the old refresh token. Retry only
   // the read-only identity check, never the token exchange or the task.
   const verify = async () =>
-    json(await send(who.href, options, undefined, access));
-  const data = await (fields.grant_type === "refresh_token"
+    json(await send(who.href, options, undefined, { bearer: access }));
+  const data = await (refreshing
     ? // The retry delay may be the only thing keeping a draining relay alive.
       retry(verify, options, undefined, true)
     : verify());
@@ -485,35 +669,61 @@ async function exchange(
       "Executor grant changed. Sign in again.",
       "mismatch",
     );
-  const next = {
-    ...c,
-    access,
-    refresh,
-    expires: (options.now ?? Date.now()) + ttl * 1000,
-    connectionId,
-    organizationId,
-    mode,
-    grantBinding: c.grantBinding ?? randomBytes(16).toString("hex"),
-  };
-  delete next.pending;
-  return next;
+  return { connectionId, organizationId, mode };
 }
-export async function completeOauthPaste(
+
+export function completeOauthPaste(
   c: McpOauthCredential,
+  input: string,
+  options: OauthOptions = {},
+) {
+  return completePaste(c, input, options);
+}
+export async function completeCustomOauthPaste(
+  c: CustomOauthCredential,
+  input: string,
+  options: OauthOptions = {},
+) {
+  try {
+    return await completePaste(c, input, options);
+  } catch (error) {
+    if (error instanceof McpOauthError && error.category === "callback")
+      throw error;
+    throw new McpOauthError(
+      "Could not sign in. Check that the service allows public clients and refresh tokens.",
+    );
+  }
+}
+
+async function completePaste<C extends OauthCredential>(
+  c: C,
   input: string,
   options: OauthOptions = {},
 ) {
   const pending = c.pending;
   const age = (options.now ?? Date.now()) - (pending?.createdAt ?? 0);
+  const custom = c.type === "custom-oauth";
+  if (custom)
+    check(
+      input.length <= 64 * 1024,
+      "The callback URL is too long.",
+      "callback",
+    );
   const value = input.trim();
+  const redirectUri = custom
+    ? customRedirectUri(c.issuer, c.requireIssuer)
+    : MCP_OAUTH_REDIRECT_URI;
+  const category = custom ? "callback" : "invalid";
   check(
     pending &&
       age >= 0 &&
       age < 900000 &&
-      value.startsWith(MCP_OAUTH_REDIRECT_URI + "?") &&
+      value.startsWith(redirectUri + "?") &&
       !value.includes("#") &&
+      (!custom || !/[\s\p{Cc}]/u.test(value)) &&
       URL.canParse(value),
     "Paste the full redirect URL from the latest sign-in.",
+    category,
   );
   const query = new URL(value).searchParams;
   const code = query.get("code");
@@ -522,29 +732,35 @@ export async function completeOauthPaste(
   check(
     ["state", "code", "iss"].every((k) => query.getAll(k).length <= 1) &&
       text(code) &&
-      code.length <= 512 &&
+      (custom || code.length <= 512) &&
       !query.has("error") &&
       state.length === expected.length &&
       timingSafeEqual(expected, state) &&
-      (!query.has("iss") || https(query.get("iss"))?.href === c.issuer),
+      (custom
+        ? (!c.requireIssuer && !query.has("iss")) ||
+          query.get("iss") === c.issuer
+        : !query.has("iss") || https(query.get("iss"))?.href === c.issuer),
     "The callback does not match this sign-in.",
+    category,
   );
   return exchange(
     c,
     {
       grant_type: "authorization_code",
       code,
-      redirect_uri: MCP_OAUTH_REDIRECT_URI,
+      redirect_uri: redirectUri,
       code_verifier: pending.verifier,
     },
     options,
   );
 }
 
-type AccessInput = OauthOptions & {
+type RefreshGuard = ReturnType<typeof refreshGuard>;
+type AccessInput<C extends OauthCredential> = OauthOptions & {
+  guard?: RefreshGuard;
   resource: string;
-  read: () => McpOauthCredential | undefined;
-  write: (value: McpOauthCredential) => void | Promise<void>;
+  read: () => C | undefined;
+  write: (value: C) => void | Promise<void>;
   /** Refresh when the access token expires within this many ms. */
   refreshBefore?: number;
   /** Abandons a refresh that has not sent its token request yet. */
@@ -571,37 +787,45 @@ export async function drainMcpOauth(shutdown: AbortSignal) {
 const spent = new Set<string>();
 // Grants the issuer denied or changed: their access tokens are not used.
 const blocked = new Set<string>();
-const identity = (c: McpOauthCredential, resource: string) =>
+const identity = (c: OauthCredential, resource: string) =>
   createHash("sha256")
     .update(
       JSON.stringify([
         c.grantBinding,
         resource,
-        c.organizationId,
-        c.mode,
-        c.connectionId,
+        c.type,
+        c.clientId,
+        c.issuer,
+        c.tokenEndpoint,
+        ...(c.type === "oauth"
+          ? [c.organizationId, c.mode, c.connectionId]
+          : [c.bot, c.name]),
         c.refresh,
       ]),
     )
     .digest("hex");
-function allowedIdentity(current: McpOauthCredential) {
-  const key = identity(current, current.executorUrl);
-  check(!blocked.has(key), "Sign in to Executor again.", "denied");
+function allowedIdentity(current: OauthCredential) {
+  const key = identity(current, oauthResource(current));
+  check(!blocked.has(key), "Sign in again.", "denied");
   return key;
 }
 
 /** Final synchronous check on a freshly read, pinned credential. */
 export function currentMcpOauthAccess(
-  current: McpOauthCredential,
+  current: OauthCredential,
   now = Date.now(),
+  guard?: RefreshGuard,
 ) {
   const key = allowedIdentity(current);
+  const state = guard?.state(key);
+  check(state !== "denied", "Sign in again.", "denied");
+  check(state !== "pending", "OAuth refresh in progress.", "busy");
   check(
     !flights.has(key) &&
       text(current.access) &&
       Number.isFinite(current.expires) &&
       current.expires! > now,
-    "Executor grant changed.",
+    "OAuth grant changed.",
     "stale",
   );
   return current.access;
@@ -615,7 +839,7 @@ function failed(
   const result =
     error instanceof McpOauthError
       ? error
-      : new McpOauthError("Sign in to Executor again.");
+      : new McpOauthError("Sign in again.");
   result.diagnostic ??= {
     stage,
     category: result.category,
@@ -623,16 +847,83 @@ function failed(
   };
   return result;
 }
-async function refreshAccess(
-  input: AccessInput,
-  current: McpOauthCredential,
+// A contender may observe a crash instead of a slow owner. Bound the wait
+// without ever taking over an outstanding reservation.
+async function waitForRefresh(
+  guard: RefreshGuard,
+  key: string,
+  signal: AbortSignal | undefined,
+  mode: "read" | "refresh",
+) {
+  const deadline = performance.now() + 3000;
+  for (;;) {
+    live(signal);
+    if (mode === "refresh") {
+      const release = guard.reserve(key);
+      if (release) return release;
+    }
+    const state = guard.state(key);
+    if (mode === "read" && state !== "pending") return;
+    check(state !== "denied" && state !== "ambiguous", "Sign in again.", state);
+    check(performance.now() < deadline, "OAuth refresh in progress.", "busy");
+    await sleep(50, undefined, { signal }).catch(() => live(signal));
+  }
+}
+
+function sameGeneration(saved: OauthCredential, current: OauthCredential) {
+  return (
+    saved.refresh === current.refresh &&
+    saved.access === current.access &&
+    saved.expires === current.expires
+  );
+}
+
+async function refreshAccess<C extends OauthCredential>(
+  input: AccessInput<C>,
+  current: C,
   key: string,
   started: number,
   at: Progress,
 ) {
+  let release: ReturnType<RefreshGuard["reserve"]>;
+  let failure: "denied" | "ambiguous" | undefined;
+  function checkGeneration() {
+    const latest = input.read();
+    check(
+      latest &&
+        sameOauthGrant(latest, current) &&
+        sameGeneration(latest, current),
+      "OAuth grant changed.",
+      "stale",
+    );
+  }
   try {
     await retry(() => endpoint(input.resource, input), input, at.cancel);
     live(at.cancel);
+    if (input.guard) {
+      at.stage = "token";
+      release = await waitForRefresh(input.guard, key, at.cancel, "refresh");
+      live(at.cancel);
+      // A peer may have published a new generation while we resolved DNS or
+      // waited. Even a non-rotating provider can have issued fresh access.
+      const saved = input.read();
+      check(
+        saved && sameOauthGrant(saved, current),
+        "OAuth grant changed.",
+        "stale",
+      );
+      if (!sameGeneration(saved, current)) {
+        check(
+          text(saved.access) &&
+            Number.isFinite(saved.expires) &&
+            saved.expires! > (input.now ?? Date.now()),
+          "OAuth grant changed.",
+          "stale",
+        );
+        return saved.access;
+      }
+      at.beforeDispatch = checkGeneration;
+    }
     const next = await exchange(
       current,
       { grant_type: "refresh_token", refresh_token: current.refresh! },
@@ -640,46 +931,63 @@ async function refreshAccess(
       at,
     );
     at.stage = "persist";
-    const latest = input.read();
-    check(
-      latest &&
-        sameExecutorGrant(latest, current) &&
-        identity(latest, input.resource) === key,
-      "Sign in to Executor again.",
-      "stale",
-    );
+    checkGeneration();
     await input.write(next);
     spent.delete(key);
     return next.access!;
   } catch (error) {
     // A dispatched exchange is ambiguous and is never sent again.
-    if (at.stage === "token" ? at.dispatched : at.rotated) spent.add(key);
+    if (at.stage === "token" ? at.dispatched : at.rotated) {
+      spent.add(key);
+      failure = "ambiguous";
+    }
     if (
       error instanceof McpOauthError &&
       ["denied", "mismatch"].includes(error.category) &&
-      at.stage !== "dns"
-    )
+      at.dispatched
+    ) {
       blocked.add(key);
-    throw failed(at.stage, error, started);
+      failure = "denied";
+    }
+    const result = failed(at.stage, error, started);
+    result.retryable =
+      !failure &&
+      (result.category === "unreadable" ||
+        transient(error) ||
+        result.category === "busy" ||
+        result.category === "stale");
+    throw result;
+  } finally {
+    release?.(failure);
   }
 }
-export async function ensureMcpOauthAccess(
-  input: AccessInput,
+export async function ensureMcpOauthAccess<C extends OauthCredential>(
+  input: AccessInput<C>,
 ): Promise<string> {
   const started = performance.now();
   let stage: OauthDiagnostic["stage"] = "validate";
   try {
-    live(input.shutdown);
-    live(input.cancel);
+    const cancel =
+      input.shutdown && input.cancel
+        ? AbortSignal.any([input.shutdown, input.cancel])
+        : (input.shutdown ?? input.cancel);
+    live(cancel);
     const current = input.read();
     check(
       current &&
         text(current.grantBinding) &&
-        verifiedExecutorOauth(current, input.resource),
-      "Sign in to Executor again.",
+        (current.type === "custom-oauth"
+          ? verifiedCustomOauth(
+              current,
+              current.bot,
+              current.name,
+              input.resource,
+            )
+          : verifiedExecutorOauth(current, input.resource)),
+      "Sign in again.",
     );
     const key = allowedIdentity(current);
-    const usable = (c: McpOauthCredential) =>
+    const usable = (c: OauthCredential) =>
       text(c.access) &&
       Number.isFinite(c.expires) &&
       c.expires! > (input.now ?? Date.now()) + (input.refreshBefore ?? 30000);
@@ -689,7 +997,7 @@ export async function ensureMcpOauthAccess(
       try {
         return await flight.promise;
       } catch (error) {
-        // A stopped background refresh sent nothing; continue on this caller.
+        // A cancelled owner sent nothing. Continue on this caller.
         if (error instanceof McpOauthError && error.category === "cancelled")
           return ensureMcpOauthAccess(input);
         // A preventive exchange can fail while the old access is still valid.
@@ -709,43 +1017,41 @@ export async function ensureMcpOauthAccess(
       let refreshed = pending && (await join(pending));
       if (!refreshed) {
         stage = "dns";
-        await retry(
-          () => endpoint(input.resource, input),
-          input,
-          input.shutdown,
-        );
-        live(input.shutdown);
+        await retry(() => endpoint(input.resource, input), input, cancel);
+        live(cancel);
         const late = flights.get(key);
         if (late) refreshed = await join(late);
+        else if (input.guard)
+          await waitForRefresh(input.guard, key, cancel, "read");
       }
       // Even if the flight disappeared during DNS, it may have rotated or
       // blocked the grant. Only use access verified in this caller's store.
       stage = "validate";
       const latest = input.read();
       check(
-        latest && sameExecutorGrant(latest, current),
-        "Executor grant changed.",
+        latest && sameOauthGrant(latest, current),
+        "OAuth grant changed.",
         "stale",
       );
-      const access = currentMcpOauthAccess(latest, input.now);
+      const access = currentMcpOauthAccess(latest, input.now, input.guard);
       if (refreshed)
-        check(access === refreshed, "Executor grant changed.", "stale");
+        check(access === refreshed, "OAuth grant changed.", "stale");
       else if (fallback)
         check(
           latest.refresh === current.refresh &&
             access === current.access &&
             usable(latest),
-          "Executor grant changed.",
+          "OAuth grant changed.",
           "stale",
         );
       return access;
     }
     stage = "token";
-    check(!spent.has(key), "Sign in to Executor again.", "ambiguous");
+    check(!spent.has(key), "Sign in again.", "ambiguous");
     const progress: Progress = {
       stage: "dns",
       rotated: false,
-      cancel: input.shutdown ?? input.cancel,
+      cancel,
     };
     const flight: Flight = {
       progress,

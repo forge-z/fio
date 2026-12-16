@@ -210,10 +210,16 @@ test("short TTLs do not loop and only configured OAuth credentials refresh", (t)
     );
     await advance(0);
     assert.deepEqual(fake.posts, ["login.c.example"]);
-    await advance(24 * 60 * MIN);
+    await advance(29_999);
     assert.deepEqual(fake.posts, ["login.c.example"]);
-    assert.equal(stored(dir, unused).access, "access");
+    await advance(1);
+    assert.equal(stored(dir, used).access, "fresh-2");
+    await advance(30_000);
+    assert.equal(stored(dir, used).access, "fresh-3");
     refresh.stop();
+    await advance(24 * 60 * MIN);
+    assert.deepEqual(fake.posts, Array(3).fill("login.c.example"));
+    assert.equal(stored(dir, unused).access, "access");
   }));
 
 test("a failed background POST logs a sanitized diagnostic, is never replayed, and tasks fail closed", (t) =>
@@ -836,4 +842,133 @@ test("runtime skips a denied OAuth grant only, without replay or swallowing a co
     }
     assert.deepEqual(skipped, [0, 1]);
     assert.deepEqual(fake.posts, ["login.runtime.example"]);
+  }));
+
+test("background refresh recovers after exhausting safe DNS retries without spinning", (t) =>
+  withDir("fio-retry-", async (dir) => {
+    const { startMcpOauthRefresh } = await import("../src/agents/mcp.js");
+    const advance = clock(t);
+    const ref = newRef("oauth", "one");
+    saveSecrets(
+      dir,
+      new Map([[ref, JSON.stringify(credential("retry.example", 0))]]),
+    );
+    const fake = executor();
+    let lookups = 0;
+    const refresh = startMcpOauthRefresh([server(ref)], dir, {
+      ...fake.options,
+      async lookupHost() {
+        if (++lookups <= 2) throw new Error("offline");
+        return fake.options.lookupHost();
+      },
+    });
+    t.after(() => refresh.stop());
+    await advance(0);
+    await advance(29_999);
+    assert.equal(lookups, 2);
+    assert.deepEqual(fake.posts, []);
+    await advance(1);
+    assert.equal(stored(dir, ref).access, "fresh-1");
+    assert.deepEqual(fake.posts, ["login.retry.example"]);
+  }));
+
+test("refresh re-reads the saved generation after resource DNS before posting", () =>
+  withDir("fio-reread-", async (dir) => {
+    const ref = newRef("oauth", "one");
+    const old = credential("reread.example", 0);
+    saveSecrets(dir, new Map([[ref, JSON.stringify(old)]]));
+    const fake = executor();
+    const [spec] = await task(dir, ref, {
+      ...fake.options,
+      async lookupHost(host: string) {
+        if (host === "reread.example")
+          refreshSecret(
+            dir,
+            ref,
+            JSON.stringify(old),
+            JSON.stringify({
+              ...old,
+              access: "already-fresh",
+              refresh: "already-rotated",
+              expires: Date.now() + 60 * MIN,
+            }),
+          );
+        return fake.options.lookupHost();
+      },
+    });
+    assert.deepEqual(fake.posts, []);
+    assert.deepEqual((spec as { headers: unknown }).headers, [
+      { name: "Authorization", value: "Bearer already-fresh" },
+    ]);
+  }));
+
+test("cancelling an inline refresh before dispatch leaves its generation usable", () =>
+  withDir("fio-cancel-", async (dir) => {
+    const ref = newRef("oauth", "one");
+    saveSecrets(
+      dir,
+      new Map([[ref, JSON.stringify(credential("cancel.example", 0))]]),
+    );
+    const fake = executor();
+    const controller = new AbortController();
+    await assert.rejects(
+      task(dir, ref, {
+        ...fake.options,
+        signal: controller.signal,
+        async lookupHost(host: string) {
+          if (host === "login.cancel.example") controller.abort();
+          return fake.options.lookupHost();
+        },
+      }),
+      { name: "AbortError" },
+    );
+    await settle();
+    assert.deepEqual(fake.posts, []);
+    await task(dir, ref, fake.options);
+    assert.equal(stored(dir, ref).access, "fresh-1");
+    assert.equal(fake.posts.length, 1);
+  }));
+
+test("refresh cannot send a credential replaced during token endpoint DNS", () =>
+  withDir("fio-change-", async (dir) => {
+    const ref = newRef("oauth", "one");
+    const old = credential("change.example", 0);
+    saveSecrets(dir, new Map([[ref, JSON.stringify(old)]]));
+    const fake = executor();
+    await assert.rejects(
+      task(dir, ref, {
+        ...fake.options,
+        async lookupHost(host: string) {
+          if (host === "login.change.example")
+            refreshSecret(
+              dir,
+              ref,
+              JSON.stringify(old),
+              JSON.stringify({ ...old, grantBinding: "another" }),
+            );
+          return fake.options.lookupHost();
+        },
+      }),
+      /MCP credential/,
+    );
+    assert.deepEqual(fake.posts, []);
+  }));
+
+test("a lifetime just over the lead time cannot trigger rapid background exchanges", (t) =>
+  withDir("fio-floor-", async (dir) => {
+    const { startMcpOauthRefresh } = await import("../src/agents/mcp.js");
+    const advance = clock(t);
+    const ref = newRef("oauth", "one");
+    saveSecrets(
+      dir,
+      new Map([[ref, JSON.stringify(credential("floor.example", 0))]]),
+    );
+    const fake = executor(300.001);
+    const refresh = startMcpOauthRefresh([server(ref)], dir, fake.options);
+    t.after(() => refresh.stop());
+    await advance(0);
+    await advance(30_000);
+    assert.equal(fake.posts.length, 1);
+    await advance(120_001);
+    assert.equal(stored(dir, ref).access, "fresh-2");
   }));
