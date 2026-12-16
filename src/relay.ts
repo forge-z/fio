@@ -602,52 +602,26 @@ export class Relay {
         };
       const raw = output.text.trim();
       // Normalize only for failure detection. Never rewrite a substantive report.
-      function unframe(result: string) {
-        if (!notice) return result;
-        const framing = [notice, reportMissing];
-        while (result) {
-          const prefix = framing.find(
-            (part) =>
-              result.startsWith(part) &&
-              !result.slice(part.length, part.length + 1).trim(),
-          );
-          if (prefix) {
-            result = result.slice(prefix.length).trimStart();
-            continue;
-          }
-          const suffix = framing.find(
-            (part) =>
-              result.endsWith(part) &&
-              !result.slice(-part.length - 1, -part.length).trim(),
-          );
-          if (!suffix) break;
-          result = result.slice(0, -suffix.length).trimEnd();
-        }
-        return result;
-      }
-      const result = unframe(raw);
-      if (
-        result !== "NOTHING" &&
-        (result === unframe(text.trim()) || result === unframe(run.text.trim()))
-      )
+      // A final message cannot override incomplete or failed tool evidence.
+      if (!output.canBeSilent)
         return {
           ...metadata,
           error: withNotice(
-            "Agent repeated the task instead of providing a result.",
+            "Scheduled tool failed, was denied, returned a partial result or did not finish.",
           ),
         };
-      if (result === "NOTHING" && !output.canBeSilent)
+      if (notice) return { ...metadata, error: notice };
+      if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))
         return {
           ...metadata,
-          error: withNotice(
-            "Scheduled tool failed, was denied or did not finish.",
-          ),
+          error: "Agent repeated the task instead of providing a result.",
         };
-      if (notice && (!result || result === "NOTHING"))
-        return { ...metadata, error: notice };
       return {
         ...metadata,
-        result: notice && raw.startsWith(notice) ? raw : withNotice(raw),
+        result:
+          output.mayHaveExternalEffects && raw && raw !== "NOTHING"
+            ? "Agent report (external effects unverified)\n\n" + raw
+            : raw,
       };
     } catch (error) {
       if (controller.signal.aborted)

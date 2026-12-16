@@ -523,7 +523,7 @@ const app = acp
           toolCallId: `t${session.turns}`,
           title: "Reading files",
           kind: "read",
-          status: "in_progress",
+          status: "completed",
         },
       });
       const last = text.trim().split("\n").at(-1) ?? "";

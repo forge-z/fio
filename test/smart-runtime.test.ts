@@ -133,7 +133,9 @@ test("scheduled permission requests cannot escalate or open interactive approval
         { outcome: "cancelled" },
       );
       assert.equal(h.store.all("SELECT 1 FROM approvals").length, 0);
-      assert.deepEqual(h.channel.texts(), ["permission: selected reject"]);
+      assert.deepEqual(h.channel.texts(), [
+        "Agent task #1 failed. Check /crons history.",
+      ]);
     } finally {
       await h.close();
     }
