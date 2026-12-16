@@ -29,7 +29,10 @@ type Preset = {
 export const PRESETS: Record<string, Preset> = {
   codex: {
     label: "Codex",
-    packages: ["@openai/codex", "@agentclientprotocol/codex-acp"],
+    packages: [
+      "@openai/codex@0.178.0",
+      "@agentclientprotocol/codex-acp@2.16.1",
+    ],
     bin: "codex-acp",
     login: "codex login --device-auth",
     keys: ["OPENAI_API_KEY"],
@@ -37,8 +40,8 @@ export const PRESETS: Record<string, Preset> = {
   claude: {
     label: "Claude Code",
     packages: [
-      "@anthropic-ai/claude-code",
-      "@agentclientprotocol/claude-agent-acp",
+      "@anthropic-ai/claude-code@2.1.348",
+      "@agentclientprotocol/claude-agent-acp@0.118.1",
     ],
     bin: "claude-agent-acp",
     login: "claude auth login",
@@ -54,7 +57,7 @@ export const PRESETS: Record<string, Preset> = {
   },
   gemini: {
     label: "Gemini CLI",
-    packages: ["@google/gemini-cli"],
+    packages: ["@google/gemini-cli@0.74.0"],
     bin: "gemini",
     args: ["--acp"],
     login: "gemini",
@@ -65,7 +68,7 @@ export const PRESETS: Record<string, Preset> = {
   },
   opencode: {
     label: "OpenCode",
-    packages: ["opencode-ai"],
+    packages: ["opencode-ai@1.19.6"],
     bin: "opencode",
     args: ["acp"],
     login: "opencode auth login",
@@ -74,7 +77,7 @@ export const PRESETS: Record<string, Preset> = {
   },
   copilot: {
     label: "GitHub Copilot",
-    packages: ["@github/copilot"],
+    packages: ["@github/copilot@1.0.128"],
     bin: "copilot",
     args: ["--acp"],
     login: "copilot",
@@ -84,7 +87,7 @@ export const PRESETS: Record<string, Preset> = {
   },
   pi: {
     label: "Pi",
-    packages: ["pi-acp", "@earendil-works/pi-coding-agent"],
+    packages: ["pi-acp@0.0.36", "@earendil-works/pi-coding-agent@1.10.0"],
     bin: "pi-acp",
     login: "pi",
     legacyHint: " (use /login in the CLI and select a provider)",
@@ -96,12 +99,10 @@ export const PRESETS: Record<string, Preset> = {
     label: "Pi with MCP",
     packages: [
       fileURLToPath(new URL("../packages/fio-pi-acp", import.meta.url)),
-      "@openma/pi-acp@0.1.9",
-      "@earendil-works/pi-coding-agent@1.10.0",
     ],
     bin: "fio-pi-acp",
     cli: "pi",
-    npmFlags: ["--install-links", "--save-exact"],
+    npmFlags: ["--install-links"],
     login: "pi",
     legacyHint: " (use /login in the CLI and select a provider)",
     hint: "Use /login in the CLI and select a provider.",
@@ -276,6 +277,7 @@ export function harness(
         prefix,
         "--no-audit",
         "--no-fund",
+        "--save-exact",
         ...(preset.npmFlags ?? []),
         ...preset.packages,
       ],

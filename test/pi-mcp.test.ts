@@ -54,7 +54,7 @@ test("new Pi installs use Fio's adapter with a fixed Pi package outside the work
   assert.equal(harnessKey(legacy.agent, dir), "default:pi");
   assert.equal(
     PRESETS.pi!.packages.join(" "),
-    "pi-acp @earendil-works/pi-coding-agent",
+    "pi-acp@0.0.36 @earendil-works/pi-coding-agent@1.10.0",
   );
 });
 
@@ -79,9 +79,11 @@ bin="$3/node_modules/.bin"
   assert.deepEqual(args.slice(0, 3), ["install", "--prefix", h.prefix]);
   for (const flag of ["--install-links", "--save-exact"])
     assert.ok(args.includes(flag), flag);
-  assert.ok(args.includes("@openma/pi-acp@0.1.9"));
-  assert.ok(args.includes(PI + "@1.10.0"));
   const local = args.find((arg) => arg.endsWith("fio-pi-acp"))!;
+  assert.deepEqual(
+    args.slice(3).filter((arg) => !arg.startsWith("--")),
+    [local],
+  );
   assert.equal(
     JSON.parse(readFileSync(join(local, "package.json"), "utf8")).name,
     "fio-pi-acp",

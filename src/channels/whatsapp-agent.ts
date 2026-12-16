@@ -6,12 +6,14 @@ import {
   ATTACHMENT_URL_DEFAULTS,
   ChannelNotSent,
   ChannelOffline,
+  GatewayHealth,
   mediaBytes,
   sleep as defaultSleep,
   splitText,
   type AttachmentUrlPolicy,
   type Channel,
   type ChannelSendResult,
+  type GatewayReadiness,
   type InboundMessage,
   type Logger,
   type OutboundMedia,
@@ -193,6 +195,7 @@ export class WhatsAppAgentGateway implements Channel {
   readonly id = "whatsapp" as const;
   /** Set when the channel stopped for good (bad key, unsaved state). */
   stoppedReason?: string;
+  private readonly health = new GatewayHealth();
   private readonly api: AgentApi;
   private readonly budget: RateBudget;
   private readonly now: () => number;
@@ -250,23 +253,28 @@ export class WhatsAppAgentGateway implements Channel {
     );
   }
 
-  async start(onMessage: (message: InboundMessage) => Promise<void>) {
+  async start(
+    onMessage: (message: InboundMessage) => Promise<void>,
+    _workspace?: string,
+    onReadiness?: (state: GatewayReadiness) => void,
+  ) {
     this.onMessage = onMessage;
+    this.health.onChange = onReadiness;
+    this.health.set("degraded", "waiting for first successful poll");
     if (!this.options.token) {
       this.halt(
         `no API key. Set ${this.options.config.tokenEnv} to the key from WhatsApp > Settings > Agents > (your agent) > Chat info > API key, then restart.`,
+        "missing API key",
       );
       return;
     }
-    if (!this.loadState()) {
-      await this.stop();
-      throw new Error(this.stoppedReason);
-    }
+    if (!this.loadState()) return;
     if (this.options.autoPoll !== false) this.loop = this.run();
   }
 
   async stop() {
     this.closed = true;
+    if (!this.stoppedReason) this.health.set("stopped", "shutdown");
     this.abort.abort();
     this.release();
     await this.loop?.catch(() => {});
@@ -415,7 +423,7 @@ export class WhatsAppAgentGateway implements Channel {
     } catch {
       return "stop";
     }
-    if (this.closed) return "stop";
+    if (this.closed || this.stoppedReason) return "stop";
     let batch;
     try {
       batch = await this.api.getUpdates({
@@ -427,15 +435,18 @@ export class WhatsAppAgentGateway implements Channel {
         signal: this.abort.signal,
       });
     } catch (error) {
-      if (this.closed) return "stop";
+      if (this.closed || this.stoppedReason) return "stop";
       return this.pollFailure(error);
     }
+    if (this.closed || this.stoppedReason) return "stop";
     this.failures = 0;
     this.conflicts = 0;
     // Seen ids and the owner change only while handling messages: an
     // empty answer (204) has nothing to save.
-    if (!batch.messages.length && batch.nextOffset === this.state.offset)
+    if (!batch.messages.length && batch.nextOffset === this.state.offset) {
+      this.health.set("ready", "poll succeeded");
       return 0;
+    }
     let retry = false;
     for (const message of batch.messages) {
       const delivered = await this.handle(message);
@@ -451,9 +462,12 @@ export class WhatsAppAgentGateway implements Channel {
     } catch (error) {
       this.halt(
         `could not save ${this.stateFile()} (${(error as NodeJS.ErrnoException).code ?? "write failed"}). Stopped before acknowledging these updates, so none is lost. Fix the volume (space, permissions) and restart.`,
+        "cursor could not be saved",
       );
       return "stop";
     }
+    if (retry) this.health.set("degraded", "inbound delivery will retry");
+    else this.health.set("ready", "poll succeeded");
     return retry ? 2000 : 0;
   }
 
@@ -463,6 +477,8 @@ export class WhatsAppAgentGateway implements Channel {
       try {
         next = await this.pollOnce();
       } catch (error) {
+        if (this.closed || this.stoppedReason) break;
+        this.health.set("degraded", "poll loop error");
         this.log.error(
           `WhatsApp agent: poll loop error (${error instanceof Error ? error.message : "unknown"}).`,
         );
@@ -475,6 +491,7 @@ export class WhatsAppAgentGateway implements Channel {
 
   private pollFailure(error: unknown): number | "stop" {
     if (!(error instanceof AgentApiError)) {
+      this.health.set("degraded", "poll failed");
       this.failures += 1;
       return backoffMs(this.failures, 2000, 60_000);
     }
@@ -483,6 +500,7 @@ export class WhatsAppAgentGateway implements Channel {
       return "stop";
     }
     if (error.kind === "conflict") {
+      this.health.set("degraded", "poll conflict (HTTP 409)");
       this.conflicts += 1;
       const wait = backoffMs(this.conflicts, 30_000, 300_000);
       if (this.conflicts === 1 || this.conflicts % 10 === 0)
@@ -491,7 +509,11 @@ export class WhatsAppAgentGateway implements Channel {
         );
       return wait;
     }
-    if (error.kind === "rate-limited") return error.retryAfterMs ?? 10_000;
+    if (error.kind === "rate-limited") {
+      this.health.set("degraded", "poll rate limited (HTTP 429)");
+      return error.retryAfterMs ?? 10_000;
+    }
+    this.health.set("degraded", "poll failed");
     this.failures += 1;
     if (this.failures === 1 || this.failures % 20 === 0)
       this.log.warn(
@@ -820,13 +842,17 @@ export class WhatsAppAgentGateway implements Channel {
       error.kind === "forbidden"
         ? `the platform refused this agent (${error.message}). Only the agent's creator can use it. Check the key in ${this.options.config.tokenEnv}, then restart.`
         : `the API key was rejected (${error.message}). It is invalid or was rotated in WhatsApp, which invalidates the old key at once. Copy the current key from WhatsApp > Settings > Agents > (your agent) > Chat info > API key into ${this.options.config.tokenEnv}, then restart. Nothing is retried until then.`,
+      error.kind === "forbidden"
+        ? "platform refused agent"
+        : "API key rejected",
     );
   }
 
   /** Stops the channel for good (bad key, unsaved state) until a restart. */
-  private halt(reason: string) {
-    if (this.stoppedReason) return;
+  private halt(reason: string, readinessReason: string) {
+    if (this.closed || this.stoppedReason) return;
     this.stoppedReason = reason;
+    this.health.set("stopped", readinessReason);
     this.log.error(`WhatsApp agent: channel stopped: ${reason}`);
     this.abort.abort();
     if (!this.closed && !this.life)
@@ -869,6 +895,7 @@ export class WhatsAppAgentGateway implements Channel {
       if (code !== "ENOENT") {
         this.halt(
           `cannot read ${file} (${code ?? "error"}). Fix the volume and restart.`,
+          "cursor could not be read",
         );
         return false;
       }
@@ -880,6 +907,7 @@ export class WhatsAppAgentGateway implements Channel {
       if (!parsed) {
         this.halt(
           `${file} is not a valid cursor file. Move it aside to start over; updates older than the new start are then skipped.`,
+          "invalid cursor file",
         );
         return false;
       }
@@ -899,6 +927,7 @@ export class WhatsAppAgentGateway implements Channel {
     } catch (error) {
       this.halt(
         `could not save ${file} (${(error as NodeJS.ErrnoException).code ?? "write failed"}). Fix the volume and restart.`,
+        "cursor could not be saved",
       );
       return false;
     }

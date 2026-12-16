@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   ChannelNotSent,
   ChannelOffline,
+  type GatewayReadiness,
   type InboundMessage,
 } from "../src/channels/channel.js";
 import {
@@ -449,7 +450,16 @@ test("sendText splits at 4096, replies only with the first part, and maps errors
 test("a rejected bot token stops polling without crashing", async () => {
   await withDir("fio-tg-auth-", async (dir) => {
     const store = new Store(join(dir, "fio.sqlite"));
-    const tg = fakeTelegram(() => fail(401, "Unauthorized"));
+    const polls = [
+      ok([]),
+      fail(409, "Conflict"),
+      ok([]),
+      fail(401, "Unauthorized"),
+    ];
+    const tg = fakeTelegram(({ method }) =>
+      method === "getUpdates" ? polls.shift()! : ok([]),
+    );
+    const states: GatewayReadiness[] = [];
     const logs: string[] = [];
     const channel = new TelegramChannel({
       botName: "tg",
@@ -465,8 +475,25 @@ test("a rejected bot token stops polling without crashing", async () => {
       },
     });
     try {
-      await channel.start(async () => {});
+      await channel.start(
+        async () => {},
+        undefined,
+        (state) => states.push(state),
+      );
+      assert.equal(states.at(-1)?.status, "degraded");
+      assert.equal(await channel.pollOnce(), 0);
+      assert.equal(await channel.pollOnce(), 30_000);
+      assert.equal(states.at(-1)?.reason, "poll conflict (HTTP 409)");
+      assert.equal(await channel.pollOnce(), 0);
       assert.equal(await channel.pollOnce(), "stop");
+      assert.deepEqual(
+        states.map(({ status }) => status),
+        ["degraded", "ready", "degraded", "ready", "stopped"],
+      );
+      assert.equal(states.at(-1)?.reason, "token rejected");
+      assert.ok(
+        states.every(({ since }) => Number.isFinite(Date.parse(since))),
+      );
       assert.match(channel.stoppedReason ?? "", /token was rejected/);
       const calls = tg.calls.length;
       assert.equal(await channel.pollOnce(), "stop");

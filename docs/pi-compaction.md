@@ -13,6 +13,6 @@ After [building](../CONTRIBUTING.md), use a disposable directory outside the che
 ```sh
 export FIO_SMOKE_DIR=$(mktemp -d)
 mkdir -p "$FIO_SMOKE_DIR/home" "$FIO_SMOKE_DIR/tmp"
-npm install --prefix "$FIO_SMOKE_DIR/data/harnesses/pimcp" --install-links --ignore-scripts --no-audit --no-fund --no-save ./packages/fio-pi-acp @openma/pi-acp@0.1.9 @earendil-works/pi-coding-agent@1.10.0
+npm install --prefix "$FIO_SMOKE_DIR/data/harnesses/pimcp" --install-links --ignore-scripts --no-audit --no-fund --no-save ./packages/fio-pi-acp
 env -i PATH="$PATH" HOME="$FIO_SMOKE_DIR/home" TMPDIR="$FIO_SMOKE_DIR/tmp" FIO_SMOKE_DIR="$FIO_SMOKE_DIR" timeout 60 node --import tsx test/smoke/pi-compaction.ts
 ```

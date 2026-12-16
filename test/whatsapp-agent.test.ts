@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   ChannelNotSent,
   ChannelOffline,
+  type GatewayReadiness,
   type InboundMessage,
 } from "../src/channels/channel.js";
 import { parseConfig } from "../src/config.js";
@@ -315,14 +316,17 @@ test("a rejected inbound leaves the cursor and its seen entry uncommitted", asyn
   });
 });
 
-test("a malformed WhatsApp cursor rejects channel startup", async () => {
+test("a malformed WhatsApp cursor stops only the gateway", async () => {
   await withDir("fio-wa-invalid-", async (dir) => {
     await mkdir(join(dir, "whatsapp-agent"));
     await writeFile(join(dir, "whatsapp-agent", "state.json"), "{");
     const h = setup(dir, () => updates(0, []));
     const gateway = h.make();
     try {
-      await assert.rejects(gateway.start(h.receive), /cursor/i);
+      await gateway.start(h.receive);
+      assert.match(gateway.stoppedReason ?? "", /not a valid cursor/);
+      assert.equal(await gateway.pollOnce(), "stop");
+      assert.equal(gateway.live, true);
     } finally {
       await gateway.stop();
     }
@@ -840,6 +844,7 @@ test("an invalid or rotated key stops the channel with an actionable message", a
 
 test("a second poller (409) backs off with a clear log; a stranger is dropped", async () => {
   await withDir("fio-wa-agent-409-", async (dir) => {
+    const states: GatewayReadiness[] = [];
     let conflict = true;
     const h = setup(
       dir,
@@ -855,11 +860,17 @@ test("a second poller (409) backs off with a clear log; a stranger is dropped", 
       { allowedUsers: [USER] },
     );
     const gateway = h.make();
-    await gateway.start(h.receive);
+    await gateway.start(h.receive, undefined, (state) => states.push(state));
+    assert.equal(states.at(-1)?.reason, "waiting for first successful poll");
+    conflict = false;
+    assert.equal(await gateway.pollOnce(), 0);
+    assert.equal(states.at(-1)?.status, "ready");
+    conflict = true;
     const wait = await gateway.pollOnce();
     assert.equal(typeof wait, "number");
     assert.ok((wait as number) >= 30_000);
     assert.equal(gateway.stoppedReason, undefined);
+    assert.equal(states.at(-1)?.reason, "poll conflict (HTTP 409)");
     assert.ok(
       h.logs.some((line) =>
         /HTTP 409\). Only one poller may run per key/.test(line),
@@ -882,6 +893,10 @@ test("a second poller (409) backs off with a clear log; a stranger is dropped", 
       ChannelNotSent,
     );
     await gateway.stop();
+    assert.deepEqual(
+      states.map(({ status }) => status),
+      ["degraded", "ready", "degraded", "ready", "stopped"],
+    );
   });
 });
 

@@ -1,13 +1,26 @@
 #!/usr/bin/env node
 import { loadSoul } from "./soul.js";
 import { SchedulerBusy } from "./schedule/schedules.js";
-import { hash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { hash, randomUUID } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { prefixed, type Channel, type Logger } from "./channels/channel.js";
+import {
+  prefixed,
+  type Channel,
+  type GatewayReadiness,
+  type Logger,
+} from "./channels/channel.js";
 import { ConsoleChannel } from "./channels/console.js";
 import { localTranscriber } from "./files/transcribe.js";
 import { TelegramChannel } from "./channels/telegram.js";
@@ -17,7 +30,6 @@ import {
   configPath,
   inspectConfig,
   loadConfig,
-  parseConfig,
   type BotConfig,
   type FioConfig,
 } from "./config.js";
@@ -67,6 +79,37 @@ function token(bot: BotConfig, config: FioConfig) {
       process.env[bot.channel.tokenEnv]
     )?.trim() ?? ""
   );
+}
+
+type RunnableBot = { bot: BotConfig; credential: string };
+
+function availableBots(
+  config: ReturnType<typeof inspectConfig>,
+  requireToken: boolean,
+) {
+  const log = stamp();
+  // Keep the entire list for agentEnv's channel-token denylist.
+  return config.bots.flatMap((bot, index): RunnableBot[] => {
+    const errors = config.errors[index];
+    if (errors.length) log.error(`[${bot.name}] skipped: ${errors.join(", ")}`);
+    if (!bot.enabled || errors.length) return [];
+    let credential = "";
+    if (requireToken && bot.channel.type !== "console") {
+      try {
+        credential = token(bot, config);
+      } catch {
+        log.error(
+          `[${bot.name}] skipped: cannot read ${bot.channel.tokenEnv}. Check credential storage.`,
+        );
+        return [];
+      }
+      if (!credential) {
+        log.error(`[${bot.name}] skipped: ${bot.channel.tokenEnv} is not set.`);
+        return [];
+      }
+    }
+    return [{ bot, credential }];
+  });
 }
 
 function channelFor(
@@ -127,9 +170,23 @@ function sameBot(a: BotConfig, b: BotConfig, ignoreHarness = false) {
   );
 }
 
-export async function run(
+export function run(
   config: FioConfig,
   bots: BotConfig[],
+  file?: string,
+  listen = listenRestart,
+) {
+  return runPrepared(
+    config,
+    bots.map((bot) => ({ bot, credential: file ? token(bot, config) : "" })),
+    file,
+    listen,
+  );
+}
+
+async function runPrepared(
+  config: FioConfig,
+  bots: RunnableBot[],
   file?: string,
   listen = listenRestart,
 ) {
@@ -137,6 +194,35 @@ export async function run(
   const { startWeb } = await import("./web/server.js");
   const store = new Store(join(config.dataDir, "fio.sqlite"));
   let control: Awaited<ReturnType<typeof listenRestart>> | undefined;
+  const readiness = new Map<
+    string,
+    GatewayReadiness & { gateway: BotConfig["channel"]["type"] }
+  >();
+  function publishReadiness() {
+    if (!control) return;
+    const path = join(config.dataDir, "readiness.json");
+    const temp = `${path}.${randomUUID()}.tmp`;
+    try {
+      const snapshot = {
+        pid: process.pid,
+        gateways: Object.fromEntries(readiness),
+      };
+      writeFileSync(temp, JSON.stringify(snapshot, null, 2) + "\n", {
+        mode: 0o600,
+        flag: "wx",
+      });
+      renameSync(temp, path);
+    } catch {
+      stamp().warn(
+        "Could not write readiness.json. Check data directory permissions.",
+      );
+      try {
+        rmSync(temp, { force: true });
+      } catch {
+        // An unwritable volume must not interrupt gateway polling.
+      }
+    }
+  }
   let restarting: Promise<void> | undefined;
   let switching: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
@@ -182,19 +268,13 @@ export async function run(
   }
   async function prepare(
     config: FioConfig,
-    bots: BotConfig[],
+    bots: RunnableBot[],
     meta: { yamlDigest?: string; reservedPaths?: string[] } = {},
   ) {
-    const credentials = bots.map((bot) => (file ? token(bot, config) : ""));
-    if (
-      file &&
-      bots.some((bot, i) => bot.channel.type !== "console" && !credentials[i])
-    )
-      throw new Error("Missing channel token.");
     const web = bots.length
       ? await startWeb(config.dataDir, process.env)
       : undefined;
-    return { config, bots, credentials, web, ...meta };
+    return { config, bots, web, ...meta };
   }
   const relays: Relay[] = [];
   async function stop() {
@@ -205,11 +285,18 @@ export async function run(
   async function start({
     config,
     bots,
-    credentials,
     web,
   }: Awaited<ReturnType<typeof prepare>>) {
-    for (const [index, bot] of bots.entries()) {
+    readiness.clear();
+    for (const { bot, credential } of bots) {
       const log = prefixed(stamp(), `[${bot.name}]`);
+      const gateway = bot.channel.type;
+      const report = (state: GatewayReadiness) => {
+        if (!file || gateway === "console") return;
+        readiness.set(bot.name, { gateway, ...state });
+        log.info(`${gateway} readiness: ${state.status} (${state.reason}).`);
+        publishReadiness();
+      };
       let relay: Relay | undefined;
       try {
         checkWorkspaceInstructions(bot, log);
@@ -220,12 +307,13 @@ export async function run(
               // Ctrl-D: let running turns and deliveries finish, then exit.
               void relays[0]!.idle().then(() => shutdown(0));
             })
-          : channelFor(bot, config, store, log, credentials[index]!);
+          : channelFor(bot, config, store, log, credential);
         relay = new Relay({
           bot,
           channel,
           store,
           log,
+          onReadiness: report,
           allBots: config.bots,
           soul,
           webSocket: web?.path,
@@ -238,6 +326,11 @@ export async function run(
         log.info(`started (${channel.id} channel).`);
       } catch (error) {
         await relay?.stop().catch(() => undefined);
+        report({
+          status: "stopped",
+          reason: "gateway startup failed",
+          since: new Date().toISOString(),
+        });
         log.error(
           error instanceof SchedulerBusy
             ? "Startup failed. Telegram scheduler is busy. Check whether another fio run is already active."
@@ -245,6 +338,7 @@ export async function run(
         );
       }
     }
+    publishReadiness();
   }
   let active: Awaited<ReturnType<typeof prepare>>;
   try {
@@ -329,11 +423,11 @@ export async function run(
   }
   async function reload(path: string) {
     const yaml = readFileSync(path, "utf8");
-    const next = parseConfig(yaml, parseOpts(path));
-    const enabled = next.bots.filter((bot) => bot.enabled);
+    const next = inspectConfig(yaml, parseOpts(path));
     if (next.dataDir !== config.dataDir)
       throw new Error("Changed data directory.");
-    const candidate = await prepare(next, enabled, snapshot(path, next, yaml));
+    const runnable = availableBots(next, true);
+    const candidate = await prepare(next, runnable, snapshot(path, next, yaml));
     // Keep the old web listener and credentials until every replacement starts.
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -359,7 +453,7 @@ export async function run(
     }
     await stop();
     await start(candidate);
-    if (relays.length !== enabled.length) {
+    if (relays.length !== runnable.length) {
       await stop();
       candidate.web?.close();
       await start(active);
@@ -367,11 +461,14 @@ export async function run(
     }
     active.web?.close();
     active = candidate;
-    // Keep the control socket alive after the last bot is disabled or retired.
-    if (!enabled.length) {
-      control?.ref();
-      stamp().info("No enabled bots. Waiting for setup to reload.");
-    } else control?.unref();
+    if (!runnable.length) waitForSetup();
+    else control?.unref();
+  }
+  function waitForSetup() {
+    if (control) {
+      control.ref();
+      stamp().info("No runnable bots. Waiting for setup to reload.");
+    }
   }
   if (file) {
     try {
@@ -381,6 +478,7 @@ export async function run(
         applyRestart,
         applyTargetedSwitch,
       );
+      publishReadiness();
     } catch {
       stamp().warn(
         "Setup restart unavailable. Check data directory permissions, path length and other running instances.",
@@ -497,30 +595,13 @@ export async function main(argv: string[]) {
     baseDir: dirname(file),
     configFile: file,
   });
-  // Keep the entire list for agentEnv's channel-token denylist.
-  const available = config.bots.filter((bot, index) => {
-    const errors = config.errors[index];
-    if (errors.length)
-      stamp().error(`[${bot.name}] skipped: ${errors.join(", ")}`);
-    if (!bot.enabled || errors.length) return false;
-    if (
-      command === "run" &&
-      bot.channel.type !== "console" &&
-      !token(bot, config)
-    ) {
-      stamp().error(
-        `[${bot.name}] skipped: ${bot.channel.tokenEnv} is not set.`,
-      );
-      return false;
-    }
-    return true;
-  });
-  if (command === "run") return run(config, available, file);
+  const available = availableBots(config, command === "run");
+  if (command === "run") return runPrepared(config, available, file);
   const name = flag(rest, "--bot");
-  const bot = available.find((item) => item.name === name);
+  const bot = available.find(({ bot }) => bot.name === name)?.bot;
   if (!bot)
     throw new Error(
-      `--bot must name a bot in the config (${available.map((item) => item.name).join(", ")})`,
+      `--bot must name a bot in the config (${available.map(({ bot }) => bot.name).join(", ")})`,
     );
   if (command === "chat") return run(config, [bot]);
   if (bot.channel.type !== "whatsapp_agent")

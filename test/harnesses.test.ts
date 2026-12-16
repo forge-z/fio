@@ -4,6 +4,8 @@ import {
   mkdirSync,
   symlinkSync,
   mkdtempSync,
+  readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -11,7 +13,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { botDefaults } from "../src/config.js";
-import { harness } from "../src/harnesses.js";
+import { harness, PRESETS } from "../src/harnesses.js";
+
+test("npm presets use exact versions and Pi MCP relies only on its local manifest", () => {
+  const exactVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
+  for (const [id, preset] of Object.entries(PRESETS)) {
+    if (id === "agy" || id === "pimcp") continue;
+    assert.ok(preset.packages.length, id);
+    for (const pkg of preset.packages)
+      assert.match(pkg.slice(pkg.lastIndexOf("@") + 1), exactVersion, pkg);
+  }
+  const local = new URL("../packages/fio-pi-acp", import.meta.url);
+  assert.deepEqual(
+    PRESETS.pimcp!.packages.map((pkg) => realpathSync(pkg)),
+    [realpathSync(local)],
+  );
+  const { dependencies } = JSON.parse(
+    readFileSync(new URL("fio-pi-acp/package.json", local), "utf8"),
+  );
+  for (const name of ["@openma/pi-acp", "@earendil-works/pi-coding-agent"])
+    assert.match(dependencies[name], exactVersion, name);
+});
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "fio's data-"));
@@ -92,6 +114,7 @@ test("fake npm receives no bot, provider or reserved secrets and incomplete inst
     `#!/bin/sh
 [ -z "$TERM$USER$OPENAI_API_KEY$LANG$LOGNAME" ] || exit 1
 [ "$1 $2" = "install --prefix" ] || exit 2
+[ "$6" = "--save-exact" ] || exit 3
 bin="$3/node_modules/.bin"
 /bin/mkdir -p "$bin"
 : > "$bin/codex"
