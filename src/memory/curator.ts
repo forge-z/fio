@@ -66,6 +66,13 @@ CREATE TABLE IF NOT EXISTS memory_owners(
   revision INTEGER NOT NULL DEFAULT 0, night TEXT NOT NULL DEFAULT '',
   UNIQUE(bot,channel,chat_id,sender_id)
 );
+CREATE TABLE IF NOT EXISTS memory_cron_feedback(
+  owner INTEGER NOT NULL REFERENCES memory_owners(id),
+  schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+  run_id INTEGER NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  PRIMARY KEY(owner,schedule_id)
+);
 CREATE TABLE IF NOT EXISTS memory_inbox(
   id INTEGER PRIMARY KEY REFERENCES transcripts(id) ON DELETE CASCADE,
   owner INTEGER NOT NULL REFERENCES memory_owners(id)
@@ -888,6 +895,18 @@ export class Curator {
   forget(owner: number, query?: string) {
     const matches = query === undefined ? () => true : transcriptMatcher(query);
     let count = 0;
+    for (const row of this.store.all<{ schedule_id: number; text: string }>(
+      "SELECT schedule_id,text FROM memory_cron_feedback WHERE owner=?",
+      owner,
+    )) {
+      if (!matches(row.text)) continue;
+      this.store.run(
+        "DELETE FROM memory_cron_feedback WHERE owner=? AND schedule_id=?",
+        owner,
+        row.schedule_id,
+      );
+      count++;
+    }
     for (const fact of this.facts(owner)) {
       if (!matches(fact.text)) continue;
       this.store.run(
