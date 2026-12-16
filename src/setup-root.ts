@@ -1,7 +1,12 @@
 // Sectioned setup: sections stage drafts, and only root s applies them once.
 import { existsSync } from "node:fs";
-import { isMap, isSeq, parseDocument, type Document, type YAMLMap } from "yaml";
-import { inspectConfig, type BotConfig, type ParseOptions } from "./config.js";
+import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
+import {
+  inspectConfig,
+  parseConfigDocument,
+  type BotConfig,
+  type ParseOptions,
+} from "./config.js";
 import {
   harnessChanged,
   HarnessSwitchError,
@@ -41,7 +46,7 @@ export async function guidedSetup(
   options: ParseOptions & { env: NodeJS.ProcessEnv },
   before: Status,
 ) {
-  const parse = (text: string) => parseDocument(text, { logLevel: "error" });
+  const parse = parseConfigDocument;
   const originalDoc = parse(original ?? "bots: []");
   // The bots draft: a document, each row's saved index, and staged secrets.
   let doc = originalDoc.clone();
@@ -306,6 +311,7 @@ export async function guidedSetup(
           explicitChoices: !!explicit.get(from),
           bots: config.bots,
           dataDir: config.dataDir,
+          mcpPrivateHosts: config.mcpPrivateHosts,
           reservedPaths: config.reservedPaths,
           env: options.env,
         });

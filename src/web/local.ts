@@ -72,6 +72,17 @@ export async function publicAddress(
       "Local extraction requires a public HTTP or HTTPS URL on a standard port",
     );
   if (isIP(host)) return host;
+  return resolveAddress(host, lookupHost, signal, (answers) =>
+    answers.every(({ address }) => isPublic(address)),
+  );
+}
+
+async function resolveAddress(
+  host: string,
+  lookupHost: LookupHost,
+  signal: AbortSignal | undefined,
+  allowed: (answers: Awaited<ReturnType<LookupHost>>) => boolean,
+) {
   // dns.lookup cannot be cancelled. Stop waiting on abort and discard late answers.
   let abort: () => void = () => {};
   const cancelled = new Promise<never>((_, reject) => {
@@ -80,15 +91,53 @@ export async function publicAddress(
   });
   try {
     const addresses = await Promise.race([lookupHost(host), cancelled]);
-    if (
-      !addresses.length ||
-      addresses.some(({ address }) => !isPublic(address))
-    )
+    if (!addresses.length || !allowed(addresses))
       throw new LocalPageError("page does not resolve to a public IP address");
     return addresses[0].address;
   } finally {
     signal?.removeEventListener("abort", abort);
   }
+}
+
+const privateV4 = new BlockList();
+privateV4.addSubnet("10.0.0.0", 8);
+privateV4.addSubnet("172.16.0.0", 12);
+privateV4.addSubnet("192.168.0.0", 16);
+privateV4.addSubnet("100.64.0.0", 10);
+const privateV6 = new BlockList();
+privateV6.addSubnet("fc00::", 7, "ipv6");
+
+function isPrivateLan(address: string) {
+  const family = isIP(address);
+  return family === 4
+    ? privateV4.check(address)
+    : family === 6 &&
+        !address.includes("%") &&
+        privateV6.check(address, "ipv6");
+}
+
+export async function mcpNetworkAddress(
+  url: URL,
+  lookupHost: LookupHost = resolveHost,
+  signal?: AbortSignal,
+  privateHosts: readonly string[] = [],
+) {
+  signal?.throwIfAborted();
+  if (url.protocol !== "https:" || url.port || url.username || url.password)
+    throw new LocalPageError("MCP OAuth requires HTTPS on the standard port");
+  const host = url.hostname.toLowerCase();
+  if (!privateHosts.some((entry) => entry.toLowerCase() === host))
+    return publicAddress(url, lookupHost, signal);
+  if (isIP(host) || host.includes(":") || /(^|\.)localhost$/.test(host))
+    throw new LocalPageError("MCP OAuth requires a DNS hostname");
+  return resolveAddress(
+    host,
+    lookupHost,
+    signal,
+    (answers) =>
+      answers.every(({ address }) => isPublic(address)) ||
+      answers.every(({ address }) => isPrivateLan(address)),
+  );
 }
 
 export async function assertPublicNetworkUrl(

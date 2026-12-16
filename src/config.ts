@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isIP } from "node:net";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isolateProfileEnv } from "./profiles.js";
 import { verifiedExecutorOauth, verifiedCustomOauth } from "./mcp-oauth.js";
@@ -9,7 +10,7 @@ import {
   readSecret,
   secretKind,
 } from "./secrets.js";
-import { parse } from "yaml";
+import { isScalar, parseDocument } from "yaml";
 import { webVariables } from "./web/config.js";
 import { ATTACHMENT_URL_DEFAULTS } from "./channels/channel.js";
 import {
@@ -117,6 +118,7 @@ export interface BotConfig {
 export interface FioConfig {
   dataDir: string;
   bots: BotConfig[];
+  mcpPrivateHosts: string[];
 }
 
 export function botDefaults(name: string, dataDir: string): BotConfig {
@@ -618,6 +620,54 @@ function tokenConflict(
   );
 }
 
+export function parseConfigDocument(text: string) {
+  const doc = parseDocument(text, { logLevel: "error" });
+  if (doc.has("mcp_private_hosts"))
+    doc.schema.toStringOptions = { lineWidth: 0 };
+  return doc;
+}
+
+function privateMcpHosts(
+  doc: ReturnType<typeof parseDocument>,
+  text: string,
+  problems: Problems,
+) {
+  const node = doc.get("mcp_private_hosts", true);
+  if (
+    node === undefined ||
+    (isScalar(node) && node.value === null && node.source === "" && !node.tag)
+  )
+    return [];
+  if (
+    !isScalar(node) ||
+    typeof node.value !== "string" ||
+    /[\r\n]/.test(node.value) ||
+    (node.range && /[\r\n]/.test(text.slice(node.range[0], node.range[1])))
+  ) {
+    problems.push("mcp_private_hosts must be a single-line string");
+    return [];
+  }
+  if (!node.value.trim()) return [];
+  const hosts = node.value.split(",").map((host) => host.trim().toLowerCase());
+  const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  if (
+    hosts.some(
+      (host) =>
+        host.length > 253 ||
+        !host.includes(".") ||
+        !host.split(".").every((part) => label.test(part)) ||
+        !URL.canParse("https://" + host) ||
+        isIP(new URL("https://" + host).hostname),
+    )
+  ) {
+    problems.push(
+      "mcp_private_hosts must list exact DNS hostnames with a dot, separated by commas (no wildcards, IPs, ports, schemes or paths)",
+    );
+    return [];
+  }
+  return [...new Set(hosts)];
+}
+
 /** Keep invalid rows in place so their channel keys stay blocked and YAML indices remain stable. */
 export function inspectConfig(
   text: string,
@@ -626,8 +676,13 @@ export function inspectConfig(
   const problems: Problems = [];
   if (options.editing) problems.preserveUnknown = true;
   let raw: unknown;
+  const doc = parseConfigDocument(text);
+  if (doc.errors.length)
+    throw new Error("Invalid config: could not parse YAML");
+  const mcpPrivateHosts = privateMcpHosts(doc, text, problems);
+  if (problems.length) throw invalidConfig(problems);
   try {
-    raw = parse(text, { logLevel: "error" });
+    raw = doc.toJS();
   } catch {
     throw new Error("Invalid config: could not parse YAML");
   }
@@ -638,7 +693,7 @@ export function inspectConfig(
   checkKeys(
     raw,
     "config",
-    ["bots", "retired_bots", "reserved_token_envs"],
+    ["bots", "retired_bots", "reserved_token_envs", "mcp_private_hosts"],
     problems,
   );
   const reservedTokenEnvs = strings(
@@ -1125,6 +1180,7 @@ export function inspectConfig(
   return {
     dataDir,
     bots,
+    mcpPrivateHosts,
     errors,
     reservedPaths,
     configFile,
@@ -1141,10 +1197,13 @@ function invalidConfig(problems: string[]) {
 }
 
 export function parseConfig(text: string, options: ParseOptions): FioConfig {
-  const { dataDir, bots, errors } = inspectConfig(text, options);
+  const { dataDir, bots, errors, mcpPrivateHosts } = inspectConfig(
+    text,
+    options,
+  );
   const problems = errors.flat();
   if (problems.length) throw invalidConfig(problems);
-  return { dataDir, bots };
+  return { dataDir, bots, mcpPrivateHosts };
 }
 
 /** `--config <path>`, then FIO_CONFIG, then ./fio.yaml. */

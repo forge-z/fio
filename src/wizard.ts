@@ -549,7 +549,13 @@ ${SECTION_END}`);
     } else if (key === gatewayKey)
       await gateway(io, doc, bot, pending, status.dataDir, gatewayGuard);
     else if (key === mcpKey)
-      await mcpMenu(io, bot, pending, { dataDir: status.dataDir }, name());
+      await mcpMenu(
+        io,
+        bot,
+        pending,
+        { dataDir: status.dataDir, privateHosts: status.mcpPrivateHosts },
+        name(),
+      );
     else if (action === "save") {
       if (
         !name() ||
