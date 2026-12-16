@@ -107,7 +107,7 @@ export async function deliverFile(
       .digest("hex");
   } catch {
     throw new FileDeliveryError(
-      "Cannot read this file from the current workspace.",
+      `Cannot send this file. Save the requested output in this conversation’s directory ${JSON.stringify(scope)} and use a path relative to it, not the working directory. Use a non-empty, non-sensitive regular file up to 50 MiB, not a link.`,
     );
   }
 
