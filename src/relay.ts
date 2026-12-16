@@ -627,6 +627,7 @@ export class Relay {
         "",
         run.text,
       ].join("\n");
+      output.setAdapter(agent.info);
       const response = await agent.prompt(
         sessionId,
         [{ type: "text", text }],
@@ -648,12 +649,12 @@ export class Relay {
       const raw = routine ? report : final;
       // Normalize only for failure detection. Never rewrite a substantive report.
       // A final message cannot override incomplete or failed tool evidence.
-      if (!output.canBeSilent)
+      const toolDiagnostic = output.diagnostic;
+      if (toolDiagnostic)
         return {
           ...metadata,
-          error: withNotice(
-            "Scheduled tool failed, was denied, returned a partial result or did not finish.",
-          ),
+          error: withNotice(toolDiagnostic),
+          toolDiagnostic,
         };
       if (notice) return { ...metadata, error: notice };
       if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))

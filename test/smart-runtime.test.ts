@@ -134,7 +134,7 @@ test("scheduled permission requests cannot escalate or open interactive approval
       );
       assert.equal(h.store.all("SELECT 1 FROM approvals").length, 0);
       assert.deepEqual(h.channel.texts(), [
-        "Agent task #1 failed. Check /crons history.",
+        "Agent task #1 failed. Scheduled tool: permission denied. Check /crons history.",
       ]);
     } finally {
       await h.close();

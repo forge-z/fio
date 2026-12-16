@@ -920,6 +920,14 @@ const done = {
   toolCallId: "t1",
   status: "completed",
 };
+const reasons: Record<string, string> = {
+  denied: "permission denied",
+  "tool error payload": "result rejected",
+  "parallel failure": "execution failed",
+  "useful failure": "execution failed",
+  "failed tool": "execution failed",
+  "incomplete tool": "execution unfinished",
+};
 const printUpdates = [
   chunk(narration),
   tool,
@@ -1022,7 +1030,9 @@ for (const [name, updates, expected] of [
           expected === null
             ? []
             : expected === false
-              ? ["Agent task #1 failed. Check /crons history."]
+              ? [
+                  `Agent task #1 failed. ${reasons[name] ? `Scheduled tool: ${reasons[name]}. ` : ""}Check /crons history.`,
+                ]
               : [expected],
         );
         assert.equal(

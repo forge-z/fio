@@ -426,6 +426,7 @@ export function finishAgentRun(
     result?: string;
     routine?: boolean;
     error?: string;
+    toolDiagnostic?: string;
     usage?: object;
     sessionId?: string;
   },
@@ -486,7 +487,7 @@ export function finishAgentRun(
     if (!finished.changes) return false;
     if (!duplicate && state !== "silent") {
       const text = error
-        ? `Agent task #${run.schedule_id} failed. Check /crons history.`
+        ? `Agent task #${run.schedule_id} failed. ${outcome.toolDiagnostic ? outcome.toolDiagnostic + " " : ""}Check /crons history.`
         : result;
       const delivery = store.enqueue(
         bot,

@@ -1,3 +1,4 @@
+import { ScheduledOutput } from "../src/schedule/agent-output.js";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -24,9 +25,61 @@ const chunk = (text: string, messageId?: string) => ({
   sessionUpdate: "agent_message_chunk",
   content: { type: "text", text },
 });
-const failure = "Agent task #1 failed. Check /crons history.";
+const read = {
+  ...call,
+  name: "read",
+  kind: "read",
+  title: "PRIVATE",
+  rawInput: { path: "/tmp/PRIVATE", limit: 2 },
+  locations: [{ path: "/tmp/PRIVATE" }],
+};
+const attempts = [
+  chunk("progress"),
+  { ...read, status: "pending", rawInput: {} },
+  { ...read, sessionUpdate: "tool_call_update", name: undefined },
+  {
+    ...done,
+    status: "failed",
+    rawOutput: { content: [{ type: "text", text: "PRIVATE" }] },
+  },
+  chunk("checking"),
+];
+const retry = { ...read, toolCallId: "b" };
+const complete = {
+  ...done,
+  toolCallId: "b",
+  rawOutput: {
+    structuredContent: "PRIVATE",
+    content: [{ type: "text", text: "PRIVATE" }],
+  },
+};
+const diagnostics: Record<string, string> = {
+  failed: "execution failed",
+  denied: "permission denied",
+  unfinished: "execution unfinished",
+  "late completion after failure": "execution failed",
+  "parallel unfinished": "execution unfinished",
+  "MCP error": "result rejected",
+  mixed: "execution failed",
+  "MCP partial": "partial result",
+  "MCP negative result": "result rejected",
+};
 
 for (const [name, updates, final = true] of [
+  ["read retry", [...attempts, retry, complete]],
+  [
+    "read retry silent",
+    [...attempts, retry, complete, chunk("NOTHING")],
+    false,
+  ],
+  [
+    "other read",
+    [
+      ...attempts,
+      { ...retry, rawInput: { path: "/tmp/PRIVATE", limit: 3 } },
+      complete,
+    ],
+  ],
   ["failed", [call, { ...done, status: "failed" }]],
   ["denied", []],
   ["unfinished", [call]],
@@ -138,6 +191,7 @@ for (const [name, updates, final = true] of [
               }
             : {},
           {
+            FAKE_AGENT_INFO: "openma-pi-acp@0.1.9",
             FAKE_PROBE_PERMISSION: name === "denied" ? "1" : "",
             FAKE_UPDATES: JSON.stringify([
               ...updates,
@@ -173,7 +227,12 @@ for (const [name, updates, final = true] of [
           result: string | null;
           error: string | null;
         }>("SELECT state,result,error FROM agent_runs")!;
-        if (name === "completed") {
+        if (name === "read retry" || name === "read retry silent") {
+          const silent = name === "read retry silent";
+          assert.equal(run.state, silent ? "silent" : "succeeded");
+          assert.equal(run.result, silent ? null : report);
+          assert.deepEqual(texts, silent ? [] : [report]);
+        } else if (name === "completed") {
           assert.equal(run.state, "succeeded");
           assert.match(run.result!, /agent report.*unverified/i);
           assert.equal(
@@ -185,7 +244,18 @@ for (const [name, updates, final = true] of [
           assert.equal(run.state, "failed");
           assert.equal(run.result, null);
           assert.ok(run.error);
-          assert.deepEqual(texts, [failure]);
+          if (name === "other read") {
+            assert.equal(run.error, "Scheduled read tool: execution failed.");
+            assert.deepEqual(texts, [
+              "Agent task #1 failed. Scheduled read tool: execution failed. Check /crons history.",
+            ]);
+          } else {
+            const reason = diagnostics[name];
+            if (reason) assert.equal(run.error, `Scheduled tool: ${reason}.`);
+            assert.deepEqual(texts, [
+              `Agent task #1 failed. ${reason ? `Scheduled tool: ${reason}. ` : ""}Check /crons history.`,
+            ]);
+          }
         }
         assert.deepEqual(
           reopened
@@ -201,3 +271,104 @@ for (const [name, updates, final = true] of [
       }
     }),
   );
+
+function collect(events: object[], version = "0.1.9") {
+  const output = new ScheduledOutput();
+  output.setAdapter({ name: "openma-pi-acp", version });
+  for (const event of events)
+    output.accept(event as Parameters<ScheduledOutput["accept"]>[0]);
+  return output;
+}
+test("terminal failed allows collecting a final but not delivering it", () => {
+  const out = collect([read, { ...done, status: "failed" }, chunk(report)]);
+  assert.equal(out.text, report);
+  assert.equal(out.canBeSilent, false);
+});
+test("native evidence must be complete, later and unambiguous", () => {
+  const failed = { ...done, status: "failed" };
+  for (const [name, events] of Object.entries({
+    missing: [{ ...read, rawInput: undefined }, failed, retry, complete],
+    missingIdentity: [{ ...read, name: undefined }, failed, retry, complete],
+    masked: [read, retry].flatMap((c, i) => [
+      {
+        ...c,
+        rawInput: { path: "[REDACTED]" },
+        locations: [{ path: "/tmp/[REDACTED]" }],
+      },
+      i ? complete : failed,
+    ]),
+    wrongScope: [
+      read,
+      failed,
+      { ...retry, _meta: { pi: { parentToolCallId: "x" } } },
+      complete,
+    ],
+    differentLocation: [
+      read,
+      failed,
+      { ...retry, locations: [{ path: "/other" }] },
+      complete,
+    ],
+    parallel: [read, retry, failed, complete],
+    reused: [read, failed, read, done, retry, complete],
+    denied: [read, { ...failed, rawOutput: { denied: true } }, retry, complete],
+    partial: [
+      read,
+      failed,
+      retry,
+      {
+        ...complete,
+        rawOutput: {
+          ...complete.rawOutput,
+          details: { truncation: { truncated: true } },
+        },
+      },
+    ],
+    pending: [read, failed, retry, complete, { ...call, toolCallId: "c" }],
+    write: [{ ...read, kind: "edit" }, failed, retry, complete],
+    otherFailure: [
+      read,
+      failed,
+      retry,
+      complete,
+      { ...call, toolCallId: "c" },
+      { ...failed, toolCallId: "c" },
+    ],
+    unknownInput: [
+      read,
+      failed,
+      { ...retry, rawInput: { ...read.rawInput, scope: "other" } },
+      complete,
+    ],
+    emptySuccess: [
+      read,
+      failed,
+      retry,
+      { ...complete, rawOutput: { content: [null] } },
+    ],
+    redactedResult: [
+      read,
+      failed,
+      retry,
+      { ...complete, rawOutput: { ...complete.rawOutput, redacted: true } },
+    ],
+  }))
+    assert.equal(collect(events).canBeSilent, false, name);
+  assert.equal(
+    collect([read, failed, retry, complete], "unknown").canBeSilent,
+    false,
+  );
+});
+
+test("duplicate initial IDs cannot share one completion", () => {
+  assert.equal(collect([read, read, done]).canBeSilent, false);
+});
+
+test("native text content can complete a retry without optional structuredContent", () => {
+  const output = collect([
+    ...attempts,
+    retry,
+    { ...complete, rawOutput: { content: complete.rawOutput.content } },
+  ]);
+  assert.equal(output.canBeSilent, true);
+});
