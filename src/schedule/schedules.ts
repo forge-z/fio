@@ -427,6 +427,7 @@ export function finishAgentRun(
     routine?: boolean;
     error?: string;
     toolDiagnostic?: string;
+    hasPrivateReport?: boolean;
     usage?: object;
     sessionId?: string;
   },
@@ -487,7 +488,9 @@ export function finishAgentRun(
     if (!finished.changes) return false;
     if (!duplicate && state !== "silent") {
       const text = error
-        ? `Agent task #${run.schedule_id} failed. ${outcome.toolDiagnostic ? outcome.toolDiagnostic + " " : ""}Check /crons history.`
+        ? outcome.hasPrivateReport
+          ? `⚠️ Agent task #${run.schedule_id} FAILED. ${outcome.toolDiagnostic} Unverified agent report: /crons → Recent runs (up to 15 min).`
+          : `Agent task #${run.schedule_id} failed. ${outcome.toolDiagnostic ? outcome.toolDiagnostic + " " : ""}Check /crons history.`
         : result;
       const delivery = store.enqueue(
         bot,
@@ -535,6 +538,7 @@ interface DeliveryHistory {
   updated_at: number;
 }
 interface AgentHistory extends DeliveryHistory {
+  run_id: number;
   delivery: string | null;
   schedule_id: number;
   trigger: "manual" | "scheduled";
@@ -547,7 +551,7 @@ interface AgentHistory extends DeliveryHistory {
 
 export function recentAgentHistory(store: Store, scope: Scope, id?: number) {
   return store.all<AgentHistory>(
-    `SELECT r.schedule_id,r.state,r.trigger,r.created_at,r.updated_at,r.duration_ms,
+    `SELECT r.id AS run_id,r.schedule_id,r.state,r.trigger,r.created_at,r.updated_at,r.duration_ms,
             r.result,r.error,r.usage,r.session_id,o.state AS delivery
      FROM agent_runs r LEFT JOIN outbox o ON o.agent_run_id=r.id AND o.bot=r.bot
        AND o.chat_id=r.chat_id AND o.schedule_id=r.schedule_id

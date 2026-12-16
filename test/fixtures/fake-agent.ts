@@ -159,8 +159,11 @@ const app = acp
       },
       agentInfo: process.env.FAKE_AGENT_INFO
         ? {
-            name: process.env.FAKE_AGENT_INFO.split("@")[0]!,
-            version: process.env.FAKE_AGENT_INFO.split("@")[1]!,
+            name: process.env.FAKE_AGENT_INFO.slice(
+              0,
+              process.env.FAKE_AGENT_INFO.lastIndexOf("@"),
+            ),
+            version: process.env.FAKE_AGENT_INFO.split("@").at(-1)!,
           }
         : codex
           ? { name: "@agentclientprotocol/codex-acp", version: "2.14.1" }

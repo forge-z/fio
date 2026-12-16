@@ -1121,3 +1121,568 @@ test("scheduled quote: format agent results but not literal reminders", () =>
       await f.close();
     }
   }));
+
+// Produced offline with @agentclientprotocol/claude-agent-acp 0.118.1
+// toAcpNotifications + ToolCallFieldTracker, using Fio's v1 capabilities.
+const executorCalls = [
+  {
+    _meta: { claudeCode: { toolName: "mcp__executor__call" } },
+    toolCallId: "a",
+    sessionUpdate: "tool_call",
+    name: "mcp__executor__call",
+    rawInput: {},
+    status: "pending",
+    title: "executor: call",
+    kind: "other",
+    content: [],
+  },
+  {
+    _meta: { claudeCode: { toolName: "mcp__executor__call" } },
+    toolCallId: "a",
+    sessionUpdate: "tool_call_update",
+    rawInput: { calls: [{ path: "tools.synthetic.lookup", input: { id: 1 } }] },
+  },
+  {
+    _meta: { claudeCode: { toolName: "mcp__executor__call" } },
+    toolCallId: "a",
+    sessionUpdate: "tool_call_update",
+    status: "failed",
+    rawOutput: [{ type: "text", text: "Request timed out" }],
+    content: [
+      {
+        type: "content",
+        content: { type: "text", text: "```\nRequest timed out\n```" },
+      },
+    ],
+  },
+  {
+    _meta: { claudeCode: { toolName: "mcp__executor__call" } },
+    toolCallId: "b",
+    sessionUpdate: "tool_call",
+    name: "mcp__executor__call",
+    rawInput: {},
+    status: "pending",
+    title: "executor: call",
+    kind: "other",
+    content: [],
+  },
+  {
+    _meta: { claudeCode: { toolName: "mcp__executor__call" } },
+    toolCallId: "b",
+    sessionUpdate: "tool_call_update",
+    rawInput: { calls: [{ path: "tools.synthetic.lookup", input: { id: 1 } }] },
+  },
+  {
+    _meta: { claudeCode: { toolName: "mcp__executor__call" } },
+    toolCallId: "b",
+    sessionUpdate: "tool_call_update",
+    status: "completed",
+    rawOutput: [{ type: "text", text: "OK" }],
+    content: [{ type: "content", content: { type: "text", text: "OK" } }],
+  },
+];
+const useful = "The updated edition contains three new articles.";
+const claudeEnv = (updates: object[]) => ({
+  FAKE_AGENT_INFO: "@agentclientprotocol/claude-agent-acp@0.118.1",
+  FAKE_UPDATES: JSON.stringify(updates),
+});
+async function failedCron(
+  f: ReturnType<typeof fixture>,
+  text = "Check the edition",
+) {
+  createSchedule(
+    f.store,
+    { bot: "test", chat_id: "42", timezone: "UTC" },
+    text,
+    { afterMinutes: 1 },
+    T0,
+    {},
+  );
+  f.clock.now += 60000;
+  await f.relay.tick();
+  await f.relay.idle();
+  await f.poll(f.message("/crons"));
+  await f.poll(f.callback(f.token(/Recent runs/)));
+}
+test("unverified Claude report needs private owner action and leaves the failure intact", () =>
+  withDir("fio-private-report-", async (dir) => {
+    const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
+    await f.start();
+    try {
+      await failedCron(f);
+      assert.equal(f.texts.length, 1);
+      assert.match(f.texts[0], /failed.*unverified.*Recent runs/i);
+      assert.ok(!JSON.stringify([f.views, f.texts]).includes(useful));
+      const key = f.token(/View unverified/);
+      await f.poll(f.callback(key, {}, { ...owner, id: 100 }));
+      assert.ok(!JSON.stringify(f.views).includes(useful));
+      await f.poll(f.callback(key));
+      assert.match(f.view().text, /FAILED.*NOT CONFIRMATION/s);
+      assert.ok(f.view().text.includes(useful));
+      assert.doesNotMatch(f.view().text, /PRIVATE_|tools.synthetic/);
+      assert.equal(
+        f.store.get<{ n: number }>(
+          "SELECT count(*) n FROM agent_runs WHERE state='failed' AND routine=0 AND result IS NULL AND error='Scheduled tool: execution failed.'",
+        )?.n,
+        1,
+      );
+      assert.equal(
+        f.store.get<{ n: number }>(
+          "SELECT count(*) n FROM outbox WHERE agent_run_id=1 AND state='sent'",
+        )?.n,
+        1,
+      );
+      assert.ok(
+        !JSON.stringify(f.store.all("SELECT * FROM kv")).includes(useful),
+      );
+      assert.equal(
+        readAgentLog(dir).filter((l) => l.method === "session/prompt").length,
+        1,
+      );
+    } finally {
+      await f.close();
+    }
+  }));
+
+function toolText(index: 2 | 5, text: string) {
+  return {
+    ...executorCalls[index],
+    rawOutput: [{ type: "text", text }],
+    content: [
+      {
+        type: "content",
+        content: {
+          type: "text",
+          text: index === 2 ? "```\n" + text + "\n```" : text,
+        },
+      },
+    ],
+  };
+}
+for (const [label, events, task, permission] of [
+  ["nothing", [...executorCalls, chunk("NOTHING")]],
+  ["unsafe final", [...executorCalls, chunk(useful + " sk-verysecretvalue")]],
+  [
+    "markup",
+    [
+      ...executorCalls,
+      chunk(useful + ' <a href="https://invalid.test">click</a>'),
+    ],
+  ],
+  [
+    "raw error",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "internal diagnostic marker"),
+      ...executorCalls.slice(3),
+      chunk("Internal diagnostic marker."),
+    ],
+  ],
+  ["too many lines", [...executorCalls, chunk("word\n".repeat(396) + "end")]],
+  ["permission", [...executorCalls, chunk(useful)], undefined, true],
+  [
+    "nonexecution",
+    [
+      ...executorCalls.slice(0, 2),
+      {
+        ...executorCalls[2],
+        _meta: {
+          claudeCode: {
+            toolName: "mcp__executor__call",
+            nonExecutionKind: "user-rejected",
+          },
+        },
+      },
+      ...executorCalls.slice(3),
+      chunk(useful),
+    ],
+  ],
+  [
+    "pending",
+    [...executorCalls, { ...executorCalls[0], toolCallId: "c" }, chunk(useful)],
+  ],
+  [
+    "only progress",
+    [...executorCalls.slice(0, 5), chunk(useful), executorCalls[5]],
+  ],
+  [
+    "mixed progress",
+    [
+      chunk("Checking..."),
+      ...executorCalls.slice(0, 4),
+      chunk("Checking records"),
+      ...executorCalls.slice(4),
+      chunk("Checking records. Three articles found."),
+    ],
+  ],
+  [
+    "short excerpt",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "internal marker ZEBRA"),
+      ...executorCalls.slice(3),
+      chunk("The reference is ZEBRA."),
+    ],
+  ],
+  [
+    "hook denial",
+    [
+      ...executorCalls,
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "b",
+        _meta: {
+          claudeCode: {
+            toolName: "mcp__executor__call",
+            toolResponse: { denied: true },
+          },
+        },
+      },
+      chunk(useful),
+    ],
+  ],
+  [
+    "display only",
+    [
+      ...executorCalls.slice(0, 2),
+      {
+        ...executorCalls[2],
+        content: [
+          {
+            type: "content",
+            content: { type: "text", text: "Internal diagnostic marker" },
+          },
+        ],
+      },
+      ...executorCalls.slice(3),
+      chunk("Internal diagnostic marker."),
+    ],
+  ],
+  [
+    "intermediate display",
+    [
+      executorCalls[0],
+      {
+        ...executorCalls[1],
+        content: [
+          {
+            type: "content",
+            content: { type: "text", text: "Internal diagnostic marker" },
+          },
+        ],
+      },
+      ...executorCalls.slice(2),
+      chunk("Internal diagnostic marker."),
+    ],
+  ],
+  [
+    "embedded excerpt",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "ZEBRA"),
+      ...executorCalls.slice(3),
+      chunk("The reference is ZEBRA123."),
+    ],
+  ],
+  [
+    "unsafe input",
+    [
+      executorCalls[0],
+      { ...executorCalls[1], rawInput: { password: "SYNTHETIC" } },
+      ...executorCalls.slice(2),
+      chunk("The reference is SYNTHETIC."),
+    ],
+  ],
+  [
+    "tool boundary",
+    [
+      chunk("ZEBRA"),
+      executorCalls[0],
+      chunk("Checking"),
+      ...executorCalls.slice(1),
+      chunk("The reference is ZEBRA."),
+    ],
+  ],
+  [
+    "tiny identifier",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "ZX"),
+      ...executorCalls.slice(3),
+      chunk("The reference is ZX123."),
+    ],
+  ],
+  [
+    "embedded diagnostic",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "refZEBRA"),
+      ...executorCalls.slice(3),
+      chunk("The reference is ZEBRA."),
+    ],
+  ],
+  [
+    "opt out progress",
+    [chunk("Off the record"), ...executorCalls, chunk("Há duas notícias.")],
+  ],
+  [
+    "opt out output",
+    [
+      ...executorCalls.slice(0, 5),
+      toolText(5, "Do not store this."),
+      chunk("Há duas notícias."),
+    ],
+  ],
+  [
+    "mixed identifier",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "refAbcd"),
+      ...executorCalls.slice(3),
+      chunk("The reference is Abcd."),
+    ],
+  ],
+  [
+    "split opt out",
+    [
+      ...executorCalls.slice(0, 5),
+      {
+        ...executorCalls[5],
+        rawOutput: [
+          { type: "text", text: "Do not" },
+          { type: "text", text: " store this." },
+        ],
+      },
+      chunk("Há duas notícias."),
+    ],
+  ],
+  [
+    "identifier suffix",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "refAbcd"),
+      ...executorCalls.slice(3),
+      chunk("The reference is AbcdX."),
+    ],
+  ],
+  [
+    "progress opt out across messages",
+    [
+      chunk("Do not", "a"),
+      chunk(" store this.", "b"),
+      ...executorCalls,
+      chunk("Há duas notícias."),
+    ],
+  ],
+  [
+    "opt out across tools",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "Do not"),
+      ...executorCalls.slice(3, 5),
+      toolText(5, "store this."),
+      chunk("Há duas notícias."),
+    ],
+  ],
+  [
+    "mismatched display",
+    [
+      ...executorCalls.slice(0, 2),
+      {
+        ...executorCalls[2],
+        content: [
+          { type: "content", content: { type: "text", text: "Do not" } },
+        ],
+      },
+      chunk("store this."),
+      ...executorCalls.slice(3),
+      chunk("Há duas notícias."),
+    ],
+  ],
+  [
+    "short code",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "refzx"),
+      ...executorCalls.slice(3),
+      chunk("The reference is ZX89."),
+    ],
+  ],
+  [
+    "mixed boundaries",
+    [
+      chunk("Do", "a"),
+      chunk("not st", "b"),
+      chunk("ore this.", "c"),
+      ...executorCalls,
+      chunk("Há duas notícias."),
+    ],
+  ],
+  [
+    "fresh narration",
+    [...executorCalls, chunk("Still checking the latest news.", "fresh")],
+  ],
+  [
+    "short embedded prose",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "refabc"),
+      ...executorCalls.slice(3),
+      chunk("Abcxyz appears unusual."),
+    ],
+  ],
+  [
+    "numeric diagnostic",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "3"),
+      ...executorCalls.slice(3),
+      chunk(useful),
+    ],
+  ],
+  ["numeric progress", [chunk("3"), ...executorCalls, chunk(useful)]],
+  ["translated count", [chunk("três"), ...executorCalls, chunk(useful)]],
+  [
+    "foreign diagnostic",
+    [
+      ...executorCalls.slice(0, 2),
+      toolText(2, "drei Beiträge"),
+      ...executorCalls.slice(3),
+      chunk(useful),
+    ],
+  ],
+  [
+    "completed diagnostic",
+    [
+      ...executorCalls.slice(0, 5),
+      toolText(5, "Error: drei Beiträge"),
+      chunk(useful),
+    ],
+  ],
+  ["repeated progress", [chunk(useful), ...executorCalls, chunk(useful)]],
+  ["no later completion", [...executorCalls.slice(0, 3), chunk(useful)]],
+  [
+    "task opt out",
+    [...executorCalls, chunk(useful)],
+    "Check the edition. Do not store this.",
+  ],
+  ["body opt out", [...executorCalls, chunk(useful + " Não guarde isso.")]],
+  ["routine marker", [...executorCalls, chunk("[routine]\n" + useful)]],
+  [
+    "partial",
+    [
+      ...executorCalls.slice(0, 5),
+      { ...executorCalls[5], rawOutput: { partial: true } },
+      chunk(useful),
+    ],
+  ],
+] as const)
+  test("private report blocked: " + label, () =>
+    withDir("fio-block-", async (dir) => {
+      const f = fixture(dir, {
+        ...claudeEnv([...events]),
+        FAKE_PROBE_PERMISSION: permission ? "1" : "",
+      });
+      await f.start();
+      try {
+        await failedCron(f, task);
+        assert.equal(f.texts.length, 1);
+        assert.match(f.texts[0], /failed/i);
+        assert.doesNotMatch(
+          JSON.stringify([f.views, f.texts]),
+          /View unverified|PRIVATE_|new articles|verysecretvalue|internal diagnostic/i,
+        );
+      } finally {
+        await f.close();
+      }
+    }),
+  );
+for (const reason of ["restart", "expiry", "forget", "off"] as const)
+  test("private report expires on " + reason, () =>
+    withDir("fio-expire-", async (dir) => {
+      const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
+      await f.start();
+      try {
+        await failedCron(f);
+        const key = f.token(/View unverified/);
+        if (reason === "restart") await f.restart();
+        else if (reason === "expiry") f.clock.now += 16 * 60000;
+        else
+          await f.poll(
+            f.message(reason === "off" ? "/memory off" : "/forget all"),
+          );
+        await f.poll(f.callback(key));
+        assert.ok(!JSON.stringify([f.views, f.texts]).includes(useful));
+      } finally {
+        await f.close();
+      }
+    }),
+  );
+
+test("Executor execute supports a content-only post-tool hook and a split final", () =>
+  withDir("fio-execute-", async (dir) => {
+    const calls = JSON.parse(
+      JSON.stringify(executorCalls)
+        .replaceAll("mcp__executor__call", "mcp__executor__execute")
+        .replaceAll("executor: call", "executor: execute"),
+    );
+    for (const i of [1, 4])
+      calls[i].rawInput = {
+        code: "return await tools.synthetic.lookup({id:1})",
+      };
+    const hook = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "b",
+      _meta: {
+        claudeCode: {
+          toolName: "mcp__executor__execute",
+          toolResponse: { content: calls[5].rawOutput },
+        },
+      },
+    };
+    const f = fixture(
+      dir,
+      claudeEnv([
+        chunk("Checking...", "p"),
+        ...calls,
+        hook,
+        chunk("Há duas notícias.\n", "f"),
+        chunk(useful, "f"),
+      ]),
+    );
+    await f.start();
+    try {
+      await failedCron(f);
+      await f.poll(f.callback(f.token(/View unverified/)));
+      assert.ok(f.view().text.includes("│ Há duas notícias.\n│ " + useful));
+      assert.doesNotMatch(f.view().text, /Checking\.\.\.|PRIVATE/);
+      assert.ok(f.view().text.length < 4096);
+      await f.poll(
+        f.message("Explain", {
+          reply_to_message: { ...f.view(), chat, from: bot },
+        }),
+      );
+      assert.equal(
+        readAgentLog(dir).filter((l) => l.method === "session/prompt").length,
+        1,
+      );
+    } finally {
+      await f.close();
+    }
+  }));
+
+test("private report disabled when owner already opted out", () =>
+  withDir("fio-off-", async (dir) => {
+    const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
+    await f.start();
+    try {
+      await f.poll(f.message("/memory off"));
+      await failedCron(f);
+      assert.doesNotMatch(
+        JSON.stringify([f.views, f.texts]),
+        /View unverified|new articles|Unverified agent report/,
+      );
+    } finally {
+      await f.close();
+    }
+  }));
