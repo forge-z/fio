@@ -49,6 +49,7 @@ function fixture(dir: string, agentEnv: Record<string, string> = {}) {
     updates: unknown[] = [];
   let hold: { visible: () => void; wait: Promise<void> } | undefined;
   let loseResponse = false;
+  let deliveryFailure: "failed" | "uncertain" | undefined;
   let editFails = false,
     offline = false;
   const clock = { now: T0 };
@@ -78,8 +79,15 @@ function fixture(dir: string, agentEnv: Record<string, string> = {}) {
             throw Object.assign(new Error("offline"), {
               cause: { code: "ENOTFOUND" },
             });
+          if (deliveryFailure === "failed")
+            return Response.json(
+              { ok: false, description: "blocked" },
+              { status: 403 },
+            );
           payloads.push(body);
           texts.push(body.text);
+          if (deliveryFailure === "uncertain")
+            throw new Error("response lost after send");
         }
         if (hold && body.reply_markup) {
           const pending = hold;
@@ -187,6 +195,9 @@ function fixture(dir: string, agentEnv: Record<string, string> = {}) {
     payloads,
     texts,
     answers,
+    failDelivery(value: typeof deliveryFailure) {
+      deliveryFailure = value;
+    },
     clock,
     poll,
     message,
@@ -958,7 +969,7 @@ for (const [name, updates, expected] of [
   [
     "useful failure",
     [tool, { ...done, status: "failed" }, chunk("Could not verify.")],
-    false,
+    "Could not verify.",
   ],
   [
     "two tools",
@@ -1025,23 +1036,31 @@ for (const [name, updates, expected] of [
         const row = f.store.get<{ state: string; result: string | null }>(
           "select state,result from agent_runs",
         )!;
+        const unverified = name === "useful failure";
         assert.deepEqual(
           f.texts,
-          expected === null
-            ? []
-            : expected === false
-              ? [
-                  `Agent task #1 failed. ${reasons[name] ? `Scheduled tool: ${reasons[name]}. ` : ""}Check /crons history.`,
-                ]
-              : [expected],
+          unverified
+            ? [
+                "⚠️ Some operations failed or returned incomplete results. The following report is unverified.\n\n" +
+                  expected,
+              ]
+            : expected === null
+              ? []
+              : expected === false
+                ? [
+                    `Agent task #1 failed. ${reasons[name] ? `Scheduled tool: ${reasons[name]}. ` : ""}Check /crons history.`,
+                  ]
+                : [expected],
         );
         assert.equal(
           row.state,
-          expected === null
-            ? "silent"
-            : expected === false
-              ? "failed"
-              : "succeeded",
+          unverified
+            ? "unverified"
+            : expected === null
+              ? "silent"
+              : expected === false
+                ? "failed"
+                : "succeeded",
         );
         assert.equal(row.result, expected || null);
         assert.equal(
@@ -1204,25 +1223,27 @@ async function failedCron(
   await f.poll(f.message("/crons"));
   await f.poll(f.callback(f.token(/Recent runs/)));
 }
-test("unverified Claude report needs private owner action and leaves the failure intact", () =>
+test("unverified Claude report goes directly to the owner and is not marked successful", () =>
   withDir("fio-private-report-", async (dir) => {
     const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
     await f.start();
     try {
       await failedCron(f);
       assert.equal(f.texts.length, 1);
-      assert.match(f.texts[0], /failed.*unverified.*Recent runs/i);
-      assert.ok(!JSON.stringify([f.views, f.texts]).includes(useful));
-      const key = f.token(/View unverified/);
-      await f.poll(f.callback(key, {}, { ...owner, id: 100 }));
-      assert.ok(!JSON.stringify(f.views).includes(useful));
-      await f.poll(f.callback(key));
-      assert.match(f.view().text, /FAILED.*NOT CONFIRMATION/s);
+      assert.match(f.texts[0], /failed.*unverified[\s\S]*three new articles/i);
+      assert.match(f.view().text, /Completed · unverified.*Delivered/);
       assert.ok(f.view().text.includes(useful));
       assert.doesNotMatch(f.view().text, /PRIVATE_|tools.synthetic/);
+      assert.doesNotMatch(
+        JSON.stringify(f.view().reply_markup),
+        /View unverified/,
+      );
+      const previous = f.views.length;
+      await f.poll(f.callback(f.token(/Back/), {}, { ...owner, id: 100 }));
+      assert.equal(f.views.length, previous);
       assert.equal(
         f.store.get<{ n: number }>(
-          "SELECT count(*) n FROM agent_runs WHERE state='failed' AND routine=0 AND result IS NULL AND error='Scheduled tool: execution failed.'",
+          "SELECT count(*) n FROM agent_runs WHERE state='unverified' AND routine=0 AND result IS NOT NULL AND error='Scheduled tool: execution failed.'",
         )?.n,
         1,
       );
@@ -1394,6 +1415,26 @@ for (const [label, events, task, permission] of [
     ],
   ],
   [
+    "failed input copied into final",
+    [
+      ...executorCalls.slice(0, 2),
+      { ...executorCalls[2], rawInput: { query: "opaque fixture phrase" } },
+      ...executorCalls.slice(3),
+      chunk("The attempted lookup was opaque fixture phrase."),
+    ],
+  ],
+  [
+    "thought copied into final",
+    [
+      ...executorCalls,
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Private planning detail" },
+      },
+      chunk("The reference is private planning detail."),
+    ],
+  ],
+  [
     "tool boundary",
     [
       chunk("ZEBRA"),
@@ -1520,7 +1561,14 @@ for (const [label, events, task, permission] of [
   ],
   [
     "fresh narration",
-    [...executorCalls, chunk("Still checking the latest news.", "fresh")],
+    [
+      ...executorCalls,
+      chunk("Still checking the latest news.", "fresh"),
+      {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Next step" },
+      },
+    ],
   ],
   [
     "short embedded prose",
@@ -1577,7 +1625,7 @@ for (const [label, events, task, permission] of [
     ],
   ],
 ] as const)
-  test("private report blocked: " + label, () =>
+  test("adverse report privacy and lifecycle: " + label, () =>
     withDir("fio-block-", async (dir) => {
       const f = fixture(dir, {
         ...claudeEnv([...events]),
@@ -1588,31 +1636,57 @@ for (const [label, events, task, permission] of [
         await failedCron(f, task);
         assert.equal(f.texts.length, 1);
         assert.match(f.texts[0], /failed/i);
+        const shouldDeliver = [
+          "numeric diagnostic",
+          "numeric progress",
+          "translated count",
+          "foreign diagnostic",
+          "completed diagnostic",
+          "no later completion",
+          "partial",
+        ].includes(label);
+        if (shouldDeliver) assert.match(f.texts[0], /report is unverified/i);
+        else {
+          assert.equal(
+            f.store.get<{ result: string | null }>(
+              "SELECT result FROM agent_runs",
+            )?.result,
+            null,
+          );
+          assert.doesNotMatch(
+            JSON.stringify([f.views, f.texts]),
+            /new articles|Há duas notícias/i,
+          );
+        }
         assert.doesNotMatch(
           JSON.stringify([f.views, f.texts]),
-          /View unverified|PRIVATE_|new articles|verysecretvalue|internal diagnostic/i,
+          /View unverified|PRIVATE_|verysecretvalue|internal diagnostic/i,
         );
       } finally {
         await f.close();
       }
     }),
   );
-for (const reason of ["restart", "expiry", "forget", "off"] as const)
-  test("private report expires on " + reason, () =>
+for (const reason of ["restart", "forget", "off"] as const)
+  test("unverified report retention: " + reason, () =>
     withDir("fio-expire-", async (dir) => {
       const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
       await f.start();
       try {
         await failedCron(f);
-        const key = f.token(/View unverified/);
         if (reason === "restart") await f.restart();
-        else if (reason === "expiry") f.clock.now += 16 * 60000;
         else
           await f.poll(
             f.message(reason === "off" ? "/memory off" : "/forget all"),
           );
-        await f.poll(f.callback(key));
-        assert.ok(!JSON.stringify([f.views, f.texts]).includes(useful));
+        const values = f.store.all(
+          "SELECT result FROM agent_runs UNION ALL SELECT text FROM outbox",
+        );
+        assert.equal(
+          JSON.stringify(values).includes(useful),
+          reason === "restart",
+        );
+        assert.equal(f.texts.filter((text) => text.includes(useful)).length, 1);
       } finally {
         await f.close();
       }
@@ -1653,13 +1727,17 @@ test("Executor execute supports a content-only post-tool hook and a split final"
     await f.start();
     try {
       await failedCron(f);
-      await f.poll(f.callback(f.token(/View unverified/)));
-      assert.ok(f.view().text.includes("│ Há duas notícias.\n│ " + useful));
+      assert.ok(f.texts[0].includes("Há duas notícias.\n" + useful));
       assert.doesNotMatch(f.view().text, /Checking\.\.\.|PRIVATE/);
       assert.ok(f.view().text.length < 4096);
       await f.poll(
-        f.message("Explain", {
-          reply_to_message: { ...f.view(), chat, from: bot },
+        f.message("Correction: prefer current sources.", {
+          reply_to_message: {
+            message_id: 500,
+            text: f.texts[0],
+            chat,
+            from: bot,
+          },
         }),
       );
       assert.equal(
@@ -1680,8 +1758,67 @@ test("private report disabled when owner already opted out", () =>
       await failedCron(f);
       assert.doesNotMatch(
         JSON.stringify([f.views, f.texts]),
-        /View unverified|new articles|Unverified agent report/,
+        /View unverified|new articles|report is unverified/,
       );
+    } finally {
+      await f.close();
+    }
+  }));
+
+for (const delivery of ["failed", "uncertain"] as const)
+  test(
+    "unverified report keeps execution separate from Telegram delivery: " +
+      delivery,
+    () =>
+      withDir("fio-unverified-send-", async (dir) => {
+        const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
+        await f.start();
+        try {
+          f.failDelivery(delivery);
+          await failedCron(f);
+          assert.match(f.view().text, /Completed · unverified/i);
+          assert.match(
+            f.view().text,
+            new RegExp("Telegram: .*" + delivery, "i"),
+          );
+          await f.restart();
+          await f.relay.tick();
+          assert.equal(f.texts.length, delivery === "uncertain" ? 1 : 0);
+          assert.equal(
+            readAgentLog(dir).filter((line) => line.method === "session/prompt")
+              .length,
+            1,
+          );
+        } finally {
+          await f.close();
+        }
+      }),
+  );
+
+test("Preview shows an unverified report without creating a run or delivery", () =>
+  withDir("fio-unverified-preview-", async (dir) => {
+    const f = fixture(dir, claudeEnv([...executorCalls, chunk(useful)]));
+    await f.start();
+    try {
+      createSchedule(
+        f.store,
+        { bot: "test", chat_id: "42", timezone: "UTC" },
+        "Check the edition",
+        { afterMinutes: 5 },
+        T0,
+        {},
+      );
+      await f.poll(f.message("/crons"));
+      await f.poll(f.callback(f.token(/Check the edition/)));
+      await f.poll(f.callback(f.token(/^Preview$/)));
+      await f.poll(f.callback(f.token(/Confirm preview/)));
+      assert.match(
+        f.view().text,
+        /Preview[\s\S]*unverified[\s\S]*three new articles/,
+      );
+      assert.deepEqual(f.store.all("SELECT * FROM agent_runs"), []);
+      assert.deepEqual(f.store.all("SELECT * FROM outbox"), []);
+      assert.deepEqual(f.texts, []);
     } finally {
       await f.close();
     }

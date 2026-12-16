@@ -242,6 +242,50 @@ test("alerts, changes, errors, edits and manual runs break a routine sequence", 
     }
   }));
 
+test("unverified outcomes are sent and break the routine deduplication chain", () =>
+  withDir("notify-", async (dir) => {
+    const f = await fixture(dir, T0);
+    try {
+      createSchedule(f.store, scope, monitor, { cron: "* * * * *" }, T0, {});
+      await f.tick();
+      for (let i = 0; i < 2; i++) {
+        f.answer(
+          {
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "a",
+              title: "Lookup",
+              status: "failed",
+            },
+          },
+          routine,
+        );
+        await f.tick();
+      }
+      f.answer(routine);
+      await f.tick();
+      assert.deepEqual(
+        f.texts.map((text) => text.includes("report is unverified")),
+        [false, true, true, false],
+      );
+      assert.deepEqual(
+        f.store
+          .all<{ state: string; routine: number }>(
+            "SELECT state,routine FROM agent_runs ORDER BY id",
+          )
+          .map(({ state, routine }) => [state, routine]),
+        [
+          ["succeeded", 1],
+          ["unverified", 0],
+          ["unverified", 0],
+          ["succeeded", 1],
+        ],
+      );
+    } finally {
+      await f.close();
+    }
+  }));
+
 test("routine suppression requires confirmed delivery, matching schedule and explicit opt-in", () =>
   withDir("notify-", async (dir) => {
     const f = await fixture(dir, T0);

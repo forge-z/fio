@@ -175,6 +175,46 @@ for (const status of ["completed", "failed"])
       }
     }),
   );
+test("WA receives an unverified agent report exactly once in its owner scope", () =>
+  withDir("wac-", async (dir) => {
+    const f = fixture(dir, {
+      FAKE_UPDATES: JSON.stringify([
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "one",
+          title: "Check",
+          status: "failed",
+          rawOutput: "SYNTHETIC_SECRET",
+        },
+        {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "The public catalog lists an updated edition.",
+          },
+        },
+      ]),
+    });
+    const h = await f.start();
+    try {
+      await h.say("/crons agent once 5 inspect");
+      await h.say("/crons run 1");
+      await h.relay.tick();
+      assert.match(await h.say("/crons history 1"), /unverified · sent/);
+      assert.equal(
+        f.texts.filter((text) =>
+          /report is unverified[\s\S]*updated edition/.test(text),
+        ).length,
+        1,
+      );
+      assert.doesNotMatch(f.texts.join("\n"), /SYNTHETIC_SECRET/);
+      assert.equal(await h.say("/crons history 1", other), "");
+      assert.ok(f.to.every((id) => id === owner));
+    } finally {
+      await h.close();
+    }
+  }));
+
 test("WA approval and scoped stdio MCP grant", () =>
   withDir("wac-", async (dir) => {
     const f = fixture(dir);
