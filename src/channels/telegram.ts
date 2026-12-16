@@ -2,11 +2,13 @@ import {
   ATTACHMENT_URL_DEFAULTS,
   ChannelNotSent,
   ChannelOffline,
+  GatewayHealth,
   limitedBody,
   mediaBytes,
   sleep as defaultSleep,
   type Channel,
   type ChannelSendResult,
+  type GatewayReadiness,
   type InboundMessage,
   type InlineKeyboard,
   type Logger,
@@ -429,6 +431,7 @@ export interface TelegramOptions {
 export class TelegramChannel implements Channel {
   readonly id = "telegram" as const;
   stoppedReason?: string;
+  private readonly health = new GatewayHealth();
   private readonly fetchImpl: typeof fetch;
   private readonly log: Logger;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -468,12 +471,16 @@ export class TelegramChannel implements Channel {
   async start(
     onMessage: (message: InboundMessage) => Promise<void>,
     workspace = this.options.workspace,
+    onReadiness?: (state: GatewayReadiness) => void,
   ) {
     this.workspace = workspace;
     this.onMessage = onMessage;
+    this.health.onChange = onReadiness;
+    this.health.set("degraded", "waiting for first successful poll");
     if (!this.options.token) {
       this.halt(
         `no bot token. Set ${this.options.tokenEnv ?? "the variable named by token_env"} to the token from @BotFather, then restart.`,
+        "missing token",
       );
       return;
     }
@@ -540,6 +547,7 @@ export class TelegramChannel implements Channel {
 
   async stop() {
     this.closed = true;
+    if (!this.stoppedReason) this.health.set("stopped", "shutdown");
     for (const album of this.albums.values()) clearTimeout(album.timer);
     this.albums.clear();
     this.abort.abort();
@@ -551,6 +559,8 @@ export class TelegramChannel implements Channel {
   private async run() {
     while (!this.closed && !this.stoppedReason) {
       const next = await this.pollOnce().catch((error: unknown) => {
+        if (this.closed || this.stoppedReason) return "stop" as const;
+        this.health.set("degraded", "poll loop error");
         this.log.error(
           `Telegram: poll loop error (${error instanceof Error ? error.message : "unknown"}).`,
         );
@@ -579,11 +589,19 @@ export class TelegramChannel implements Channel {
         this.abort.signal,
       )) as unknown[];
     } catch (error) {
-      if (this.closed) return "stop";
+      if (this.closed || this.stoppedReason) return "stop";
       return this.pollFailure(error);
     }
+    if (this.closed || this.stoppedReason) return "stop";
     this.failures = 0;
-    if (!Array.isArray(updates) || !updates.length) return 0;
+    if (!Array.isArray(updates)) {
+      this.health.set("degraded", "invalid poll response");
+      return 0;
+    }
+    if (!updates.length) {
+      this.health.set("ready", "poll succeeded");
+      return 0;
+    }
     // Drain sibling albums before replaying the unacknowledged batch.
     if (this.replayAlbums) {
       if (this.albums.size || this.dispatching) return 250;
@@ -600,7 +618,7 @@ export class TelegramChannel implements Channel {
           : undefined;
       if (id !== undefined && id < this.nextOffset) continue;
       const delivered = await this.handle(update);
-      if (this.closed) return "stop";
+      if (this.closed || this.stoppedReason) return "stop";
       if (delivered === false) {
         retry = true;
         break;
@@ -609,6 +627,8 @@ export class TelegramChannel implements Channel {
     }
     this.nextOffset = offset;
     this.commitOffset();
+    if (retry) this.health.set("degraded", "inbound delivery will retry");
+    else this.health.set("ready", "poll succeeded");
     return retry || this.albums.size || this.dispatching ? 250 : 0;
   }
 
@@ -629,17 +649,23 @@ export class TelegramChannel implements Channel {
       if (error.status === 401 || error.status === 404) {
         this.halt(
           `the bot token was rejected (${error.message}). Check ${this.options.tokenEnv ?? "the variable named by token_env"} (from @BotFather), then restart. Nothing is retried until then.`,
+          "token rejected",
         );
         return "stop";
       }
       if (error.status === 409) {
+        this.health.set("degraded", "poll conflict (HTTP 409)");
         this.log.error(
           "Telegram: another client is polling this bot, or a webhook is set (HTTP 409). Stop the other instance or delete the webhook. Retrying in 30 s.",
         );
         return 30_000;
       }
-      if (error.status === 429) return error.retryAfterMs ?? 10_000;
+      if (error.status === 429) {
+        this.health.set("degraded", "poll rate limited (HTTP 429)");
+        return error.retryAfterMs ?? 10_000;
+      }
     }
+    this.health.set("degraded", "poll failed");
     this.failures += 1;
     if (this.failures === 1 || this.failures % 20 === 0)
       this.log.warn(
@@ -1076,7 +1102,10 @@ export class TelegramChannel implements Channel {
   private sendFailure(error: unknown, partial: boolean) {
     if (error instanceof TelegramError) {
       if (error.status === 401) {
-        this.halt(`the bot token was rejected (${error.message}).`);
+        this.halt(
+          `the bot token was rejected (${error.message}).`,
+          "token rejected",
+        );
         return partial
           ? new Error("part of the reply was sent before the channel stopped")
           : new ChannelOffline();
@@ -1159,9 +1188,10 @@ export class TelegramChannel implements Channel {
     return reply.result;
   }
 
-  private halt(reason: string) {
-    if (this.stoppedReason) return;
+  private halt(reason: string, readinessReason: string) {
+    if (this.closed || this.stoppedReason) return;
     this.stoppedReason = reason;
+    this.health.set("stopped", readinessReason);
     this.log.error(`Telegram: channel stopped: ${reason}`);
     this.abort.abort();
     // Kept alive on purpose: exiting would let a restart policy retry a bad token forever.

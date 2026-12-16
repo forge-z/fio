@@ -982,6 +982,7 @@ export function inspectConfig(
     "profiles",
     "credentials",
     ".restart",
+    "readiness.json",
     "web.json",
     "executor-cli",
   ].map((name) => join(canonicalPath(dataDir), name));

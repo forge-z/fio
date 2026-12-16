@@ -13,6 +13,16 @@ If `fio chat --bot desk` reports `ENOENT` for `/data/fio.yaml` on a fresh instal
 
 If a turn was interrupted or delivery is uncertain, check the destination before resending. Canceling work does not reverse external effects.
 
+### Gateway readiness
+
+The Compose health check only verifies that `fio run` is alive. A stopped gateway does not make the container unhealthy. For Telegram and WhatsApp, run `docker compose exec fio cat /data/readiness.json` (or read `readiness.json` in your configured data directory). The snapshot identifies the relay PID and lists each gateway by bot name with its status, reason and the UTC time that status or reason last changed:
+
+- `ready`: the gateway polled successfully. This does not verify the bot's agent login, tools or reply delivery.
+- `degraded`: the first poll has not succeeded yet, or the gateway is retrying a poll or inbound handoff.
+- `stopped`: the gateway is not polling. Check the bot's log for the required action, then reload through setup.
+
+Console, disabled and skipped bots are not listed; check the process log for skip diagnostics. An empty `gateways` map means there are no tracked messaging gateways. The snapshot is updated on transitions and reloads, and reflects the last run if the process exits unexpectedly, so check process liveness separately.
+
 ## Apply changes
 
 Run `docker compose exec fio fio setup` in a terminal. For an existing bot, choose **Bots → Edit bot** and select its name.
@@ -20,6 +30,8 @@ Run `docker compose exec fio fio setup` in a terminal. For an existing bot, choo
 1. Press `s` in the editor to keep the draft, then `s` in **Bots** to return to the main menu. `b` restores the current section to its state on entry, including discarding bot edits made during that visit. Neither section save publishes the bot.
 2. Review **Unsaved changes**. Press `s` at the root (**Save and restart**) to apply staged changes together and request one restart. With no changes there is no restart. [New accounts and sign-in](harness-switching.md#add-or-repair-a-login) take effect immediately, not at root save.
 3. Read the result. If only some sections were written, check **Already saved**, correct the problem and save again. If restart is unconfirmed, inspect the running service and logs before restarting manually.
+
+A global reload skips invalid bots and bots without gateway tokens, just like startup. It still applies the configuration for runnable bots. If none are runnable, the process waits for a later setup reload.
 
 Set the name in **New bot**. It is permanent and appears only in the editor title when you edit the bot. To change gateways on a bot with history, create a new bot instead. Switch only one existing bot's harness per save, separately from changes to that bot's gateway or MCP credentials.
 

@@ -21,6 +21,7 @@ import {
   numberedApproval,
   parseNumberedReply,
   type Channel,
+  type GatewayReadiness,
   type InboundMessage,
   type InlineKeyboard,
   type Logger,
@@ -249,6 +250,7 @@ interface ChatState {
 export interface RelayOptions {
   bot: BotConfig;
   channel: Channel;
+  onReadiness?: (state: GatewayReadiness) => void;
   store: Store;
   log?: Logger;
   now?: () => number;
@@ -453,6 +455,7 @@ export class Relay {
     await this.channel.start(
       (message) => this.receive(message),
       this.isTelegram ? this.bot.agent.cwd : undefined,
+      this.options.onReadiness,
     );
     if (this.isTelegram || this.isWhatsApp) {
       const poll = () => {

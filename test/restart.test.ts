@@ -3,7 +3,13 @@ import { openScheduler } from "../src/schedule/schedules.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,7 +26,7 @@ test("restart targets only the matching run and validates before reloading", asy
   await withDir("fio-restart-", async (dir) => {
     const file = join(dir, "fio.yaml");
     const data = join(dir, "data");
-    const save = (name: string) =>
+    const save = (name: string, extra: unknown[] = []) =>
       writeFileSync(
         file,
         JSON.stringify({
@@ -30,6 +36,7 @@ test("restart targets only the matching run and validates before reloading", asy
               channel: { type: "console" },
               agent: { command: "unused" },
             },
+            ...extra,
           ],
         }),
       );
@@ -68,11 +75,121 @@ test("restart targets only the matching run and validates before reloading", asy
       // Setup restarts only after applying changes; request the reload directly.
       await requestRestart(file, data);
       assert.ok(existsSync(join(data, "bots", "second", "workspace")), output);
+      const invalid = { name: "invalid", channel: { type: "unknown" } };
+      const missing = {
+        name: "missing",
+        channel: { type: "telegram", token_env: "MISSING_TOKEN" },
+        agent: { command: "unused" },
+      };
+      save("healthy", [invalid, missing]);
+      await requestRestart(file, data);
+      assert.ok(existsSync(join(data, "bots", "healthy", "workspace")), output);
+      assert.ok(!existsSync(join(data, "bots", "invalid")), output);
+      assert.ok(!existsSync(join(data, "bots", "missing")), output);
+      writeFileSync(file, JSON.stringify({ bots: [invalid, missing] }));
+      await requestRestart(file, data);
+      save("recovered");
+      await requestRestart(file, data);
+      assert.ok(
+        existsSync(join(data, "bots", "recovered", "workspace")),
+        output,
+      );
     } finally {
       child.stdin.end();
       assert.equal((await closed)[0], 0, output);
     }
+    assert.match(output, /\[invalid\] skipped: .*channel\.type/);
+    assert.match(output, /\[missing\] skipped: MISSING_TOKEN is not set/);
     await assert.rejects(requestRestart(file, data));
+  });
+});
+
+test("fio run reports gateway readiness independently and stays reloadable", async () => {
+  await withDir("fio-readiness-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    const data = join(dir, "data");
+    const snapshot = join(data, "readiness.json");
+    const telegram = {
+      name: "tg",
+      channel: { type: "telegram", token_env: "TG_TOKEN" },
+      agent: { command: "unused" },
+    };
+    const whatsapp = {
+      name: "wa",
+      channel: { type: "whatsapp_agent", token_env: "WA_TOKEN" },
+      agent: { command: "unused" },
+    };
+    const save = (bots: object[]) =>
+      writeFileSync(file, JSON.stringify({ bots }));
+    save([
+      {
+        name: "console",
+        channel: { type: "console" },
+        agent: { command: "unused" },
+      },
+    ]);
+    const mockFetch = `
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("api.telegram.org")) {
+          if (String(url).endsWith("/getUpdates"))
+            await new Promise(resolve => setTimeout(resolve, 30));
+          return Response.json({ok: true, result: []});
+        }
+        return Response.json({error: {code: 190}}, {status: 401});
+      };
+    `;
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        TSX,
+        "--import",
+        `data:text/javascript,${encodeURIComponent(mockFetch)}`,
+        fileURLToPath(new URL("../src/main.ts", import.meta.url)),
+        "run",
+      ],
+      {
+        cwd: dir,
+        env: {
+          HOME: dir,
+          PATH: process.env.PATH,
+          TG_TOKEN: "1:fake",
+          WA_TOKEN: "fake-key",
+        },
+      },
+    );
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    const read = () => JSON.parse(readFileSync(snapshot, "utf8"));
+    const until = async (condition: () => boolean) => {
+      for (let i = 0; i < 200 && child.exitCode === null; i++) {
+        if (condition()) return;
+        await delay(25);
+      }
+      assert.fail(output);
+    };
+    try {
+      await until(() => existsSync(snapshot));
+      assert.deepEqual(read(), { pid: child.pid, gateways: {} });
+      save([telegram, whatsapp]);
+      await requestRestart(file, data);
+      await until(
+        () =>
+          read().gateways.tg?.status === "ready" &&
+          read().gateways.wa?.status === "stopped",
+      );
+      assert.equal(read().gateways.tg.gateway, "telegram");
+      assert.equal(read().gateways.wa.reason, "API key rejected");
+      assert.doesNotMatch(readFileSync(snapshot, "utf8"), /1:fake|fake-key/);
+      save([{ ...telegram, enabled: false }]);
+      await requestRestart(file, data);
+      assert.deepEqual(read().gateways, {});
+    } finally {
+      child.kill("SIGTERM");
+      assert.equal((await closed)[0], 0, output);
+    }
   });
 });
 
@@ -129,6 +246,10 @@ test("console reload drains, handles startup rollback and accepts later changes 
  await run(config,config.bots,file,async(_path,_dir,reload)=>{restart=reload;return {close(){},ref(){parked=true},unref(){parked=false}};});
  writeFileSync(file,"bots: [");
  await assert.rejects(restart);
+ process.env.FIO_DATA_DIR="different";
+ save("wrong-data-dir");
+ await assert.rejects(restart,/Changed data directory/);
+ delete process.env.FIO_DATA_DIR;
  writeFileSync("blocked","file");
  save("broken","blocked");
  await assert.rejects(restart);

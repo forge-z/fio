@@ -7,6 +7,24 @@
 export type ChannelId = "telegram" | "whatsapp" | "console";
 export type WhatsAppFormat = "markdown" | "approval" | "plain";
 
+export type GatewayReadiness = Readonly<{
+  status: "ready" | "degraded" | "stopped";
+  reason: string;
+  since: string;
+}>;
+
+export class GatewayHealth {
+  private state?: GatewayReadiness;
+
+  onChange?: (state: GatewayReadiness) => void;
+
+  set(status: GatewayReadiness["status"], reason: string) {
+    if (this.state?.status === status && this.state.reason === reason) return;
+    this.state = { status, reason, since: new Date().toISOString() };
+    this.onChange?.(this.state);
+  }
+}
+
 /** One inbound message. `channel` is the channel that received it. */
 export interface InboundMessage {
   channel: ChannelId;
@@ -88,6 +106,7 @@ export interface Channel {
   start(
     onMessage: (message: InboundMessage) => Promise<void>,
     telegramWorkspace?: string,
+    onReadiness?: (state: GatewayReadiness) => void,
   ): Promise<void>;
   stop(): Promise<void>;
   /**

@@ -6,7 +6,7 @@ services:
     environment:
       TZ: ${TZ:-America/Sao_Paulo}
     healthcheck:
-      # Verify the running relay, not the shell waiting for first-time setup.
+      # Process liveness only. Gateway readiness is reported separately in /data/readiness.json.
       test:
         - CMD
         - node
