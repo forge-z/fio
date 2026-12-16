@@ -92,7 +92,10 @@ export function createMemoryServer(files: MemoryFiles) {
       switch (request.params.name) {
         case "memory_search": {
           const limit = typeof args?.limit === "number" ? args.limit : 8;
-          return text(files.search(arg(args, "query"), limit) || "No matches.");
+          return text(
+            (await files.searchAsync(arg(args, "query"), limit)) ||
+              "No matches.",
+          );
         }
         case "memory_read":
           return text(files.read(arg(args, "path")));
@@ -125,13 +128,17 @@ async function main(argv: string[]) {
   const dir = at >= 0 ? argv[at + 1] : undefined;
   if (!dir) {
     process.stderr.write(
-      "usage: mcp-server --dir <memory dir> [--timezone <IANA zone>]\n",
+      "usage: mcp-server --dir <memory dir> [--timezone <IANA zone>] [--handoff-scope <chat key>]\n",
     );
     process.exit(2);
   }
   const zone = argv.indexOf("--timezone");
   const timezone = zone >= 0 ? argv[zone + 1] : undefined;
-  const server = createMemoryServer(new MemoryFiles(dir, { timezone }));
+  const scope = argv.indexOf("--handoff-scope");
+  const handoffScope = scope >= 0 ? (argv[scope + 1] ?? null) : null;
+  const server = createMemoryServer(
+    new MemoryFiles(dir, { timezone, handoffScope }),
+  );
   await server.connect(new StdioServerTransport());
 }
 

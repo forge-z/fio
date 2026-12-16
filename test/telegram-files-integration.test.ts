@@ -80,7 +80,7 @@ test("Telegram downloads only authorized archive updates and commits the poll of
   }));
 import { readFileSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { Relay } from "../src/relay.js";
-import { fakeBot, readAgentLog } from "./helpers.js";
+import { fakeBot, readAgentLog, T0 } from "./helpers.js";
 
 for (const lost of [false, true])
   test(
@@ -252,12 +252,59 @@ test("album admission rolls back its dedupe record when chat storage fails", asy
     }
   }));
 
+test("a non-album update can be retried after an admission write fails", async () =>
+  withDir("tg-admit-retry-", async (dir) => {
+    const store = new Store(":memory:");
+    const bot = fakeBot(dir);
+    const channel = new TelegramChannel({
+      botName: bot.name,
+      token: "fake",
+      allowedUserIds: [1001],
+      store,
+      autoPoll: false,
+      fetchImpl: async () => ok({ message_id: 45 }),
+    });
+    const relay = new Relay({ bot, store, channel });
+    const inbound: InboundMessage = {
+      channel: "telegram",
+      chatId: "1001",
+      senderId: "1001",
+      messageId: "22",
+      text: "inspect",
+    };
+    try {
+      await relay.start();
+      store.db.exec(
+        "CREATE TRIGGER refuse BEFORE INSERT ON chats BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+      );
+      await assert.rejects(relay.receive(inbound), /simulated write failure/);
+      assert.equal(store.get("SELECT message_id FROM inbound"), undefined);
+
+      store.db.exec("DROP TRIGGER refuse");
+      await relay.receive(inbound);
+      await relay.idle();
+      assert.deepEqual(
+        store.get<{ message_id: string }>("SELECT message_id FROM inbound")
+          ?.message_id,
+        "22",
+      );
+      assert.equal(
+        readAgentLog(dir).filter((entry) => entry.method === "session/prompt")
+          .length,
+        1,
+      );
+    } finally {
+      await relay.stop();
+      store.close();
+    }
+  }));
+
 test("late album parts survive replay with a previously admitted first part", async () =>
   withDir("tg-late-", async (dir) => {
     const db = join(dir, "db");
     const bot = fakeBot(dir);
     const old = new Store(db);
-    old.markInbound(bot.name, "1001", "1", 1);
+    old.markInbound(bot.name, "1001", "1", T0 - 1);
     old.close();
     const store = new Store(db);
     const downloads: string[] = [];
@@ -295,7 +342,7 @@ test("late album parts survive replay with a previously admitted first part", as
       autoPoll: false,
       fetchImpl,
     });
-    const relay = new Relay({ bot, store, channel });
+    const relay = new Relay({ bot, store, channel, now: () => T0 });
     try {
       await relay.start();
       await channel.pollOnce();

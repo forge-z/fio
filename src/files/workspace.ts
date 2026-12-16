@@ -11,6 +11,7 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
@@ -138,6 +139,17 @@ export function readFileForSend(scope: string, path: string) {
   });
 }
 
+function downloadStamp(id: string, stat: BigIntStats, digest: string) {
+  return key(
+    id,
+    String(stat.ino),
+    String(stat.birthtimeNs),
+    String(stat.mtimeNs),
+    String(stat.size),
+    digest,
+  ).slice(0, 20);
+}
+
 export function saveDownload(scope: string, name: string, bytes: Buffer) {
   const folder = join(scope, "downloads");
   const safe = basename(name)
@@ -155,9 +167,10 @@ export function saveDownload(scope: string, name: string, bytes: Buffer) {
     try {
       writeFileSync(fd, bytes);
       const stat = fstatSync(fd, { bigint: true });
-      const stamp = key(id, String(stat.ino), String(stat.birthtimeNs)).slice(
-        0,
-        20,
+      const stamp = downloadStamp(
+        id,
+        stat,
+        createHash("sha256").update(bytes).digest("hex"),
       );
       const filename = `${id}-${stamp}-${safe || "attachment"}`;
       renameSync(target, join(dir, filename));
@@ -169,6 +182,49 @@ export function saveDownload(scope: string, name: string, bytes: Buffer) {
       closeSync(fd);
     }
   });
+}
+
+function expiredDownload(stat: BigIntStats, now: number) {
+  return (
+    stat.isFile() &&
+    stat.nlink === 1n &&
+    now - Number(stat.mtimeMs) >= 86_400_000
+  );
+}
+
+function removeExpiredDownload(
+  path: string,
+  id: string,
+  stamp: string,
+  now: number,
+) {
+  if (!expiredDownload(lstatSync(path, { bigint: true }), now)) return;
+  const fd = openSync(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!expiredDownload(stat, now)) return;
+    const hash = createHash("sha256");
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    for (let remaining = stat.size; remaining > 0n;) {
+      const size =
+        remaining < BigInt(chunk.length) ? Number(remaining) : chunk.length;
+      const count = readSync(fd, chunk, 0, size, null);
+      if (!count) return;
+      hash.update(chunk.subarray(0, count));
+      remaining -= BigInt(count);
+    }
+    if (downloadStamp(id, stat, hash.digest("hex")) !== stamp) return;
+    const current = lstatSync(path, { bigint: true });
+    if (
+      current.dev === stat.dev &&
+      current.ino === stat.ino &&
+      current.ctimeNs === stat.ctimeNs &&
+      expiredDownload(current, now)
+    )
+      unlinkSync(path);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function cleanupFiles(
@@ -190,21 +246,11 @@ export function cleanupFiles(
         for (const file of readdirSync(dir)) {
           const match = /^([0-9a-f-]{36})-([0-9a-f]{20})-[\w.-]+$/.exec(file);
           if (!match) continue;
-          const path = join(dir, file);
-          const stat = lstatSync(path, { bigint: true });
-          if (
-            key(match[1], String(stat.ino), String(stat.birthtimeNs)).slice(
-              0,
-              20,
-            ) !== match[2]
-          )
-            continue;
-          if (
-            stat.isFile() &&
-            stat.nlink === 1n &&
-            now - Number(stat.mtimeMs) >= 86_400_000
-          )
-            unlinkSync(path);
+          try {
+            removeExpiredDownload(join(dir, file), match[1], match[2], now);
+          } catch {
+            // Leave missing, replaced or inaccessible files alone.
+          }
         }
       });
     } catch {

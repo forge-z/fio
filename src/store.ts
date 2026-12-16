@@ -3,6 +3,10 @@ import type { Choices } from "./agents/options.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { transcriptMatcher } from "./memory/transcript.js";
+
+const PREFERENCES_CHAT_INDEX =
+  "CREATE INDEX IF NOT EXISTS chat_preferences_chat ON chat_preferences (bot, chat_id)";
 
 /**
  * SQLite state for every bot in this process. One file, a `bot` column on
@@ -29,6 +33,7 @@ CREATE TABLE IF NOT EXISTS chat_preferences (
   effort TEXT,
   PRIMARY KEY (bot, chat_id, harness)
 );
+${PREFERENCES_CHAT_INDEX};
 CREATE TABLE IF NOT EXISTS schedules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   bot TEXT NOT NULL,
@@ -62,6 +67,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_active ON agent_runs(schedule_id)
 CREATE INDEX IF NOT EXISTS agent_runs_queue ON agent_runs(bot,id) WHERE state='queued';
 CREATE INDEX IF NOT EXISTS agent_runs_chat ON agent_runs(bot,chat_id,id);
 CREATE INDEX IF NOT EXISTS agent_runs_schedule ON agent_runs(schedule_id,id);
+CREATE INDEX IF NOT EXISTS agent_runs_retention ON agent_runs(bot,updated_at)
+  WHERE state NOT IN ('queued','running');
 CREATE TABLE IF NOT EXISTS schedule_grants (
   digest TEXT PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -84,6 +91,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   harness TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS sessions_chat ON sessions (bot, chat_id, active);
+CREATE INDEX IF NOT EXISTS sessions_native ON sessions (bot, chat_id, session_id);
 CREATE TABLE IF NOT EXISTS handoffs (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -93,6 +101,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
   text TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS handoffs_chat ON handoffs (bot, chat_id, id);
 CREATE TABLE IF NOT EXISTS inbound (
   bot TEXT NOT NULL,
   chat_id TEXT NOT NULL,
@@ -100,6 +109,7 @@ CREATE TABLE IF NOT EXISTS inbound (
   received_at INTEGER NOT NULL,
   PRIMARY KEY (bot, chat_id, message_id)
 );
+CREATE INDEX IF NOT EXISTS inbound_retention ON inbound (bot, received_at);
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -118,6 +128,8 @@ CREATE TABLE IF NOT EXISTS outbox (
   result TEXT
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (bot, state);
+CREATE INDEX IF NOT EXISTS outbox_retention ON outbox (bot, updated_at)
+  WHERE state NOT IN ('pending','sending');
 CREATE TABLE IF NOT EXISTS approvals (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -130,6 +142,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   created_at INTEGER NOT NULL,
   resolved_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS approvals_retention ON approvals (bot, COALESCE(resolved_at, created_at))
+  WHERE state <> 'pending';
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -149,6 +163,8 @@ CREATE TABLE IF NOT EXISTS turns (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS turns_window ON turns (bot, started_at);
+CREATE INDEX IF NOT EXISTS turns_latest ON turns (bot, chat_id, session_id, id)
+  WHERE kind='turn';
 `;
 
 // Nullable additions only. Rows written before the upgrade retain a NULL source.
@@ -292,6 +308,9 @@ export class Store {
       )
     )
       this.db.exec("ALTER TABLE outbox ADD COLUMN agent_run_id INTEGER");
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS outbox_agent_run ON outbox(agent_run_id) WHERE agent_run_id IS NOT NULL",
+    );
     // Keep agent Markdown distinct from menus after restart. Legacy rows stay literal.
     if (
       !this.get(
@@ -331,7 +350,8 @@ export class Store {
             PRIMARY KEY (bot, chat_id, harness));
           INSERT INTO chat_preferences (bot, chat_id, model, effort)
             SELECT bot, chat_id, model, effort FROM chat_preferences_legacy;
-          DROP TABLE chat_preferences_legacy;`),
+          DROP TABLE chat_preferences_legacy;
+          ${PREFERENCES_CHAT_INDEX};`),
       );
   }
 
@@ -419,6 +439,34 @@ export class Store {
       now,
       now,
     );
+  }
+
+  pruneHistory(bot: string, now = Date.now()) {
+    const recent = now - 30 * 86_400_000;
+    const history = now - 90 * 86_400_000;
+    transaction(this.db, () => {
+      this.run(
+        "DELETE FROM inbound WHERE bot=? AND received_at<?",
+        bot,
+        recent,
+      );
+      this.run("DELETE FROM turns WHERE bot=? AND started_at<?", bot, history);
+      this.run(
+        "DELETE FROM outbox WHERE bot=? AND updated_at<? AND state NOT IN ('pending','sending')",
+        bot,
+        recent,
+      );
+      this.run(
+        "DELETE FROM approvals WHERE bot=? AND COALESCE(resolved_at,created_at)<? AND state <> 'pending'",
+        bot,
+        recent,
+      );
+      this.run(
+        "DELETE FROM agent_runs WHERE bot=? AND updated_at<? AND state NOT IN ('queued','running')",
+        bot,
+        history,
+      );
+    });
   }
 
   enqueue(
@@ -632,6 +680,27 @@ export class Store {
       bot,
       chatId,
     );
+  }
+
+  forgetHandoffs(
+    bot: string,
+    chatId: string,
+    query: string | undefined,
+    removeFile: (path: string) => void,
+  ) {
+    const matches = query === undefined ? () => true : transcriptMatcher(query);
+    let count = 0;
+    for (const row of this.all<{ id: number; path: string; text: string }>(
+      "SELECT id,path,text FROM handoffs WHERE bot=? AND chat_id=?",
+      bot,
+      chatId,
+    )) {
+      if (!matches(row.text)) continue;
+      removeFile(row.path);
+      this.run("DELETE FROM handoffs WHERE id=?", row.id);
+      count++;
+    }
+    return count;
   }
 
   recordTurn(turn: TurnRecord) {
