@@ -1,3 +1,4 @@
+import { ReportGuard } from "./schedule/unverified.js";
 import { whatsappApproval } from "./channels/whatsapp-format.js";
 import { ScheduledOutput } from "./schedule/agent-output.js";
 import {
@@ -304,6 +305,48 @@ export class Relay {
   private waHarnessConfirmGen = 0;
   private flushing?: Promise<void>;
   private readonly deliveries = new Map<number, InteractiveDelivery>();
+  // Bounded, relay-local and never written to the menu, history or outbox.
+  private reports = new Map<
+    number,
+    {
+      chat: string;
+      owner: string;
+      body: string;
+      expires: number;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private reportOwner(chat: string) {
+    if (
+      this.stopped ||
+      !this.allowedTelegramUser(chat) ||
+      !this.channel.telegramBotId
+    )
+      return;
+    try {
+      const row = this.store.get<{
+        revision: number;
+        enabled: number;
+        id: number;
+      }>(
+        "SELECT id,revision,enabled FROM memory_owners WHERE bot=? AND channel='telegram' AND chat_id=? AND sender_id=?",
+        this.bot.name,
+        chat,
+        chat,
+      );
+      if (!row || row.enabled === 1)
+        return `${this.channel.telegramBotId}:${row?.id ?? 0}:${row?.revision ?? 0}`;
+    } catch {
+      /* No disclosure on storage failure. */
+    }
+  }
+  private discardReports(chat?: string) {
+    for (const [id, value] of this.reports)
+      if (!chat || value.chat === chat) {
+        clearTimeout(value.timer);
+        this.reports.delete(id);
+      }
+  }
   private scheduleWorker?: Promise<void>;
   private releaseScheduler?: () => void;
   private taskAbort?: AbortController;
@@ -517,18 +560,41 @@ export class Relay {
             }
             const run = claimAgentRun(this.store, this.scheduleBot, this.now());
             if (!run) break;
+            const owner = this.reportOwner(run.chat_id);
             const outcome = await this.executeTask(run);
+            const body =
+              "unverified" in outcome &&
+              owner &&
+              owner === this.reportOwner(run.chat_id) &&
+              this.reports.size < 64
+                ? outcome.unverified
+                : undefined;
             const completedAt = this.now();
             // Retry only the guarded transaction, never the agent or its tools.
             for (let attempt = 1; attempt <= 2; attempt++) {
               try {
-                finishAgentRun(
+                const saved = finishAgentRun(
                   this.store,
                   this.scheduleBot,
                   run,
                   completedAt,
-                  outcome,
+                  { ...outcome, hasPrivateReport: !!body },
                 );
+                if (saved && body && owner) {
+                  const ttl = 15 * 60_000;
+                  const timer = setTimeout(
+                    () => this.reports.delete(run.id),
+                    ttl,
+                  );
+                  timer.unref();
+                  this.reports.set(run.id, {
+                    chat: run.chat_id,
+                    owner,
+                    body,
+                    expires: completedAt + ttl,
+                    timer,
+                  });
+                }
                 break;
               } catch {
                 if (attempt === 2) {
@@ -627,10 +693,20 @@ export class Relay {
         "",
         run.text,
       ].join("\n");
+      output.setAdapter(agent.info);
+      const guard =
+        this.isTelegram &&
+        agent.info?.name === "@agentclientprotocol/claude-agent-acp" &&
+        agent.info.version === "0.118.1"
+          ? new ReportGuard()
+          : undefined;
       const response = await agent.prompt(
         sessionId,
         [{ type: "text", text }],
-        (update) => output.accept(update),
+        (update) => {
+          output.accept(update);
+          guard?.accept(update);
+        },
       );
       if (!allowed()) return denied;
       const final = output.text.trim();
@@ -648,12 +724,16 @@ export class Relay {
       const raw = routine ? report : final;
       // Normalize only for failure detection. Never rewrite a substantive report.
       // A final message cannot override incomplete or failed tool evidence.
-      if (!output.canBeSilent)
+      const toolDiagnostic = output.diagnostic;
+      if (toolDiagnostic)
         return {
           ...metadata,
-          error: withNotice(
-            "Scheduled tool failed, was denied, returned a partial result or did not finish.",
-          ),
+          error: withNotice(toolDiagnostic),
+          toolDiagnostic,
+          unverified:
+            !notice && !output.denied
+              ? guard?.report(run.text, final, text)
+              : undefined,
         };
       if (notice) return { ...metadata, error: notice };
       if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))
@@ -715,6 +795,7 @@ export class Relay {
   }
 
   private async stopRelay() {
+    this.discardReports();
     this.clearTemporary();
     this.automatic.close();
     this.clearWhatsAppHarnessConfirm();
@@ -958,6 +1039,17 @@ export class Relay {
           );
           return true;
         },
+        (id) => {
+          const value = this.reports.get(id);
+          if (
+            value &&
+            authorized() &&
+            value.chat === message.chatId &&
+            value.expires > this.now() &&
+            value.owner === this.reportOwner(message.chatId)
+          )
+            return value.body;
+        },
       );
       if (error && authorized()) this.say(this.chat(message), error);
     };
@@ -1196,6 +1288,14 @@ export class Relay {
     }
     if (!message.unsupported && text) {
       const response = this.automatic.command(message);
+      if (
+        response !== undefined &&
+        authorized() &&
+        /^\/(?:forget|memory(?:@[\w.]+)?\s+off|recall(?:@[\w.]+)?\s+clear)\b/i.test(
+          text,
+        )
+      )
+        this.discardReports(message.chatId);
       if (response !== undefined) {
         if (response) replyToSender(response);
         return;

@@ -210,6 +210,7 @@ test("completion commits delivery and run history once, preserving pre-conversio
   assert.deepEqual(
     { ...history[0] },
     {
+      run_id: run.id,
       state: "succeeded",
       delivery: "pending",
       schedule_id: id,
