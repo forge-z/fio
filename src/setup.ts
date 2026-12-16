@@ -7,22 +7,30 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { setupInput } from "./setup-input.js";
 import { stringify } from "yaml";
 import { parseConfig } from "./config.js";
 import { harness, NEW_PRESETS, quote } from "./harnesses.js";
+import { setupInput } from "./setup-input.js";
+import { parseAcpArgs, parseTelegramUserIds } from "./setup-shared.js";
 
 export async function setup(file: string) {
   const dir = resolve(dirname(file), process.env.FIO_DATA_DIR ?? "data");
   const input = setupInput();
   const { ask } = input;
   try {
-    if (process.stdin.isTTY)
-      return await (
-        await import("./bots.js")
-      ).administer(file, ask, input.read, input.signal, input.discardPaste);
-    if (existsSync(file))
-      return await (await import("./bots.js")).administer(file, ask);
+    // Both TTY setup and piped management of an existing config share administer().
+    if (process.stdin.isTTY || existsSync(file)) {
+      const { administer } = await import("./bots.js");
+      return process.stdin.isTTY
+        ? await administer(
+            file,
+            ask,
+            input.read,
+            input.signal,
+            input.discardPaste,
+          )
+        : await administer(file, ask);
+    }
     const id = (
       await ask(`Harness ACP (${NEW_PRESETS.join(", ")}, custom)`, "codex")
     ).toLowerCase();
@@ -48,12 +56,8 @@ export async function setup(file: string) {
       const command = await ask(
         "Installed ACP executable (absolute path or command on PATH)",
       );
-      const parsed: unknown = JSON.parse(
-        await ask("ACP arguments (JSON array)", "[]"),
-      );
-      if (!Array.isArray(parsed) || !parsed.every((s) => typeof s === "string"))
-        throw new Error("ACP arguments must be a JSON array of strings.");
-      agent = { command, args: parsed, env: {} };
+      const args = parseAcpArgs(await ask("ACP arguments (JSON array)", "[]"));
+      agent = { command, args, env: {} };
     } else throw new Error("Unknown harness. Choose a preset or custom.");
 
     const type = (
@@ -63,24 +67,12 @@ export async function setup(file: string) {
       throw new Error("Unknown channel.");
     const channel: Record<string, unknown> = { type };
     if (type === "telegram") {
-      const ids = (
+      channel.token_env = "TELEGRAM_BOT_TOKEN";
+      channel.allowed_user_ids = parseTelegramUserIds(
         await ask(
           "Allowed numeric Telegram user IDs (comma-separated; empty denies everyone)",
-        )
-      )
-        .split(/[,\s]+/)
-        .filter(Boolean);
-      channel.token_env = "TELEGRAM_BOT_TOKEN";
-      if (
-        ids.some(
-          (value) =>
-            !/^[0-9]+$/.test(value) ||
-            !Number.isSafeInteger(Number(value)) ||
-            Number(value) < 1,
-        )
-      )
-        throw new Error("Enter positive numeric Telegram user IDs.");
-      channel.allowed_user_ids = ids.map(Number);
+        ),
+      );
     } else if (type === "whatsapp_agent") {
       channel.token_env = "WA_AGENT_TOKEN";
     }

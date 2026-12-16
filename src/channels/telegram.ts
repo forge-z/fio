@@ -16,6 +16,7 @@ import {
 } from "./channel.js";
 import { formatMarkdown, splitFormatted } from "./telegram-format.js";
 import { fileScope, saveDownload } from "../files/workspace.js";
+import { telegramMenuCommands } from "../relay/commands.js";
 import type { Store } from "../store.js";
 
 /**
@@ -32,53 +33,7 @@ export const TELEGRAM_TEXT_LIMIT = 4096;
  * The commands the relay handles, for Telegram's menu. `group` ones also
  * work in groups; the rest answer only in a private chat.
  */
-export const TELEGRAM_COMMANDS = [
-  { command: "model", description: "Choose the chat model", group: false },
-  { command: "thinking", description: "Choose reasoning effort", group: false },
-  {
-    command: "harness",
-    description: "List or switch the bot harness",
-    group: false,
-  },
-  {
-    command: "crons",
-    description: "Manage reminders and agent tasks in this private chat",
-    group: false,
-  },
-  { command: "new", description: "Start a new session", group: true },
-  { command: "stop", description: "Cancel the current turn", group: true },
-  {
-    command: "remember",
-    description: "Save a note to shared bot memory",
-    group: true,
-  },
-  {
-    command: "recall",
-    description: "Search this private chat's transcript",
-    group: false,
-  },
-  {
-    command: "forget",
-    description: "Delete private facts and transcript entries",
-    group: false,
-  },
-  {
-    command: "memory",
-    description: "Private automatic memory status and controls",
-    group: false,
-  },
-  {
-    command: "status",
-    description: "Show harness, model, memory, tools and session",
-    group: true,
-  },
-  {
-    command: "telemetry",
-    description: "Show usage for this private chat",
-    group: false,
-  },
-  { command: "help", description: "Show Fio commands", group: true },
-];
+export const TELEGRAM_COMMANDS = telegramMenuCommands();
 const CAPTION_LIMIT = 1024;
 const API = "https://api.telegram.org";
 const FILE_CAP = 10 * 1024 * 1024;
