@@ -416,6 +416,53 @@ test("a hung task times out and releases the worker for another schedule", (t) =
     }
   }));
 
+test("bot-wide Smart Cron timeout applies to all schedules and respects per-schedule overrides", () =>
+  withDir("fio-bot-timeout-", async (dir) => {
+    const botWide = await harness(
+      dir,
+      fakeBot(dir, { smartCronTimeoutMinutes: 30 }),
+    );
+    try {
+      createSchedule(botWide.store, scope, "first", once, T0, {});
+      createSchedule(botWide.store, scope, "second", once, T0, {});
+      botWide.clock.now = due;
+      await botWide.relay.tick();
+      assert.deepEqual(
+        botWide.store
+          .all<{ timeout_minutes: number | null }>(
+            "SELECT timeout_minutes FROM agent_runs ORDER BY id",
+          )
+          .map((run) => run.timeout_minutes),
+        [30, 30],
+      );
+    } finally {
+      await botWide.close();
+    }
+
+    await withDir("fio-bot-timeout-map-", async (dir2) => {
+      const mixed = await harness(
+        dir2,
+        fakeBot(dir2, { smartCronTimeoutMinutes: { default: 25, 1: 45 } }),
+      );
+      try {
+        createSchedule(mixed.store, scope, "first", once, T0, {});
+        createSchedule(mixed.store, scope, "second", once, T0, {});
+        mixed.clock.now = due;
+        await mixed.relay.tick();
+        assert.deepEqual(
+          mixed.store
+            .all<{ timeout_minutes: number | null }>(
+              "SELECT timeout_minutes FROM agent_runs ORDER BY id",
+            )
+            .map((run) => run.timeout_minutes),
+          [45, 25],
+        );
+      } finally {
+        await mixed.close();
+      }
+    });
+  }));
+
 test("shutdown can interrupt a task still initializing its harness", () =>
   withDir("fio-start-", async (dir) => {
     const bot = fakeBot(dir);

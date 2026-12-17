@@ -398,15 +398,24 @@ export function claimAgentRun(
   store: Store,
   bot: string,
   now: number,
-  timeoutMinutes?: Readonly<Record<number, number>>,
+  timeoutMinutes?: import("../config.js").SmartCronTimeouts,
 ) {
+  const botDefault =
+    typeof timeoutMinutes === "number"
+      ? timeoutMinutes
+      : (timeoutMinutes?.default ?? null);
+  const overrides =
+    typeof timeoutMinutes === "object" && timeoutMinutes !== null
+      ? timeoutMinutes
+      : {};
   return store.get<AgentRun>(
     `UPDATE agent_runs SET state='running',updated_at=?,
-       timeout_minutes=json_extract(?, '$."' || schedule_id || '"')
+       timeout_minutes=COALESCE(json_extract(?, '$."' || schedule_id || '"'), ?)
      WHERE id=(SELECT id FROM agent_runs WHERE bot=? AND state='queued' ORDER BY id LIMIT 1)
      RETURNING id,schedule_id,chat_id,text,model,effort,timeout_minutes`,
     now,
-    JSON.stringify(timeoutMinutes ?? {}),
+    JSON.stringify(overrides),
+    botDefault,
     bot,
   );
 }

@@ -67,89 +67,171 @@ export async function guidedSetup(
   let web: { initial: WebSettings; draft: WebSettings } | undefined;
 
   async function cronSection() {
-    const database = join(before.dataDir, "fio.sqlite");
-    if (!existsSync(database)) {
-      console.log("No Smart Cron tasks found.");
+    const names = preview(doc).bots.map((bot) => bot.name);
+    if (!names.length) {
+      console.log("No bots configured yet.");
       return;
     }
-    const db = new DatabaseSync(database, { readOnly: true });
-    const rows = (() => {
-      try {
-        return db
-          .prepare(
-            "SELECT id,bot FROM schedules WHERE kind='agent' ORDER BY id",
-          )
-          .all() as { id: number; bot: string }[];
-      } finally {
-        db.close();
-      }
-    })();
-    const names = preview(doc).bots.map((bot) => bot.name);
+    const database = join(before.dataDir, "fio.sqlite");
+    const rows = existsSync(database)
+      ? (() => {
+          const db = new DatabaseSync(database, { readOnly: true });
+          try {
+            return db
+              .prepare(
+                "SELECT id,bot FROM schedules WHERE kind='agent' ORDER BY id",
+              )
+              .all() as { id: number; bot: string }[];
+          } finally {
+            db.close();
+          }
+        })()
+      : [];
     const tasks = rows.flatMap(({ id, bot }) => {
       const name = bot.slice(bot.lastIndexOf(":") + 1);
       const index = names.indexOf(name);
       return index === -1 ? [] : [{ id, name, index }];
     });
-    if (!tasks.length) {
-      console.log("No Smart Cron tasks found.");
-      return;
-    }
     const work = doc.clone();
     const path = (index: number) => [
       "bots",
       index,
       "smart_cron_timeout_minutes",
     ];
-    const overrides = (index: number): Record<number, number> => {
+    const readTimeouts = (
+      index: number,
+    ): { botDefault?: number; overrides: Record<number, number> } => {
       const node = work.getIn(path(index), true);
-      return isMap(node) ? node.toJSON() : {};
+      if (isMap(node)) {
+        const raw = node.toJSON() as Record<string, unknown>;
+        const overrides: Record<number, number> = {};
+        let botDefault: number | undefined;
+        for (const [k, v] of Object.entries(raw)) {
+          if (typeof v !== "number") continue;
+          if (k === "default") botDefault = v;
+          else if (/^[1-9]\d*$/.test(k)) overrides[Number(k)] = v;
+        }
+        return { botDefault, overrides };
+      }
+      const scalar = work.getIn(path(index));
+      if (typeof scalar === "number")
+        return { botDefault: scalar, overrides: {} };
+      return { overrides: {} };
+    };
+    const writeTimeouts = (
+      index: number,
+      botDefault: number | undefined,
+      overrides: Record<number, number>,
+    ) => {
+      const hasOverrides = Object.keys(overrides).length > 0;
+      if (botDefault === undefined && !hasOverrides) {
+        work.deleteIn(path(index));
+      } else if (botDefault !== undefined && !hasOverrides) {
+        work.setIn(path(index), botDefault);
+      } else {
+        const map = new Map<string, number>();
+        if (botDefault !== undefined) map.set("default", botDefault);
+        for (const [k, v] of Object.entries(overrides)) map.set(k, v);
+        const node = work.createNode(map);
+        if (isMap(node)) node.flow = true;
+        work.setIn(path(index), node);
+      }
     };
     for (;;) {
       console.log("\nSmart Cron timeouts");
-      for (const task of tasks) {
-        const minutes = overrides(task.index)[task.id];
+      console.log("Bot defaults (all Smart Crons):");
+      names.forEach((name, index) => {
+        const { botDefault } = readTimeouts(index);
         console.log(
-          `#${task.id} · ${task.name} · ${minutes ?? DEFAULT_TASK_TIMEOUT_MINUTES} min${minutes == null ? " (default)" : ""}`,
+          `  ${name} · ${botDefault ?? DEFAULT_TASK_TIMEOUT_MINUTES} min${botDefault == null ? " (default)" : ""}`,
         );
+      });
+      if (tasks.length) {
+        console.log("Task overrides:");
+        for (const task of tasks) {
+          const { botDefault, overrides } = readTimeouts(task.index);
+          const override = overrides[task.id];
+          const effective =
+            override ?? botDefault ?? DEFAULT_TASK_TIMEOUT_MINUTES;
+          const suffix =
+            override != null
+              ? ""
+              : botDefault != null
+                ? " (bot default)"
+                : " (default)";
+          console.log(
+            `  #${task.id} · ${task.name} · ${effective} min${suffix}`,
+          );
+        }
       }
       console.log(SECTION_END);
-      const choice = (await io.ask("Schedule ID")).trim();
+      const choice = (
+        await io.ask(tasks.length ? "Bot name or schedule ID" : "Bot name")
+      ).trim();
       if (sectionAction(choice) === "back") return;
       if (sectionAction(choice) === "save") {
         doc = work;
         return;
       }
-      const task = tasks.find(
-        (task) => /^[1-9]\d*$/.test(choice) && task.id === Number(choice),
-      );
-      if (!task) {
-        if (choice) console.log("Invalid schedule ID.");
+      const isNumeric = /^[1-9]\d*$/.test(choice);
+      const task = isNumeric
+        ? tasks.find((t) => t.id === Number(choice))
+        : undefined;
+      const botIndex =
+        task === undefined
+          ? names.findIndex((n) => n.toLowerCase() === choice.toLowerCase())
+          : -1;
+      if (!task && botIndex === -1) {
+        if (choice)
+          console.log(
+            isNumeric
+              ? "Invalid schedule ID."
+              : "Invalid bot name or schedule ID.",
+          );
         continue;
       }
-      const answer = (
-        await io.ask(
-          `Timeout in minutes (1-${MAX_TASK_TIMEOUT_MINUTES}; default resets to ${DEFAULT_TASK_TIMEOUT_MINUTES}; Enter keeps current)`,
+      if (task) {
+        const { botDefault, overrides } = readTimeouts(task.index);
+        const fallback = botDefault ?? DEFAULT_TASK_TIMEOUT_MINUTES;
+        const answer = (
+          await io.ask(
+            `Timeout in minutes (1-${MAX_TASK_TIMEOUT_MINUTES}; default resets to ${fallback}; Enter keeps current)`,
+          )
         )
-      )
-        .trim()
-        .toLowerCase();
-      if (!answer) continue;
-      const minutes = answer === "default" ? null : Number(answer);
-      if (
-        minutes !== null &&
-        (!/^[1-9]\d*$/.test(answer) || minutes > MAX_TASK_TIMEOUT_MINUTES)
-      ) {
-        console.log("Invalid timeout.");
-        continue;
-      }
-      const values = overrides(task.index);
-      if (minutes === null) delete values[task.id];
-      else values[task.id] = minutes;
-      if (!Object.keys(values).length) work.deleteIn(path(task.index));
-      else {
-        const node = work.createNode(values);
-        if (isMap(node)) node.flow = true;
-        work.setIn(path(task.index), node);
+          .trim()
+          .toLowerCase();
+        if (!answer) continue;
+        const minutes = answer === "default" ? null : Number(answer);
+        if (
+          minutes !== null &&
+          (!/^[1-9]\d*$/.test(answer) || minutes > MAX_TASK_TIMEOUT_MINUTES)
+        ) {
+          console.log("Invalid timeout.");
+          continue;
+        }
+        if (minutes === null) delete overrides[task.id];
+        else overrides[task.id] = minutes;
+        writeTimeouts(task.index, botDefault, overrides);
+      } else {
+        const botName = names[botIndex];
+        const { overrides } = readTimeouts(botIndex);
+        const answer = (
+          await io.ask(
+            `Timeout in minutes for all ${botName} Smart Crons (1-${MAX_TASK_TIMEOUT_MINUTES}; default resets to ${DEFAULT_TASK_TIMEOUT_MINUTES}; Enter keeps current)`,
+          )
+        )
+          .trim()
+          .toLowerCase();
+        if (!answer) continue;
+        const minutes = answer === "default" ? undefined : Number(answer);
+        if (
+          minutes !== undefined &&
+          (!/^[1-9]\d*$/.test(answer) || minutes > MAX_TASK_TIMEOUT_MINUTES)
+        ) {
+          console.log("Invalid timeout.");
+          continue;
+        }
+        writeTimeouts(botIndex, minutes, overrides);
       }
     }
   }

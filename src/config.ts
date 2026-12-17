@@ -117,7 +117,7 @@ export interface BotConfig {
     maxContextTokens: number;
   };
   approvals: { timeoutMinutes: number; antigravityMode?: AntigravityMode };
-  smartCronTimeoutMinutes?: Readonly<Record<number, number>>;
+  smartCronTimeoutMinutes?: SmartCronTimeouts;
   /** Send a short line per tool call. Off by default (WhatsApp budgets are small). */
   progressMessages: boolean;
   /** Operator persona name: `<dataDir>/souls/<name>.md`, read once at start. */
@@ -153,6 +153,19 @@ export function botDefaults(name: string, dataDir: string): BotConfig {
 
 export const DEFAULT_TASK_TIMEOUT_MINUTES = 15;
 export const MAX_TASK_TIMEOUT_MINUTES = 1440;
+export type SmartCronTimeoutMap = Readonly<{
+  default?: number;
+  [scheduleId: number]: number | undefined;
+}>;
+export type SmartCronTimeouts = number | SmartCronTimeoutMap;
+export function smartCronTimeoutFor(
+  timeouts: SmartCronTimeouts | undefined,
+  scheduleId: number,
+): number | null {
+  if (typeof timeouts === "number") return timeouts;
+  if (!timeouts) return null;
+  return timeouts[scheduleId] ?? timeouts.default ?? null;
+}
 export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/i;
 export const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
 // Existing ${VAR} references can name variables longer than token_env allows.
@@ -843,27 +856,44 @@ export function inspectConfig(
       problems.push(
         `${path}.approvals.antigravity_mode must be default or auto`,
       );
+    const isValidTimeoutMinutes = (minutes: unknown): minutes is number =>
+      typeof minutes === "number" &&
+      Number.isInteger(minutes) &&
+      minutes >= 1 &&
+      minutes <= MAX_TASK_TIMEOUT_MINUTES;
     const timeouts = value.smart_cron_timeout_minutes;
-    const smartCronTimeoutMinutes: Record<number, number> = {};
+    let smartCronTimeoutMinutes: SmartCronTimeouts | undefined;
     if (timeouts !== undefined) {
       const field = `${path}.smart_cron_timeout_minutes`;
-      if (!isMap(timeouts))
-        problems.push(field + " must map schedule IDs to minutes");
-      else
+      if (typeof timeouts === "number") {
+        if (isValidTimeoutMinutes(timeouts)) smartCronTimeoutMinutes = timeouts;
+        else
+          problems.push(
+            `${field} must be whole minutes from 1 to ${MAX_TASK_TIMEOUT_MINUTES}`,
+          );
+      } else if (!isMap(timeouts)) {
+        problems.push(
+          `${field} must be whole minutes (1-${MAX_TASK_TIMEOUT_MINUTES}) or a map of schedule IDs (or default) to minutes`,
+        );
+      } else {
+        const map: { default?: number; [scheduleId: number]: number } = {};
         for (const [id, minutes] of Object.entries(timeouts)) {
-          if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))
-            problems.push(field + " must use positive integer schedule IDs");
-          else if (
-            typeof minutes !== "number" ||
-            !Number.isInteger(minutes) ||
-            minutes < 1 ||
-            minutes > MAX_TASK_TIMEOUT_MINUTES
+          if (
+            id !== "default" &&
+            (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))
           )
+            problems.push(
+              field + " must use positive integer schedule IDs or default",
+            );
+          else if (!isValidTimeoutMinutes(minutes))
             problems.push(
               `${field} values must be whole minutes from 1 to ${MAX_TASK_TIMEOUT_MINUTES}`,
             );
-          else smartCronTimeoutMinutes[Number(id)] = minutes;
+          else if (id === "default") map.default = minutes;
+          else map[Number(id)] = minutes;
         }
+        smartCronTimeoutMinutes = map;
+      }
     }
     const positive = (n: number) => n > 0;
     const token = isMap(value.channel) ? value.channel.token_env : undefined;
@@ -958,7 +988,9 @@ export function inspectConfig(
           "a positive number",
         ),
       },
-      ...(timeouts === undefined ? {} : { smartCronTimeoutMinutes }),
+      ...(smartCronTimeoutMinutes === undefined
+        ? {}
+        : { smartCronTimeoutMinutes }),
       progressMessages: bool(
         value.progress_messages,
         `${path}.progress_messages`,

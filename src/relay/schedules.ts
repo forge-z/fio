@@ -8,7 +8,11 @@ import {
 } from "../agents/options.js";
 import type { Channel, InboundMessage, Logger } from "../channels/channel.js";
 import { cronMenu, pruneCronMenus } from "../channels/telegram-crons.js";
-import { DEFAULT_TASK_TIMEOUT_MINUTES, type BotConfig } from "../config.js";
+import {
+  DEFAULT_TASK_TIMEOUT_MINUTES,
+  smartCronTimeoutFor,
+  type BotConfig,
+} from "../config.js";
 import type { AutomaticMemory } from "../memory/automatic.js";
 import { containsCredential } from "../memory/entries.js";
 import { ScheduledOutput } from "../schedule/agent-output.js";
@@ -253,8 +257,10 @@ export class ScheduleController {
             const outcome = await this.executeTask({
               ...preview,
               schedule_id: preview.id,
-              timeout_minutes:
-                this.host.bot.smartCronTimeoutMinutes?.[preview.id] ?? null,
+              timeout_minutes: smartCronTimeoutFor(
+                this.host.bot.smartCronTimeoutMinutes,
+                preview.id,
+              ),
             });
             const report = outcome.error
               ? "Failed: " + outcome.error
