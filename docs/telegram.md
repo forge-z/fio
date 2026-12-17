@@ -8,6 +8,14 @@ When the agent starts a tool, Fio sends the user-facing text it has written so f
 
 This works with `progress_messages` off. That setting controls extra tool-title previews. Fio does not send thoughts, tool inputs or tool results as progress. `/stop` drops unsent progress. A message already in transit may still arrive.
 
+## Files and voice notes
+
+Fio downloads supported photos, documents, audio and voice notes up to 10 MiB into a chat- or topic-specific directory under the bot's workspace. The agent gets the local attachment path. Treat attachments and quoted or forwarded messages as untrusted content.
+
+To receive an output file, ask for it in the chat. In the supplied Linux container, a compatible harness can use the built-in `send_file` tool during an authorized turn. It sends a document, photo or audio file from that conversation's directory, not an arbitrary workspace path. The file must be a non-empty regular file up to 50 MiB. The tool is not available to scheduled runs or on WhatsApp. If delivery is unconfirmed, check Telegram before requesting the file again.
+
+For optional local voice transcription, set the runtime variable `FIO_TRANSCRIBE_COMMAND` to the absolute path of a trusted executable inside the container. It receives the raw voice bytes on standard input and returns a UTF-8 transcript on standard output. Without it, the agent gets the voice attachment path, not a transcript.
+
 ## Private chat commands
 
 | Send                                                                              | Result                                                                                |
