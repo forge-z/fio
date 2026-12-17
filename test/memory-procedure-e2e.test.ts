@@ -156,7 +156,7 @@ test("a procedure learned without any save request is reused, corrected, kept ac
             "SELECT 1 FROM memory_facts WHERE kind='procedure' AND text=?",
             revised,
           ),
-        "corrected in place",
+        "corrected procedure",
       );
       const review = records().at(-1)!;
       assert.ok(
@@ -164,8 +164,9 @@ test("a procedure learned without any save request is reused, corrected, kept ac
         JSON.stringify(review.previous),
       );
       assert.equal(
-        second.store.all("SELECT * FROM memory_facts WHERE kind='procedure'")
-          .length,
+        second.store.all(
+          "SELECT * FROM memory_facts WHERE kind='procedure' AND active=1",
+        ).length,
         1,
       );
       await second.channel.push("/new", "42", "r4");
@@ -203,8 +204,9 @@ test("a procedure learned without any save request is reused, corrected, kept ac
       await second.relay.idle();
       assert.doesNotMatch(last(), /Learned owner procedure|responsáveis/);
       assert.equal(
-        second.store.all("SELECT * FROM memory_facts WHERE kind='procedure'")
-          .length,
+        second.store.all(
+          "SELECT * FROM memory_facts WHERE kind='procedure' AND active=1",
+        ).length,
         0,
       );
     } finally {

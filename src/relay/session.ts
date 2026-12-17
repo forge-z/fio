@@ -28,6 +28,7 @@ import {
 } from "../harness-selector.js";
 import type { AutomaticMemory } from "../memory/automatic.js";
 import { MemoryFiles } from "../memory/files.js";
+import { handoffMinTime } from "../memory/handoff.js";
 import { listProfiles } from "../profiles.js";
 import { startReactions } from "../reactions/server.js";
 import type { SessionRow, Store } from "../store.js";
@@ -103,7 +104,13 @@ export class SessionController {
     const args = this.serverScript("memory");
     args.push("--dir", this.host.bot.memoryDir);
     if (this.host.bot.timezone) args.push("--timezone", this.host.bot.timezone);
-    if (chat) args.push("--handoff-scope", chat.key);
+    if (chat)
+      args.push(
+        "--handoff-scope",
+        chat.key,
+        "--handoff-ttl-hours",
+        String(this.host.bot.handoffTtlHours),
+      );
     return { name: "fio-memory", command: process.execPath, args, env: [] };
   }
 
@@ -564,6 +571,7 @@ export class SessionController {
     return new MemoryFiles(this.host.bot.memoryDir, {
       now: this.host.now,
       handoffScope: chat.key,
+      handoffTtlHours: this.host.bot.handoffTtlHours,
     });
   }
 
@@ -665,7 +673,11 @@ export class SessionController {
     signal.throwIfAborted();
     const handoff =
       row.turns === 0
-        ? this.host.store.latestHandoff(this.host.bot.name, chat.key)?.text
+        ? this.host.store.latestHandoff(
+            this.host.bot.name,
+            chat.key,
+            handoffMinTime(this.host.now(), this.host.bot.handoffTtlHours),
+          )?.text
         : undefined;
     return { agent, row, handoff };
   }

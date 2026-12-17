@@ -21,6 +21,10 @@ import {
 import { webVariables } from "./web/config.js";
 import { ATTACHMENT_URL_DEFAULTS } from "./channels/channel.js";
 import {
+  DEFAULT_HANDOFF_TTL_HOURS,
+  validHandoffTtl,
+} from "./memory/handoff.js";
+import {
   WHATSAPP_AGENT_DEFAULTS,
   type WhatsAppAgentConfig,
 } from "./channels/whatsapp-agent.js";
@@ -110,6 +114,7 @@ export interface BotConfig {
   agent: AgentConfig;
   mcpServers: McpServerConfig[];
   memoryDir: string;
+  handoffTtlHours: number;
   session: {
     idleRotateHours: number;
     maxTurns: number;
@@ -145,6 +150,7 @@ export function botDefaults(name: string, dataDir: string): BotConfig {
     },
     mcpServers: [],
     memoryDir: join(dataDir, "bots", name, "memory"),
+    handoffTtlHours: DEFAULT_HANDOFF_TTL_HOURS,
     session: { idleRotateHours: 6, maxTurns: 40, maxContextTokens: 100_000 },
     approvals: { timeoutMinutes: 10 },
     progressMessages: false,
@@ -797,6 +803,7 @@ export function inspectConfig(
         "agent",
         "mcp_servers",
         "memory_dir",
+        "handoff_ttl_hours",
         "session",
         "approvals",
         "smart_cron_timeout_minutes",
@@ -949,6 +956,14 @@ export function inspectConfig(
         dataDir,
       ),
       memoryDir: directory("memory_dir", value.memory_dir, defaults.memoryDir),
+      handoffTtlHours: num(
+        value.handoff_ttl_hours,
+        `${path}.handoff_ttl_hours`,
+        problems,
+        DEFAULT_HANDOFF_TTL_HOURS,
+        validHandoffTtl,
+        "a positive whole number of hours",
+      ),
       session: {
         idleRotateHours: num(
           session.idle_rotate_hours,

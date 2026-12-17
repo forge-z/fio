@@ -145,6 +145,37 @@ test("Team edits multiple tags, keeps or clears them, and replaces old HTTP sett
     }
   }));
 
+test("o editor do bot configura e restaura a validade do handoff", async (t) =>
+  isolated("fio-sections-handoff-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "pesquisa",
+            teams: ["research"],
+            agent: { command: process.execPath },
+          },
+        ],
+      }),
+    );
+    const edit = ["2", "2", "1", "5"];
+    const save = ["s", "s", "s"];
+    const server = await restarts(file);
+    try {
+      assert.equal(loadConfig(file, {}).bots[0].handoffTtlHours, 24);
+      await drive(file, [...edit, "0", "5", "6", ...save]);
+      assert.match(output.join("\n"), /Invalid handoff TTL/);
+      assert.equal(loadConfig(file, {}).bots[0].handoffTtlHours, 6);
+      await drive(file, [...edit, "default", ...save]);
+      assert.equal(loadConfig(file, {}).bots[0].handoffTtlHours, 24);
+    } finally {
+      server.close();
+    }
+  }));
+
 test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =>
   isolated("fio-sections-cron-", async (dir) => {
     const output = capture(t);

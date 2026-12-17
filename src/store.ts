@@ -750,12 +750,13 @@ export class Store {
     );
   }
 
-  /** The newest handoff summary written for this chat. */
-  latestHandoff(bot: string, chatId: string) {
+  /** The newest eligible handoff summary written for this chat. */
+  latestHandoff(bot: string, chatId: string, minCreatedAt: number) {
     return this.get<{ text: string; path: string }>(
-      "SELECT text, path FROM handoffs WHERE bot=? AND chat_id=? ORDER BY id DESC LIMIT 1",
+      "SELECT text, path FROM handoffs WHERE bot=? AND chat_id=? AND created_at>=? ORDER BY id DESC LIMIT 1",
       bot,
       chatId,
+      minCreatedAt,
     );
   }
 

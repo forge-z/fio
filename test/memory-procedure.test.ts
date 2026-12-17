@@ -336,7 +336,7 @@ test("a spontaneous correction replaces the seen version in place, A to B to A, 
   const rows = () =>
     store
       .all<{ source: number; topic: string }>(
-        "SELECT source,topic FROM memory_facts WHERE kind='procedure'",
+        "SELECT source,topic FROM memory_facts WHERE kind='procedure' AND active=1",
       )
       .map((r) => ({ ...r }));
   assert.deepEqual(rows(), [{ source: b, topic: "procedure:1" }]);
@@ -532,7 +532,7 @@ test("at most 16 procedures per owner are kept, newest first, and the catalog li
   );
   const kept = ctx.store
     .all<{ text: string }>(
-      "SELECT text FROM memory_facts WHERE kind='procedure'",
+      "SELECT text FROM memory_facts WHERE kind='procedure' AND active=1",
     )
     .map((r) => r.text);
   assert.equal(kept.length, 16);
@@ -562,7 +562,7 @@ test("learned procedure text stays within 8 KiB per owner", async (t) => {
     await ctx.settle();
   }
   const total = ctx.store.get<{ n: number; b: number }>(
-    "SELECT count(*) n, sum(length(CAST(text AS BLOB))) b FROM memory_facts WHERE kind='procedure'",
+    "SELECT count(*) n, sum(length(CAST(text AS BLOB))) b FROM memory_facts WHERE kind='procedure' AND active=1",
   )!;
   assert.ok(total.b <= 8192, String(total.b));
   let expected = 0;
@@ -703,7 +703,7 @@ test("a recently used procedure outlives newer unused ones at the cap", async (t
   await learnMany(ctx, [flow(NAMES[16])]);
   const kept = ctx.store
     .all<{ text: string }>(
-      "SELECT text FROM memory_facts WHERE kind='procedure'",
+      "SELECT text FROM memory_facts WHERE kind='procedure' AND active=1",
     )
     .map((r) => r.text);
   assert.ok(kept.includes(flow("Alfa")));
@@ -734,7 +734,9 @@ for (const limit of ["count", "bytes"])
           .all<{
             text: string;
             meta: string;
-          }>("SELECT text,meta FROM memory_facts WHERE kind='procedure'")
+          }>(
+            "SELECT text,meta FROM memory_facts WHERE kind='procedure' AND active=1",
+          )
           .map((r) => ({ text: r.text, meta: JSON.parse(r.meta) }));
       assert.equal(rows().length, n);
       for (const name of NAMES.slice(0, n)) {

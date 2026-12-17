@@ -40,7 +40,7 @@ test("natural PT-BR evidence survives /new, transcript erasure, restart and a re
       assert.deepEqual(
         first.store
           .all<{ kind: string; text: string }>(
-            "SELECT kind,text FROM memory_facts ORDER BY source",
+            "SELECT kind,text FROM memory_facts WHERE active=1 ORDER BY source",
           )
           .map((row) => ({ ...row })),
         [
@@ -61,8 +61,9 @@ test("natural PT-BR evidence survives /new, transcript erasure, restart and a re
     try {
       assert.equal(next.store.all("SELECT * FROM transcripts").length, 0);
       assert.equal(
-        next.store.all("SELECT * FROM memory_facts WHERE consolidated=1")
-          .length,
+        next.store.all(
+          "SELECT * FROM memory_facts WHERE active=1 AND consolidated=1",
+        ).length,
         5,
       );
       const reader = fakeBot(
