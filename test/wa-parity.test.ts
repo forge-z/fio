@@ -184,13 +184,15 @@ for (const status of ["completed", "failed"])
       const h = await f.start();
       try {
         await h.say("/crons agent once 5 check");
+        const sent = f.texts.length;
         const response = await h.say("/crons run 1");
         assert.match(response, /Queued/);
         assert.doesNotMatch(response, /progress|NOTHING/);
         const history = await h.say("/crons history 1");
-        assert.match(history, /failed.*Agent returned no completion report\./);
+        assert.match(history, /· silent$/);
         assert.doesNotMatch(history, /progress|NOTHING/);
-        assert.equal(f.texts.filter((x) => x.includes("failed.")).length, 1);
+        assert.equal(f.texts.filter((x) => x.includes("failed.")).length, 0);
+        assert.deepEqual(f.texts.slice(sent), [response, history]);
       } finally {
         await h.close();
       }

@@ -314,13 +314,10 @@ for (const response of [
             assert.equal(h.channel.sent.length, 1);
             assert.match(h.channel.texts()[0], /failed/);
           } else if (response === "NOTHING") {
-            assert.equal(row.state, "failed");
+            assert.equal(row.state, "silent");
             assert.equal(row.result, null);
-            assert.match(row.error!, /^Agent returned no completion report\./);
-            assert.match(row.error!, warning);
-            assert.deepEqual(h.channel.texts(), [
-              "Agent task #1 failed. Check /crons history.",
-            ]);
+            assert.equal(row.error, null);
+            assert.deepEqual(h.channel.texts(), []);
           } else {
             assert.equal(row.state, "succeeded");
             assert.equal(row.result, response);

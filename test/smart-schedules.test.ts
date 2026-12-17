@@ -228,7 +228,7 @@ test("completion commits delivery and run history once, preserving pre-conversio
   assert.throws(() => s.runScheduleNow(store, scope, id, 12), s.ScheduleError);
 });
 for (const [result, error, state] of [
-  [" NOTHING\n", undefined, "failed"],
+  [" NOTHING\n", undefined, "silent"],
   ["nothing", undefined, "succeeded"],
   ["   ", undefined, "failed"],
   ["NOTHING", "private error", "failed"],
@@ -246,6 +246,11 @@ for (const [result, error, state] of [
       assert.doesNotMatch(delivery!.text, /private|secret|NOTHING/);
       assert.ok(row.error);
       if (error) assert.equal(row.error, error);
+    } else if (state === "silent") {
+      assert.equal(delivery, undefined);
+      assert.equal(row.delivery, null);
+      assert.equal(row.result, null);
+      assert.equal(row.error, null);
     } else assert.equal(delivery?.text, result);
   });
 

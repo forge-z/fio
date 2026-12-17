@@ -101,7 +101,10 @@ test("scheduled ACP runs use bot defaults, scoped tools and independent sessions
       );
       for (const p of prompts(dir)) {
         assert.doesNotMatch(promptText(p), /private handoff/);
-        assert.match(promptText(p), /briefly confirm what you checked/);
+        assert.match(
+          promptText(p),
+          /If there is nothing to report, reply with exactly NOTHING\./,
+        );
       }
       assert.deepEqual(store.activeSession("test", "42"), session);
       assert.deepEqual(store.preferences("test", "42"), {
@@ -264,7 +267,7 @@ for (const [name, env, choices, text, reason] of [
   );
 
 for (const [response, incomplete, state] of [
-  ["  NOTHING \n", false, "failed"],
+  ["  NOTHING \n", false, "silent"],
   ["NOTHING.", false, "succeeded"],
   ["nothing", false, "succeeded"],
   ["NOTHING", true, "failed"],
@@ -293,6 +296,9 @@ for (const [response, incomplete, state] of [
             assert.equal(h.channel.sent.length, 1);
             assert.match(h.channel.texts()[0], /failed/i);
             assert.ok(row.error);
+          } else if (state === "silent") {
+            assert.deepEqual(h.channel.texts(), []);
+            assert.equal(row.error, null);
           } else assert.deepEqual(h.channel.texts(), [response.trim()]);
         } finally {
           await h.close();

@@ -1043,34 +1043,32 @@ for (const [name, updates, expected] of [
         }>("select state,result,error from agent_runs")!;
         assert.deepEqual(
           f.texts,
-          expected === null || expected === false
-            ? ["Agent task #1 failed. Check /crons history."]
-            : [expected],
+          expected === null
+            ? []
+            : expected === false
+              ? ["Agent task #1 failed. Check /crons history."]
+              : [expected],
         );
         assert.equal(
           row.state,
-          expected === null || expected === false ? "failed" : "succeeded",
-        );
-        assert.equal(
-          row.error,
           expected === null
-            ? "Agent returned no completion report."
-            : (diagnostics[name] ?? null),
+            ? "silent"
+            : expected === false
+              ? "failed"
+              : "succeeded",
         );
+        assert.equal(row.error, diagnostics[name] ?? null);
         assert.equal(row.result, expected || null);
         assert.equal(
           readAgentLog(dir).filter((l) => l.method === "session/prompt").length,
           1,
         );
-        if (name === "isolated")
-          f.store.run(
-            "UPDATE agent_runs SET state='silent',result='NOTHING',error=NULL",
-          ); // Legacy row.
         await f.poll(f.message("/crons"));
         await f.poll(f.callback(f.token(/Recent runs/)));
         assert.ok(!f.view().text.includes(narration));
         if (expected) assert.ok(f.view().text.includes(expected));
         if (!expected) assert.doesNotMatch(f.view().text, /NOTHING/);
+        if (expected === null) assert.match(f.view().text, /· Silent/);
       } finally {
         await f.close();
       }

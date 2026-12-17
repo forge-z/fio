@@ -183,6 +183,48 @@ test("preview requires fresh confirmation and leaves no scheduled effects", () =
     }
   }));
 
+test("a silent monitor preview leaves no run or delivery", () =>
+  withDir("notify-", async (dir) => {
+    const f = await fixture(dir, T0);
+    try {
+      createSchedule(f.store, scope, monitor, { cron: "* * * * *" }, T0, {});
+      f.answer("NOTHING");
+      await f.open();
+      await f.choose(/monitor/, /^Preview$/, /Confirm preview/);
+      assert.match(f.view(), /Preview[\s\S]*Silent \(NOTHING\)/);
+      assert.equal(f.store.get("select 1 from agent_runs"), undefined);
+      assert.equal(
+        f.store.get("select 1 from outbox where schedule_id is not null"),
+        undefined,
+      );
+    } finally {
+      await f.close();
+    }
+  }));
+
+test("a routine marker is not part of the silent token", () =>
+  withDir("notify-", async (dir) => {
+    const f = await fixture(dir, T0);
+    try {
+      createSchedule(f.store, scope, monitor, { cron: "* * * * *" }, T0, {});
+      const answer = "[routine]\nNOTHING";
+      f.answer(answer);
+      await f.tick();
+      const row = f.store.get<{
+        state: string;
+        routine: number;
+        result: string;
+      }>("SELECT state,routine,result FROM agent_runs");
+      assert.deepEqual(
+        { ...row },
+        { state: "succeeded", routine: 0, result: answer },
+      );
+      assert.deepEqual(f.texts, [answer]);
+    } finally {
+      await f.close();
+    }
+  }));
+
 test("literal preview never calls an agent or queues a delivery", () =>
   withDir("notify-", async (dir) => {
     const f = await fixture(dir, T0);

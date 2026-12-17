@@ -197,7 +197,7 @@ function readRunHistory(db: DatabaseSync, now: number) {
     const rows = db
       .prepare(
         `SELECT id, schedule_id, state, updated_at, duration_ms, error FROM agent_runs
-       WHERE state IN ('failed', 'unverified', 'uncertain', 'silent')
+       WHERE state IN ('failed', 'unverified', 'uncertain')
        ORDER BY updated_at DESC, id DESC LIMIT ?`,
       )
       .all(SAMPLE_SIZE);
@@ -224,9 +224,7 @@ function readRunHistory(db: DatabaseSync, now: number) {
         id: Number(row.id),
         scheduleId: Number(row.schedule_id),
         state:
-          row.state === "failed" ||
-          row.state === "unverified" ||
-          row.state === "silent"
+          row.state === "failed" || row.state === "unverified"
             ? row.state
             : "uncertain",
         updatedAt: time(row.updated_at),
@@ -236,10 +234,7 @@ function readRunHistory(db: DatabaseSync, now: number) {
           row.duration_ms >= 0
             ? row.duration_ms
             : null,
-        error:
-          row.state === "silent"
-            ? "No completion report (legacy silent outcome; result unverified)."
-            : runError(row.error),
+        error: runError(row.error),
       })),
     } as const;
   } catch {
@@ -500,7 +495,7 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
   if (sqlite.status === "readable") {
     const { runs, outbox } = sqlite;
     lines.push(
-      `  Smart Cron runs: ${runs.status === "readable" ? `${runs.recent.length} recent failed, unverified, uncertain or silent` : runs.status}`,
+      `  Smart Cron runs: ${runs.status === "readable" ? `${runs.recent.length} recent failed, unverified or uncertain` : runs.status}`,
     );
     for (const run of runs.recent)
       lines.push(

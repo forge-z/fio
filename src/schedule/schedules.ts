@@ -456,16 +456,16 @@ export function finishAgentRun(
   const error =
     outcome.error !== undefined
       ? outcome.error || "Agent task failed"
-      : result === "NOTHING"
-        ? "Agent returned no completion report."
-        : result
-          ? null
-          : "Empty agent response";
+      : result
+        ? null
+        : "Empty agent response";
   const state = outcome.interrupted
     ? "uncertain"
     : error
       ? "failed"
-      : "succeeded";
+      : result === "NOTHING"
+        ? "silent"
+        : "succeeded";
   return transaction(store.db, () => {
     // Compare only the last non-duplicate run. Alerts, failed deliveries,
     // manual runs and changed task definitions all break the chain.
@@ -508,7 +508,7 @@ export function finishAgentRun(
       run.schedule_id,
     );
     if (!finished.changes) return false;
-    if (!duplicate && state !== "uncertain") {
+    if (!duplicate && state !== "silent" && state !== "uncertain") {
       const text =
         state === "failed"
           ? `Agent task #${run.schedule_id} failed. Check /crons history.`
