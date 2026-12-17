@@ -164,9 +164,9 @@ for (const status of ["completed", "failed"])
         assert.match(response, /Queued/);
         assert.doesNotMatch(response, /progress|NOTHING/);
         const history = await h.say("/crons history 1");
-        assert.match(history, /silent/);
+        assert.match(history, /failed.*Agent returned no completion report\./);
         assert.doesNotMatch(history, /progress|NOTHING/);
-        assert.equal(f.texts.filter((x) => x.includes("failed.")).length, 0);
+        assert.equal(f.texts.filter((x) => x.includes("failed.")).length, 1);
       } finally {
         await h.close();
       }

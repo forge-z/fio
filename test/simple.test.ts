@@ -49,7 +49,7 @@ async function listening(t: TestContext, file: string) {
   t.after(() => server.close());
 }
 
-test("root menu has exactly three sections and vertical s; b and q are invalid there, s without changes does not restart, and section b discards", async (t) =>
+test("root menu lists the setup sections and vertical s; b and q are invalid there, s without changes does not restart, and section b discards", async (t) =>
   withDir("fio-simple-root-", async (dir) => {
     const file = join(dir, "fio.yaml");
     const { output } = await session(t, file, ["2", "s", "b", "q", "s"]);
@@ -60,6 +60,7 @@ test("root menu has exactly three sections and vertical s; b and q are invalid t
         "1 - Harnesses",
         "2 - Bots",
         "3 - Search & extract",
+        "4 - Smart Cron timeouts",
         "s - Save and restart",
       ],
     );
