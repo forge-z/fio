@@ -918,7 +918,8 @@ test("redirected setup rejects the removed Login shortcut without saving", (t) =
   const { dir, env, config } = fixture(t, "opencode");
   const file = join(dir, "profiles/index.json");
   writeFileSync(file, "[]");
-  const result = setupCli(env.HOME, "1\n4\nb\ns\n", env, true, dir, config);
+  const result = setupCli(env.HOME, "1\n5\nb\ns\n", env, true, dir, config);
+  assert.match(result.stdout, /^4 - Check for updates$/m);
   assert.match(result.stdout + result.stderr, /Invalid choice/);
   assert.doesNotMatch(result.stdout, /Fake login>|OpenCode login method/);
   assert.equal(readFileSync(file, "utf8"), "[]");

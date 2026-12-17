@@ -147,7 +147,7 @@ test("root and sections offer only the save contract, never q", async (t) =>
     assert.match(text, /1 - New\n/);
     assert.doesNotMatch(
       text,
-      /Add account|Remove account|Rename tag|Uninstall harness|Edit bot|Delete bot/,
+      /Add account|Remove account|Rename tag|Uninstall harness|Check for updates|Edit bot|Delete bot/,
     );
     assert.match(text, /1 - New bot/);
     assert.match(text, /Primary provider\s+None/);
@@ -190,6 +190,72 @@ test("harness actions appear only when applicable; New and Add account save and 
       readFileSync(join(dir, "data/profiles/index.json"), "utf8"),
     ) as Array<{ name: string }>;
     assert.deepEqual(index.map((p) => p.name).sort(), ["personal", "work"]);
+  }));
+
+test("Check for updates lists every installed harness and only installs a confirmed newer version", async (t) =>
+  isolated("fio-update-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const root = join(dir, "data/harnesses");
+    const manifests = (preset: string, name: string, version: string) => {
+      const path = join(root, preset, "node_modules", name, "package.json");
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify({ version }));
+      return path;
+    };
+    const claude = manifests("claude", "@anthropic-ai/claude-code", "2.1.9");
+    const adapter = manifests(
+      "claude",
+      "@agentclientprotocol/claude-agent-acp",
+      "0.118.1",
+    );
+    for (const id of ["opencode", "agy", "copilot"]) {
+      const bin = join(root, id, "node_modules/.bin");
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, id), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    }
+    manifests("opencode", "opencode-ai", "1.19.6");
+    manifests("copilot", "@github/copilot", "1.0.128");
+    const versions = new Map([
+      ["@anthropic-ai/claude-code", "2.1.10"],
+      ["@agentclientprotocol/claude-agent-acp", "0.117.9"],
+      ["@github/copilot", "1.0.128"],
+    ]);
+    const lookedUp: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      const name = decodeURIComponent(new URL(url).pathname.split("/")[1]);
+      lookedUp.push(name);
+      const version = versions.get(name);
+      return version
+        ? Response.json({ version })
+        : new Response(null, { status: 503 });
+    });
+    process.env.PATH = `${dir}:/usr/bin:/bin`;
+    writeFileSync(
+      join(dir, "npm"),
+      `#!/bin/sh
+[ "$#" -eq 7 ] && [ "$1 $2" = "install --prefix" ] && [ "$6 $7" = "--save-exact @anthropic-ai/claude-code@2.1.10" ] || exit 1
+printf '%s' '{"version":"2.1.10"}' > "$3/node_modules/@anthropic-ai/claude-code/package.json"
+`,
+      { mode: 0o700 },
+    );
+    await drive(file, ["1", "4", "1", "n", "b", "b", "s"]);
+    assert.equal(JSON.parse(readFileSync(claude, "utf8")).version, "2.1.9");
+    assert.deepEqual(
+      lookedUp.sort(),
+      [...versions.keys(), "opencode-ai"].sort(),
+    );
+    await drive(file, ["1", "4", "1", "yes", "b", "s"]);
+    const text = output.join("\n");
+    assert.match(text, /@anthropic-ai\/claude-code: 2\.1\.9 → 2\.1\.10/);
+    assert.doesNotMatch(text, /0\.118\.1 → 0\.117\.9/);
+    assert.match(text, /OpenCode · could not check/);
+    assert.match(text, /GitHub Copilot · up to date/);
+    assert.match(text, /Antigravity CLI · bundled by Fio/);
+    assert.match(text, /Updated Claude Code\. Restart Fio/);
+    assert.equal(JSON.parse(readFileSync(claude, "utf8")).version, "2.1.10");
+    assert.equal(JSON.parse(readFileSync(adapter, "utf8")).version, "0.118.1");
+    assert.ok(!existsSync(file));
   }));
 
 test("bot drafts survive reopen, only root s publishes once and restarts", async (t) =>

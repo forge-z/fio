@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, lstatSync, mkdirSync, statSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -118,6 +125,20 @@ export const NEW_PRESETS = Object.keys(PRESETS).filter(
 export const isPiPreset = (id: string) => id === "pi" || id === "pimcp";
 
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
+
+const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+function newerVersion(latest: string, installed: string) {
+  const [core, pre] = installed.split("-", 2);
+  const next = latest.split(".").map(Number);
+  const current = core.split(".").map(Number);
+  for (let i = 0; i < next.length; i++) {
+    if (next[i] !== current[i]) return next[i] > current[i];
+  }
+  return !!pre;
+}
+
+type PackageUpdate = { name: string; current: string; latest: string };
 
 /**
  * ACP arguments for a preset installed under `prefix`. The Pi adapter always
@@ -243,10 +264,63 @@ export function harness(
   function installed(bots: readonly BotConfig[] = []) {
     return availability(bots) === "installed";
   }
+  const registryPackages = preset.packages
+    .filter((spec) => stableVersion.test(spec.slice(spec.lastIndexOf("@") + 1)))
+    .map((spec) => spec.slice(0, spec.lastIndexOf("@")));
+  function packageVersion(name: string) {
+    const relative = join("node_modules", name, "package.json");
+    const manifest = join(prefix, relative);
+    if (
+      canonicalPath(manifest) !== join(canonicalPath(prefix), relative) ||
+      !lstatSync(manifest).isFile()
+    )
+      throw new Error("Unsafe package manifest.");
+    const { version } = JSON.parse(readFileSync(manifest, "utf8")) as {
+      version?: unknown;
+    };
+    if (
+      typeof version !== "string" ||
+      !stableVersion.test(version.split("-", 1)[0]) ||
+      !/^[\d.]+(?:-[\da-z.-]+)?$/i.test(version)
+    )
+      throw new Error("Unknown installed package version.");
+    return version;
+  }
+  async function checkUpdates(
+    bots: readonly BotConfig[],
+    signal?: AbortSignal,
+  ) {
+    if (!installed(bots)) throw new Error("Harness is unavailable.");
+    if (!registryPackages.length) return undefined;
+    const requests = registryPackages.map((name) => ({
+      name,
+      current: packageVersion(name),
+    }));
+    const timeout = AbortSignal.timeout(10_000);
+    const versions = await Promise.all(
+      requests.map(async ({ name, current }) => {
+        const response = await fetch(
+          `https://registry.npmjs.org/${encodeURIComponent(name)}/latest`,
+          { signal: signal ? AbortSignal.any([signal, timeout]) : timeout },
+        );
+        if (!response.ok) throw new Error("Registry lookup failed.");
+        const { version: latest } = (await response.json()) as {
+          version?: string;
+        };
+        if (typeof latest !== "string" || !stableVersion.test(latest))
+          throw new Error("Invalid latest release version.");
+        return { name, current, latest };
+      }),
+    );
+    return versions.filter(({ latest, current }) =>
+      newerVersion(latest, current),
+    );
+  }
   function install(
     bots: readonly BotConfig[],
     source: NodeJS.ProcessEnv = process.env,
     verify = installed,
+    packages = preset.packages,
   ) {
     requireSafe(bots);
     mkdirSync(prefix, { recursive: true, mode: 0o700 });
@@ -279,7 +353,7 @@ export function harness(
         "--no-fund",
         "--save-exact",
         ...(preset.npmFlags ?? []),
-        ...preset.packages,
+        ...packages,
       ],
       {
         env: clean,
@@ -289,6 +363,31 @@ export function harness(
     requireSafe(bots);
     if (result.error || result.status !== 0 || !verify(bots))
       throw new Error("Installation failed.");
+  }
+  function update(
+    bots: readonly BotConfig[],
+    updates: readonly PackageUpdate[],
+  ) {
+    if (
+      !installed(bots) ||
+      updates.some(
+        ({ name, current, latest }) =>
+          !registryPackages.includes(name) ||
+          !stableVersion.test(latest) ||
+          packageVersion(name) !== current ||
+          !newerVersion(latest, current),
+      )
+    )
+      throw new Error("Installation changed. Check for updates again.");
+    if (!updates.length) return;
+    install(
+      bots,
+      process.env,
+      () =>
+        installed(bots) &&
+        updates.every(({ name, latest }) => packageVersion(name) === latest),
+      updates.map(({ name, latest }) => `${name}@${latest}`),
+    );
   }
   function login() {
     return [
@@ -312,6 +411,8 @@ export function harness(
     availability,
     installed,
     install,
+    checkUpdates,
+    update,
     login,
   };
 }

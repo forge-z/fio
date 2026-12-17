@@ -12,6 +12,8 @@ Run `fio setup` in a private interactive container terminal. Choose **Harnesses 
 
 Named accounts use separate login homes but share installed binaries. Use `s` in Harnesses and then `s` at the root to publish staged edits. **Rename tag** changes the label, not the provider identity. **Remove account** is not credential revocation: login files remain. Rebind dependent bots first and revoke unwanted credentials with the provider. An installed default account is not interchangeable with a named account.
 
+Choose **Harnesses → Check for updates** to compare your installed npm harness packages with their latest stable releases. Select a harness and confirm to install the listed versions for all its accounts. Updates take effect on disk immediately, without changing your accounts or bot configuration. Restart Fio to use the new versions across running sessions. This menu does not update Antigravity CLI or Pi with MCP, whose installation versions are defined by the Fio release.
+
 ## Change the account for a bot
 
 Use **Bots → Edit bot → desk → Harness** and [apply the draft](operations.md#apply-changes) or list selectors inside the container:

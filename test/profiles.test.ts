@@ -542,7 +542,7 @@ test("Add account replaces Duplicate, lists each installation once, and points t
   const firstOut = lines.join("\n");
   assert.match(
     firstOut,
-    /1 - New\n2 - Add account\n3 - Rename tag\n4 - Uninstall harness\nb - Back without saving\ns - Save and back/,
+    /1 - New\n2 - Add account\n3 - Rename tag\n4 - Uninstall harness\n5 - Check for updates\nb - Back without saving\ns - Save and back/,
   );
   assert.doesNotMatch(firstOut, /Duplicate|Default accounts|default account/);
   assert.match(firstOut, /1 - Claude Code\nb - Cancel/);
