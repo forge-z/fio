@@ -38,7 +38,7 @@ const zero = {
 
 test("Codex ACP prompt responses survive resume, missing updates and a separate handoff", async () => {
   await withDir("fio-telemetry-", async (dir) => {
-    // Synthetic 2.14.1 outputs. First prompt has two model requests. The second
+    // First prompt has two model requests. The second
     // brings thread total to 10126 but the response is already a delta of 9066.
     const script = [
       {
@@ -79,7 +79,14 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
     ];
     const h = await harness(
       dir,
-      fakeBot(dir, {}, { FAKE_CODEX: JSON.stringify(script) }),
+      fakeBot(
+        dir,
+        {},
+        {
+          FAKE_AGENT_INFO: "@agentclientprotocol/codex-acp@2.16.1",
+          FAKE_CODEX: JSON.stringify(script),
+        },
+      ),
     );
     const send = async (text: string) => {
       await h.channel.push(text);
@@ -112,6 +119,14 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
         /Turns: 4 .*\nContext peak: 9066 of 200000 tokens \(2\/4\)/,
       );
       assert.match(report, /Usage: 2\/4 verified, 2 missing/);
+      assert.deepEqual(
+        h.store
+          .all<{ usage_source: string }>(
+            "SELECT DISTINCT usage_source FROM turns ORDER BY 1",
+          )
+          .map(({ usage_source }) => usage_source),
+        ["codex-acp@2.16.1", "missing"],
+      );
       assert.match(report, /input 1750 .*output 126 .*total 10126 /);
       assert.match(report, /Thought: 29 .*cache read: 8200 .*write: 50 /);
       assert.match(

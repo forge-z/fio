@@ -960,6 +960,72 @@ export async function profileMenu(
       );
     });
   }
+  async function updateHarnesses(ids: string[]) {
+    console.log("\nChecking for harness updates…");
+    const checks = await Promise.all(
+      ids.map(async (id) => {
+        const h = harness(dir, id, status);
+        try {
+          return { h, updates: await h.checkUpdates(bots, io.signal) };
+        } catch {
+          return { h, failed: true };
+        }
+      }),
+    );
+    io.signal?.throwIfAborted();
+    const available = checks.flatMap(({ h, updates, failed }) => {
+      if (updates?.length) return [{ h, updates }];
+      const reason = failed
+        ? "could not check installed versions or reach the npm registry"
+        : updates
+          ? "up to date"
+          : "bundled by Fio; updates are managed by Fio releases";
+      console.log(`  • ${h.preset.label} · ${reason}`);
+      return [];
+    });
+    while (available.length) {
+      console.log("\nAvailable harness updates");
+      available.forEach(({ h, updates }, i) => {
+        console.log(`${i + 1} - ${h.preset.label}`);
+        for (const { name, current, latest } of updates)
+          console.log(`    ${name}: ${current} → ${latest}`);
+      });
+      console.log("b - Back");
+      const choice = (await io.ask("Harness to update")).toLowerCase();
+      if (sectionAction(choice) === "back") return;
+      const index = Number(choice) - 1;
+      const candidate = /^[1-9]\d*$/.test(choice)
+        ? available[index]
+        : undefined;
+      if (!candidate) {
+        console.log("Invalid choice.");
+        continue;
+      }
+      const { h, updates } = candidate;
+      const answer = await confirmProfileChange(
+        io,
+        `Update ${h.preset.label} now? This changes the shared installation for all its accounts (y/N)`,
+        ["yes", "no"],
+        "n",
+      );
+      if (!/^y(es)?$/i.test(answer.trim())) continue;
+      try {
+        withRegistryLock(dir, () => {
+          edit.requireCurrent(true);
+          h.update(bots, updates);
+        });
+        console.log(
+          `Updated ${h.preset.label}. Restart Fio to use the new versions.`,
+        );
+      } catch {
+        io.signal?.throwIfAborted();
+        console.log(
+          `Could not update ${h.preset.label}. Check the installation and try again.`,
+        );
+      }
+      available.splice(index, 1);
+    }
+  }
   for (;;) {
     console.log("\nHarnesses");
     showHarnesses();
@@ -967,6 +1033,7 @@ export async function profileMenu(
     const addable = installed.filter(
       (id) => NEW_PRESETS.includes(id) && !removals.has(id),
     );
+    const updatable = installed.filter((id) => !removals.has(id));
     const shared = (p: Profile) =>
       draft.filter((other) => other.preset === p.preset).length > 1;
     const actions = [
@@ -975,6 +1042,7 @@ export async function profileMenu(
       ...(draft.some(shared) ? [["3", "Remove account"]] : []),
       ...(draft.length || renameDefaults().length ? [["5", "Rename tag"]] : []),
       ...(installed.length ? [["6", "Uninstall harness"]] : []),
+      ...(updatable.length ? [["7", "Check for updates"]] : []),
     ];
     console.log(
       actions.map(([, name], i) => `${i + 1} - ${name}`).join("\n") +
@@ -991,6 +1059,10 @@ export async function profileMenu(
     const key = /^[1-9]$/.test(choice) ? actions[Number(choice) - 1]?.[0] : "";
     if (!key) {
       if (choice) console.log("Invalid choice.");
+      continue;
+    }
+    if (key === "7") {
+      await updateHarnesses(updatable);
       continue;
     }
     const create = key === "1";

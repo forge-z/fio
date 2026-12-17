@@ -9,8 +9,8 @@ export function telemetryHours(value?: string) {
   return undefined;
 }
 
-const CODEX_VERSION = "2.14.1";
-const CODEX = `codex-acp@${CODEX_VERSION}`;
+const CODEX_VERSIONS = ["2.14.1", "2.15.0", "2.16.0", "2.16.1"];
+const CODEX_SOURCES = new Set(CODEX_VERSIONS.map((v) => `codex-acp@${v}`));
 
 function count(value: number | null | undefined) {
   return value != null && Number.isSafeInteger(value) && value >= 0
@@ -21,11 +21,12 @@ function count(value: number | null | undefined) {
 /** Record the semantics at collection time, independent of later config changes. */
 export function turnMetrics(result?: PromptResult) {
   const { usage, agentInfo, context } = result ?? {};
+  const source = `codex-acp@${agentInfo?.version}`;
   const verified =
     agentInfo?.name === "@agentclientprotocol/codex-acp" &&
-    agentInfo.version === CODEX_VERSION;
+    CODEX_SOURCES.has(source);
   return {
-    usageSource: !usage ? "missing" : verified ? CODEX : "unverified",
+    usageSource: !usage ? "missing" : verified ? source : "unverified",
     inputTokens: count(usage?.inputTokens),
     outputTokens: count(usage?.outputTokens),
     totalTokens: count(usage?.totalTokens),
@@ -109,7 +110,7 @@ class Summary {
         this.peak = { used, size: row.context_size };
     }
     if (row.usage_source === "missing") return;
-    if (row.usage_source !== CODEX) {
+    if (!CODEX_SOURCES.has(row.usage_source)) {
       this.unverified++;
       return;
     }
@@ -121,7 +122,7 @@ class Summary {
     const read = this.read.add(row.cached_read_tokens);
     const write = this.write.add(row.cached_write_tokens);
 
-    // Codex ACP 2.14.1 already subtracts BOTH cache components from input.
+    // These Codex ACP versions subtract both cache components from input.
     // Require a complete, consistent partition on the very same prompt.
     if (
       input === undefined ||
@@ -195,7 +196,9 @@ export function telemetryReport(
   return [
     `Telemetry · ${scope} · last ${hours}h`,
     ...(all.rows
-      ? [`Token sums use ${CODEX} only. Input excludes cache.`]
+      ? [
+          `Token sums use verified Codex ACP only (${CODEX_VERSIONS.join(", ")}). Input excludes cache.`,
+        ]
       : []),
     turns.format("Turns"),
     handoffs.format("Handoffs"),
