@@ -12,8 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { botDefaults } from "../src/config.js";
-import { harness, PRESETS } from "../src/harnesses.js";
+import { agentEnv, botDefaults } from "../src/config.js";
+import { harness, PRESETS, profilePaths } from "../src/harnesses.js";
 
 test("npm presets use exact versions and Pi MCP relies only on its local manifest", () => {
   const exactVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
@@ -40,6 +40,72 @@ function fixture(t: TestContext) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test("OpenCode ACP defaults only external-directory permission and respects overrides", (t) => {
+  const dir = fixture(t);
+  const bot = botDefaults("open", dir);
+  const open = harness(dir, "opencode").agent;
+  const pathEnv = { PATH: "/usr/bin" };
+  const fallback = '{"external_directory":"allow"}';
+  const strict = '{"external_directory":"ask","bash":"ask"}';
+  const interactive = { interactive: true };
+  bot.agent = { ...bot.agent, ...open, env: { ...open.env } };
+  assert.equal(agentEnv(bot, [bot], pathEnv).OPENCODE_PERMISSION, undefined);
+  assert.equal(
+    agentEnv(bot, [bot], pathEnv, interactive).OPENCODE_PERMISSION,
+    fallback,
+  );
+  assert.equal(
+    agentEnv(bot, [bot], { ...pathEnv, OPENCODE_PERMISSION: strict })
+      .OPENCODE_PERMISSION,
+    strict,
+  );
+  bot.agent.env.OPENCODE_PERMISSION = "";
+  assert.equal(
+    agentEnv(bot, [bot], { ...pathEnv, OPENCODE_PERMISSION: strict })
+      .OPENCODE_PERMISSION,
+    "",
+  );
+  const profile = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  bot.agent.env = {
+    ...profilePaths(dir, "opencode", profile),
+    FIO_PROFILE: profile,
+    PATH: open.env.PATH,
+  };
+  assert.equal(
+    agentEnv(bot, [bot], pathEnv, interactive).OPENCODE_PERMISSION,
+    fallback,
+  );
+  assert.equal(
+    agentEnv(bot, [bot], { ...pathEnv, OPENCODE_PERMISSION: strict })
+      .OPENCODE_PERMISSION,
+    strict,
+  );
+  bot.channel = {
+    type: "telegram",
+    tokenEnv: "BOT_TOKEN",
+    allowedUserIds: [],
+  };
+  assert.equal(
+    agentEnv(bot, [bot], {
+      ...pathEnv,
+      BOT_TOKEN: "not-agent-data",
+      OPENCODE_PERMISSION: "not-agent-data",
+    }).OPENCODE_PERMISSION,
+    undefined,
+  );
+  for (const agent of [
+    { ...open, args: ["auth", "login"] },
+    harness(dir, "codex").agent,
+  ]) {
+    bot.agent = { ...bot.agent, ...agent };
+    assert.equal(
+      agentEnv(bot, [bot], { ...pathEnv, OPENCODE_PERMISSION: strict })
+        .OPENCODE_PERMISSION,
+      undefined,
+    );
+  }
+});
 
 test("both the CLI and adapter must be executable files in the harness directory", (t) => {
   const dir = fixture(t);

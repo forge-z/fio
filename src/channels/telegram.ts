@@ -1024,8 +1024,10 @@ export class TelegramChannel implements Channel {
     rows: InlineKeyboard,
     messageId?: string,
     threadId?: number,
+    context?: { markdown?: boolean },
   ) {
     this.ready();
+    const formatted = context?.markdown ? formatMarkdown(text) : undefined;
     try {
       const sent = (await this.call(
         messageId ? "editMessageText" : "sendMessage",
@@ -1034,7 +1036,8 @@ export class TelegramChannel implements Channel {
           ...(messageId
             ? { message_id: Number(messageId) }
             : { message_thread_id: threadId }),
-          text,
+          text: formatted?.text || text,
+          ...(formatted?.entities.length && { entities: formatted.entities }),
           reply_markup: { inline_keyboard: rows },
         },
       )) as { message_id: number };

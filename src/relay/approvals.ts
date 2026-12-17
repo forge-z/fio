@@ -18,6 +18,27 @@ import {
   type PendingApproval,
 } from "./types.js";
 
+function approvalPreview(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const end = /[\uD800-\uDBFF]/.test(text[limit - 1]!) ? limit - 1 : limit;
+  return text.slice(0, end).trimEnd() + "…";
+}
+
+function cardText(title: string, kind: acp.ToolCallUpdate["kind"]) {
+  const header = "**The agent asks for permission:**";
+  if (kind === "execute" || /[\r\n]/.test(title) || title.length > 100) {
+    const fence = "`".repeat(
+      Math.max(3, ...(title.match(/`+/g) ?? []).map((run) => run.length + 1)),
+    );
+    return `${header}\n\n${fence}\n${title}\n${fence}`;
+  }
+  return `${header}\n\n${escapeMarkdown(title)}`;
+}
+
+function escapeMarkdown(text: string) {
+  return text.replace(/[!-/:-@[-`{-~]/g, "\\$&");
+}
+
 export function rejectionOption(request: acp.RequestPermissionRequest) {
   return (
     request.options.find((option) => option.kind === "reject_once") ??
@@ -111,7 +132,8 @@ export class ApprovalController {
     request: acp.RequestPermissionRequest,
     reject: acp.PermissionOption | undefined,
   ) {
-    const title = request.toolCall.title?.trim() || "a tool call";
+    const rawTitle = request.toolCall.title;
+    const title = rawTitle?.trim() || "a tool call";
     const id = this.host.store.createApproval(
       this.host.bot.name,
       chat.chatId,
@@ -123,16 +145,25 @@ export class ApprovalController {
     const code = this.host.isWhatsApp()
       ? randomBytes(6).toString("hex")
       : undefined;
+    const preview = approvalPreview(title, 800);
     const text = code
       ? whatsappApproval(
-          request.toolCall.title || title,
+          rawTitle || title,
           request.options.map((o) => o.name),
           code,
         )
       : numberedApproval(
-          `The agent asks for permission:\n${title}`,
+          `The agent asks for permission:\n${preview}`,
           request.options.map((option) => ({ label: option.name })),
         );
+    const card = cardText(
+      preview,
+      rawTitle?.trim() ? request.toolCall.kind : undefined,
+    );
+    const editCard = (id: string, text: string) =>
+      this.host.channel.showMenu?.(chat.chatId, text, [], id, undefined, {
+        markdown: true,
+      });
     // Opaque tokens: callback data never carries an option ID.
     const buttons = new Map<string, string>();
     const button = (label: string, value: string) => {
@@ -164,24 +195,21 @@ export class ApprovalController {
           `The approval timed out; ${reject ? "rejected" : "cancelled"}.`,
         );
       }, this.host.bot.approvals.timeoutMinutes * 60_000);
+      let resolvedText: string | undefined;
       const answer = (outcome: acp.RequestPermissionOutcome) => {
         clearTimeout(timer);
         buttons.clear();
         if (chat.approval === approval) chat.approval = undefined;
         if (approval.outboxId) this.host.withdraw(approval.outboxId);
-        if (approval.cardId) {
-          const choice =
-            outcome.outcome === "selected" &&
-            request.options.find((o) => o.optionId === outcome.optionId)?.name;
-          void this.host.channel
-            .showMenu?.(
-              chat.chatId,
-              `${text}\n\n${choice ? `Answer: ${choice}` : "Cancelled."}`,
-              [],
-              approval.cardId,
-            )
-            .catch(() => undefined);
-        }
+        const choice =
+          outcome.outcome === "selected" &&
+          request.options.find((o) => o.optionId === outcome.optionId)?.name;
+        const result = choice
+          ? `**Answer:** ${escapeMarkdown(approvalPreview(choice.replace(/\s+/g, " ").trim(), 120))}`
+          : "Cancelled.";
+        resolvedText = `${card}\n\n${result}`;
+        if (approval.cardId)
+          void editCard(approval.cardId, resolvedText)?.catch(() => undefined);
         resolve({ outcome });
       };
       const approval: PendingApproval = {
@@ -196,7 +224,9 @@ export class ApprovalController {
         answer,
       };
       chat.approval = approval;
-      void this.showApproval(chat, approval, text, rows);
+      void this.showApproval(chat, approval, text, rows, card, (id) =>
+        resolvedText ? editCard(id, resolvedText) : undefined,
+      );
     });
   }
 
@@ -209,6 +239,8 @@ export class ApprovalController {
     approval: PendingApproval,
     text: string,
     rows: InlineKeyboard,
+    card: string,
+    closeResolved: (id: string) => Promise<string> | undefined,
   ) {
     const privateTelegram =
       this.host.isTelegram() && !chat.chatId.startsWith("-");
@@ -220,17 +252,18 @@ export class ApprovalController {
       try {
         const id = await this.host.channel.showMenu(
           chat.chatId,
-          text,
+          card,
           rows,
           undefined,
           chat.threadId,
+          { markdown: true },
         );
         if (approval.buttons.size) {
           approval.cardId = id;
           approval.delivered = true;
         }
         // Answered while the card was on its way.
-        else await this.host.channel.showMenu(chat.chatId, text, [], id);
+        else await closeResolved(id);
         return;
       } catch {
         approval.buttons.clear();
@@ -244,7 +277,7 @@ export class ApprovalController {
         undefined,
         "approval",
         {
-          literal: privateTelegram,
+          literal: this.host.isTelegram(),
           active: () =>
             !this.host.isStopped() &&
             chat.approval === approval &&
@@ -352,7 +385,7 @@ export class ApprovalController {
       return true;
     }
     replyToSender(
-      "An approval is waiting: reply with its number, or /stop. This message goes to the agent after it.",
+      `An approval is waiting: ${chat.approval.cardId ? "use its buttons" : "reply with its number"}, or /stop. This message goes to the agent after it.`,
     );
     return false;
   }

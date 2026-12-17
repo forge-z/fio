@@ -759,10 +759,15 @@ test("approval buttons are single-use, expire, and only work on their own card, 
         rows.map((row) => row.map((button) => button.text)),
         [["Allow once"], ["Always allow"], ["Reject"], ["Cancel"]],
       );
-      assert.match(
-        String(asked.body.text),
-        /Run `rm -rf build`[^]*1\. Allow once/,
-      );
+      const header = "The agent asks for permission:";
+      const command = "Run `rm -rf build`";
+      assert.equal(asked.body.text, `${header}\n\n${command}`);
+      const entities = [
+        { type: "bold", offset: 0, length: header.length },
+        { type: "pre", offset: header.length + 2, length: command.length },
+      ];
+      assert.deepEqual(asked.body.entities, entities);
+      assert.equal(asked.body.parse_mode, undefined);
       assert.equal(asked.body.reply_parameters, undefined);
       const tokens = rows.flat().map((button) => button.callback_data);
       for (const token of tokens) {
@@ -791,6 +796,15 @@ test("approval buttons are single-use, expire, and only work on their own card, 
       assert.deepEqual(edit?.body.reply_markup, { inline_keyboard: [] });
       assert.equal(edit?.body.message_id, cardId);
       assert.match(String(edit?.body.text), /Answer: Reject$/);
+      assert.equal(edit?.body.text, `${asked.body.text}\n\nAnswer: Reject`);
+      assert.deepEqual(edit?.body.entities, [
+        ...entities,
+        {
+          type: "bold",
+          offset: String(asked.body.text).length + 2,
+          length: "Answer:".length,
+        },
+      ]);
       // Single use: the same and sibling buttons are dead.
       await h.deliver(press(reject!, cardId), press(allow!, cardId));
       assert.deepEqual(outcomes(), ["permission: selected reject"]);
@@ -832,6 +846,77 @@ test("approval buttons are single-use, expire, and only work on their own card, 
             .text,
         ),
         /Cancelled\.$/,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("approval cards cap long titles and render embedded fences literally", async () => {
+  await withDir("fio-ux-long-approve-", async (dir) => {
+    const start = "printf '**value**<tag>'\n```\n";
+    const beforeEmoji = start + "x".repeat(799 - start.length);
+    const h = await relayChat(dir, {
+      FAKE_PERMISSION_TITLE: beforeEmoji + "😀 hidden tail",
+    });
+    try {
+      await h.push(update({ text: "go PERMISSION" }));
+      const asked = await h.waitFor((call) => !!keyboard(call)?.length);
+      const header = "The agent asks for permission:";
+      assert.equal(asked.body.text, `${header}\n\n${beforeEmoji}…`);
+      assert.deepEqual(asked.body.entities, [
+        { type: "bold", offset: 0, length: header.length },
+        {
+          type: "pre",
+          offset: header.length + 2,
+          length: beforeEmoji.length + 1,
+        },
+      ]);
+      await h.deliver(update({ text: "/stop" }));
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("a blank title stays readable and a refused approval card becomes a numbered prompt", async () => {
+  await withDir("fio-ux-approve-fallback-", async (dir) => {
+    const h = await relayChat(
+      dir,
+      { FAKE_PERMISSION_TITLE: "   " },
+      {},
+      (call) =>
+        keyboard(call)?.length
+          ? fail(400, "Bad Request: invalid keyboard")
+          : undefined,
+    );
+    try {
+      await h.push(update({ text: "go PERMISSION" }));
+      const card = await h.waitFor((call) => !!keyboard(call)?.length);
+      assert.equal(
+        card.body.text,
+        "The agent asks for permission:\n\na tool call",
+      );
+      assert.deepEqual(card.body.entities, [
+        {
+          type: "bold",
+          offset: 0,
+          length: "The agent asks for permission:".length,
+        },
+      ]);
+      const fallback = await h.waitFor((call) =>
+        String(call.body.text).includes("Reply with the number"),
+      );
+      assert.equal(fallback.body.reply_markup, undefined);
+      assert.equal(
+        fallback.body.text,
+        "The agent asks for permission:\na tool call\n\n1. Allow once\n2. Always allow\n3. Reject\n\nReply with the number, or /stop.",
+      );
+      await h.deliver(update({ text: "3" }));
+      assert.equal(
+        h.tg.sends().at(-1)?.body.text,
+        "permission: selected reject",
       );
     } finally {
       await h.close();
