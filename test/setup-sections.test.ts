@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { stringify } from "yaml";
 import { withDir, fakeBot, readAgentLog } from "./helpers.js";
 import { administer } from "../src/bots.js";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, smartCronTimeoutFor } from "../src/config.js";
 import { listenRestart } from "../src/restart.js";
 import { readSecret } from "../src/secrets.js";
 import { createSchedule } from "../src/schedule/schedules.js";
@@ -148,7 +148,8 @@ test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =
   isolated("fio-sections-cron-", async (dir) => {
     const output = capture(t);
     const file = fixture(dir);
-    const original = "bots:\n  - name: Editor\n    agent: {command: node}\n";
+    const original =
+      "bots:\n  - name: Editor\n    teams: [ops]\n    agent: {command: node}\n";
     writeFileSync(file, original);
     const store = new Store(join(dir, "data/fio.sqlite"));
     const server = await restarts(file);
@@ -157,14 +158,17 @@ test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =
       createSchedule(store, scope, "private task", { afterMinutes: 1 }, 0, {});
       createSchedule(store, scope, "reminder", { afterMinutes: 1 }, 0);
       const minutes = () =>
-        loadConfig(file, {}).bots[0].smartCronTimeoutMinutes?.[1];
+        smartCronTimeoutFor(
+          loadConfig(file, {}).bots[0].smartCronTimeoutMinutes,
+          1,
+        );
 
       await drive(file, ["4", "2", "1", "1441", "1", "30", "b", "s"]);
-      assert.equal(minutes(), undefined);
+      assert.equal(minutes(), null);
       assert.equal(readFileSync(file, "utf8"), original);
       assert.equal(server.calls, 0);
       await drive(file, ["4", "1", "30", "s", "s"], () => {
-        assert.equal(minutes(), undefined);
+        assert.equal(minutes(), null);
       });
       assert.equal(minutes(), 30);
       assert.match(
@@ -178,7 +182,7 @@ test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =
       assert.doesNotMatch(output.join("\n"), /private task|#2 ·/);
 
       await drive(file, ["4", "1", "default", "s", "s"]);
-      assert.equal(minutes(), undefined);
+      assert.equal(minutes(), null);
       assert.equal(server.calls, 2);
     } finally {
       server.close();
@@ -230,6 +234,72 @@ test("setup stages Antigravity approvals for a bot and can switch back to Defaul
     }
   }));
 
+test("setup configures bot-wide Smart Cron timeout alone and combined with task overrides", async (t) =>
+  isolated("fio-sections-cron-bot-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const original =
+      "bots:\n  - name: Editor\n    teams: [ops]\n    agent: {command: node}\n";
+    writeFileSync(file, original);
+    const server = await restarts(file);
+    try {
+      // Works even before any Smart Cron tasks exist in fio.sqlite.
+      await drive(file, ["4", "editor", "30", "s", "s"]);
+      assert.equal(loadConfig(file, {}).bots[0].smartCronTimeoutMinutes, 30);
+      assert.match(
+        readFileSync(file, "utf8"),
+        /smart_cron_timeout_minutes: 30/,
+      );
+      assert.match(output.join("\n"), /Editor · 30 min/);
+      assert.equal(server.calls, 1);
+
+      // Combine bot-wide default with a per-task override, then simplify back.
+      const store = new Store(join(dir, "data/fio.sqlite"));
+      try {
+        const scope = { bot: "Editor", chat_id: "42", timezone: "UTC" };
+        createSchedule(
+          store,
+          scope,
+          "private task",
+          { afterMinutes: 1 },
+          0,
+          {},
+        );
+        await drive(file, ["4", "1", "45", "s", "s"]);
+        assert.deepEqual(loadConfig(file, {}).bots[0].smartCronTimeoutMinutes, {
+          default: 30,
+          1: 45,
+        });
+        assert.match(
+          readFileSync(file, "utf8"),
+          /smart_cron_timeout_minutes: \{ default: 30, "?1"?: 45 \}/,
+        );
+
+        // Resetting the task override simplifies back to a plain integer.
+        await drive(file, ["4", "1", "default", "s", "s"]);
+        assert.equal(loadConfig(file, {}).bots[0].smartCronTimeoutMinutes, 30);
+        assert.match(
+          readFileSync(file, "utf8"),
+          /smart_cron_timeout_minutes: 30\b/,
+        );
+
+        // Resetting the bot default removes smart_cron_timeout_minutes.
+        await drive(file, ["4", "Editor", "default", "s", "s"]);
+        assert.equal(
+          loadConfig(file, {}).bots[0].smartCronTimeoutMinutes,
+          undefined,
+        );
+        assert.doesNotMatch(
+          readFileSync(file, "utf8"),
+          /smart_cron_timeout_minutes/,
+        );
+      } finally {
+        store.close();
+      }
+    } finally {
+      server.close();
+    }
+  }));
 test("root and sections offer only the save contract, never q", async (t) =>
   isolated("fio-sections-", async (dir) => {
     const output = capture(t);

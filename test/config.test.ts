@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   agentEnv,
   loadConfig,
+  smartCronTimeoutFor,
   storagePaths,
   configPath,
   parseConfig,
@@ -17,19 +18,45 @@ import { withDir } from "./helpers.js";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const options = { env: {}, baseDir: "/srv/fio" };
 
-test("Smart Cron timeout overrides map schedule IDs to whole minutes", () => {
+test("Smart Cron timeout accepts a bot-wide integer or a per-schedule map", () => {
   const config = (setting: string) =>
     parseConfig(
-      `bots: [{ name: Editor, agent: { command: node }, smart_cron_timeout_minutes: ${setting} }]`,
+      `bots: [{ name: Editor, teams: [ops], agent: { command: node }, smart_cron_timeout_minutes: ${setting} }]`,
       options,
     );
+  assert.equal(config("30").bots[0].smartCronTimeoutMinutes, 30);
+  assert.equal(config("1").bots[0].smartCronTimeoutMinutes, 1);
+  assert.equal(config("1440").bots[0].smartCronTimeoutMinutes, 1440);
   assert.deepEqual(config("{7: 30, 11: 45}").bots[0].smartCronTimeoutMinutes, {
     7: 30,
     11: 45,
   });
+  assert.deepEqual(
+    config("{default: 30, 7: 45}").bots[0].smartCronTimeoutMinutes,
+    { default: 30, 7: 45 },
+  );
+  assert.deepEqual(config("{default: 30}").bots[0].smartCronTimeoutMinutes, {
+    default: 30,
+  });
+  assert.equal(smartCronTimeoutFor(undefined, 7), null);
+  assert.equal(smartCronTimeoutFor(30, 7), 30);
+  assert.equal(smartCronTimeoutFor({ 7: 45 }, 7), 45);
+  assert.equal(smartCronTimeoutFor({ 7: 45 }, 8), null);
+  assert.equal(smartCronTimeoutFor({ default: 30, 7: 45 }, 7), 45);
+  assert.equal(smartCronTimeoutFor({ default: 30, 7: 45 }, 8), 30);
   for (const invalid of [
-    "30",
+    "0",
+    "-5",
+    "30.5",
+    "1441",
+    "'30'",
+    "null",
+    "[]",
     "{0: 30}",
+    "{foo: 30}",
+    "{default: 0}",
+    "{default: 1441}",
+    "{default: '30'}",
     "{7: 0}",
     "{7: 30.5}",
     "{7: 1441}",
