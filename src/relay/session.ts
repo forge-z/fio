@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
-import { isAgyAcp } from "../agy.js";
+import { isAgyAcp, readAntigravityMode } from "../agy.js";
 import { AcpAgent, AgentExited, type PromptResult } from "../agents/acp.js";
 import { runtimeServers } from "../agents/mcp.js";
 import {
@@ -360,7 +360,8 @@ export class SessionController {
     const agent = await AcpAgent.start({
       ...this.agentProcess(true),
       sessionMode: isAgyAcp(this.host.bot.agent)
-        ? this.host.bot.approvals.antigravityMode
+        ? (this.host.bot.approvals.antigravityMode ??
+          readAntigravityMode(dirname(this.host.store.file)))
         : undefined,
       signal,
       sessionTimeoutMs: 120_000,

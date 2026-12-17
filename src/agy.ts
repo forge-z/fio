@@ -1,8 +1,74 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 export type AntigravityMode = "default" | "auto";
+
+const modeFile = (dataDir: string) =>
+  join(dataDir, "profiles", "antigravity.json");
+
+export function readAntigravityMode(
+  dataDir: string,
+): AntigravityMode | undefined {
+  const file = modeFile(dataDir);
+  try {
+    if (!lstatSync(dirname(file)).isDirectory()) return;
+    const fd = openSync(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      if (!fstatSync(fd).isFile()) return;
+      const mode = JSON.parse(readFileSync(fd, "utf8"))?.mode;
+      if (mode === "default" || mode === "auto") return mode;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeAntigravityMode(
+  dataDir: string,
+  mode: AntigravityMode | undefined,
+): void {
+  const file = modeFile(dataDir);
+  const dir = dirname(file);
+  if (mode !== undefined) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isDirectory()) throw new Error("Unsafe profile directory.");
+  if (mode === undefined) {
+    try {
+      unlinkSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    return;
+  }
+  const staging = mkdtempSync(join(dir, ".antigravity-"));
+  try {
+    const staged = join(staging, "antigravity.json");
+    writeFileSync(staged, JSON.stringify({ mode }) + "\n", { mode: 0o600 });
+    renameSync(staged, file);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
 
 export function isAgyAcp(agent: { command: string; args: string[] }) {
   return (

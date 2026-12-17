@@ -16,6 +16,7 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { writeAntigravityMode } from "./agy.js";
 import {
   agentEnv,
   botDefaults,
@@ -1270,6 +1271,27 @@ export async function profileMenu(
             );
           }
           continue;
+        }
+        if (preset === "agy") {
+          console.log(
+            "\nAntigravity approvals\n1 - Default (Antigravity asks for approvals as needed)\n2 - Auto (allows workspace edits and sandboxed commands without asking)\n3 - Agent-managed (keep the agent's current mode; Enter keeps this option)",
+          );
+          for (;;) {
+            const choice = (await io.ask("Approval mode", "3")).trim();
+            if (!choice || ["1", "2", "3"].includes(choice)) {
+              edit.requireCurrent(true, "save");
+              writeAntigravityMode(
+                dir,
+                choice === "1"
+                  ? "default"
+                  : choice === "2"
+                    ? "auto"
+                    : undefined,
+              );
+              break;
+            }
+            console.log("Invalid choice.");
+          }
         }
       }
       // Publish only this account, then keep it in both views across Save and Back.
