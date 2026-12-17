@@ -1,7 +1,7 @@
 // Search adapted from pi-bot's transcript-recall.ts (ForgeZ, MIT), based on
 // Pocket (Tanner Middleton, MIT). See THIRD_PARTY_NOTICES.md.
 import type { DatabaseSync } from "node:sqlite";
-import { safeMemoryText } from "./extract.js";
+import { memoryTerms, safeMemoryText } from "./extract.js";
 
 export interface MemoryScope {
   bot: string;
@@ -105,6 +105,70 @@ export class Transcript {
       }
     }
     return hits;
+  }
+
+  relevant(
+    scope: MemoryScope,
+    query: string,
+    beforeId: number,
+    nowMs: number,
+    reset: { at: number; id: number },
+    numberedOnly = false,
+  ) {
+    const terms = memoryTerms(query, true).slice(0, 32);
+    if (!terms.length) return [];
+    const numbers = terms.filter((term) => /^\p{N}+$/u.test(term));
+    const references = numbers.filter((term) => term.length > 1);
+    const subjects = terms.filter((term) => !numbers.includes(term));
+    if (numberedOnly && !references.length) return [];
+    const requiredNumbers = references.length ? references : numbers;
+    const minimumOverlap = references.length
+      ? 0
+      : Math.ceil((2 * subjects.length) / 3);
+    const hits: { id: number; role: Role; text: string; score: number }[] = [];
+    const rows = this.db.prepare(
+      `SELECT id,role,text FROM transcripts WHERE ${OWNER}
+       AND at>? AND id>? AND id<? ORDER BY at DESC,id DESC LIMIT ${MAX_ENTRIES}`,
+    );
+    for (const { id, role, text } of rows.iterate(
+      ...owner(scope),
+      Math.max(nowMs - RETENTION, reset.at),
+      reset.id,
+      beforeId,
+    )) {
+      if (typeof text !== "string") continue;
+      const words = new Set(memoryTerms(text, true));
+      const matches = subjects.filter((term) => words.has(term));
+      if (
+        matches.length < minimumOverlap ||
+        (requiredNumbers.length > 0 &&
+          !requiredNumbers.some((term) => words.has(term))) ||
+        !safeMemoryText(text)
+      )
+        continue;
+      const anchors = requiredNumbers.length ? requiredNumbers : matches;
+      let start = 0;
+      for (const match of text.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu)) {
+        if (!anchors.includes(memoryTerms(match[0], true)[0])) continue;
+        start = Math.max(0, match.index - 80);
+        if (/[\uDC00-\uDFFF]/u.test(text[start])) start--;
+        break;
+      }
+      const excerpt = Array.from(text.slice(start)).slice(0, 400).join("");
+      hits.push({
+        id: Number(id),
+        role: role as Role,
+        text:
+          (start ? "…" : "") +
+          excerpt +
+          (start + excerpt.length < text.length ? "…" : ""),
+        score: matches.length,
+      });
+    }
+    return hits
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3)
+      .map(({ id, role, text }) => ({ id, role, text }));
   }
 
   /** Newest retained entries after `sinceMs` and before entry `beforeId`, newest first. */

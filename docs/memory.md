@@ -31,6 +31,7 @@ You can state a decision, preference, goal, milestone or remaining task in an or
 3. The curator saves literal evidence in `memory_facts` and removes the local job atomically. Repeated wording normally keeps the original source. Corrections can replace a matching subject, and work updates use the named project and task wording. Ambiguous changes may be missed. Restate the subject clearly or use `/forget` to remove an obsolete detail.
 4. Fio keeps up to 100 historical facts per owner. Once per local day from 03:00, maintenance removes duplicates and unsafe or excess entries, then marks changes for `/memory digest`. Profiles have a 4,000-byte budget. Decisions, goals, progress and pending work share 8,000 bytes. Consolidation runs locally. The digest refers to live facts, so deleting or replacing one removes it from the digest too.
 5. Before sending the current turn over ACP, Relay selects relevant earlier facts by category and words in the message. It includes up to three complete JSON strings in a 1,500-byte block marked as untrusted history. Ordinary requests do not become standing instructions. Existing standing owner rules have a separate 1,500-byte block and cannot grant permission. The receiving harness can see the supplied text.
+6. In an eligible private conversation outside Telegram topics, Relay also looks for relevant transcript text from before the current turn. It matches multi-digit references as whole numbers. For other queries, it looks for strong word overlap only if no curated fact matches, so old excerpts do not override corrections. Up to three excerpts fit in a separate 1,500-byte untrusted-history block. This works after a restart on the same data directory, respects pause and deletion, and does not retain tool calls or results.
 
 ## Learned procedures
 
@@ -97,7 +98,7 @@ Use `/memory` to review the current facts and their source IDs. Facts can outliv
 
 ## Changing sessions or accounts
 
-`/new` attempts a handoff before starting fresh. A summary may be missing or incomplete. The harness may also compact its own context; [Pi compaction](pi-compaction.md) can delay replies.
+`/new` attempts a handoff before starting fresh. A summary may be missing or incomplete. Automatic transcript excerpts start at the reset; older retained messages are still searchable with `/recall`. The harness may also compact its own context; [Pi compaction](pi-compaction.md) can delay replies.
 
 A [switch](harness-switching.md) does not move the native session. A returning account may resume its own previous session. On the first prompt after another account has answered, eligible private history can supply recent missed turns: at most 12 messages, 500 characters each, within 2,000 UTF-8 bytes in total. Earlier assistant replies may be omitted first. Disabled memory, missing records, groups and Telegram topics limit continuity. The destination provider can see the supplied context. Confirm important decisions again and check external state before repeating an action.
 
