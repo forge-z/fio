@@ -1,15 +1,13 @@
-import { isEmoji } from "../channels/reactions.js";
-
 export const REACTION_INSTRUCTION =
-  "To acknowledge the latest user message with a native reaction, start your final answer with a line like [fio:react 👍] (one supported emoji, e.g. 👍 or ❤️). For a reaction without a text reply, output only that line. To also send text, put it on the following lines. For a text-only reply, omit the line.";
+  "Use the react tool from fio-reactions to send one native emoji reaction to the latest user message. If the reaction alone answers the user, end the turn without writing any text. For a reaction and a reply, call the tool and then write the reply.";
 
-export function parseReactionReply(text: string): {
-  text: string;
-  emoji?: string;
-} {
-  const output = text.trimStart();
-  const match = /^\[fio:react (\S+)\][ \t]*(?:\r?\n|$)/u.exec(output);
-  const emoji = match?.[1];
-  if (!match || !emoji || !isEmoji(emoji)) return { text };
-  return { emoji, text: output.slice(match[0].length) };
+const legacy = String.raw`\[\s*f\s*i\s*o\s*:\s*r\s*e\s*a\s*c\s*t\b[^\]\r\n]*(?:\]|(?=\r?$))`;
+const correction = String.raw`[ \t]*\((?:fix(?:ing)?\s+(?:a\s+|the\s+)?typo|correct(?:ed|ion)?)[^()\r\n]*${legacy}[ \t]*\)`;
+const directives = new RegExp(
+  String.raw`(?:${correction}|\x60?${legacy}\x60?)`,
+  "gimu",
+);
+
+export function stripReactionDirectives(text: string) {
+  return text.replace(directives, "");
 }

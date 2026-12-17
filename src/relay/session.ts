@@ -29,11 +29,12 @@ import {
 import type { AutomaticMemory } from "../memory/automatic.js";
 import { MemoryFiles } from "../memory/files.js";
 import { listProfiles } from "../profiles.js";
+import { startReactions } from "../reactions/server.js";
 import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
 import { startTeam, TeamTool, type TeamTaskRequest } from "../team.js";
 import { denyPermission } from "./approvals.js";
-import { REACTION_INSTRUCTION } from "./reaction.js";
+import { REACTION_INSTRUCTION, stripReactionDirectives } from "./reaction.js";
 import {
   HANDOFF_CAP,
   HANDOFF_INTRO,
@@ -182,9 +183,10 @@ export class SessionController {
         },
       );
       signal.throwIfAborted();
-      if (result.stopReason !== "end_turn" || !reply.trim())
+      reply = stripReactionDirectives(reply).trim();
+      if (result.stopReason !== "end_turn" || !reply)
         throw new Error("No completed team reply.");
-      return reply.trim();
+      return reply;
     } finally {
       if (onAbort) signal.removeEventListener("abort", onAbort);
       team?.close();
@@ -210,6 +212,24 @@ export class SessionController {
     if (chat) {
       chat.files?.close();
       chat.files = undefined;
+      chat.reactions?.close();
+      chat.reactions = undefined;
+      if (this.host.channel.sendReaction && !this.host.isStopped()) {
+        try {
+          const reactions = await startReactions(
+            this.serverScript("reactions"),
+          );
+          if (this.host.isStopped() || signal?.aborted || !agent.alive)
+            reactions.close();
+          else {
+            chat.reactions = reactions;
+            servers.push(reactions.spec);
+            void agent.exited.then(() => reactions.close());
+          }
+        } catch {
+          this.host.log.warn("Message reaction tool unavailable.");
+        }
+      }
       chat.team?.close();
       chat.team = await this.teamServer(agent, signal);
       if (chat.team) servers.push(chat.team.spec);
@@ -244,7 +264,7 @@ export class SessionController {
           );
         }
       }
-      // File setup may have outlived /stop. Never reset a paused proxy then.
+      // Local MCP setup may have outlived /stop. Never reset a paused proxy then.
       signal?.throwIfAborted();
       // The stdio child receives no agent environment or channel credentials.
       // Its opaque key only resolves during this session's ordinary turns.
@@ -678,6 +698,7 @@ export class SessionController {
     handoff?: string,
     recent = "",
     recall = "",
+    canReact = false,
   ): acp.ContentBlock[] {
     const caps = agent.capabilities.promptCapabilities ?? {};
     const media: acp.ContentBlock[] = [];
@@ -718,10 +739,7 @@ export class SessionController {
     });
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
     const identity = `Your bot name is ${JSON.stringify(this.host.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
-    const reaction =
-      this.host.channel.sendReaction && !batch.at(-1)!.reaction
-        ? "\n" + REACTION_INSTRUCTION
-        : "";
+    const reaction = canReact ? "\n" + REACTION_INSTRUCTION : "";
     const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${reaction}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }

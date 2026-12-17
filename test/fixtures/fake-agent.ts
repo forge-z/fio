@@ -15,7 +15,8 @@
  * - FAKE_REJECT_MCP=1: `session/new` fails whenever MCP servers are passed.
  * - FAKE_SCRIPT: JSON steps for every prompt: a string is one message chunk,
  *   `{tool}` a tool call and `{thought}` a thought chunk. `{waitFor}` marks
- *   a blocked tool and waits for the named file or cancellation. Later steps
+ *   a blocked tool and waits for the named file or cancellation. `{react}`
+ *   calls the reaction MCP tool and records its result. Later steps
  *   still run so tests can simulate late updates after a stop.
  *
  * Behaviour is chosen by words in the prompt text:
@@ -61,6 +62,7 @@ const sessions = new Map<string, SessionState>();
 let filesServer: acp.McpServerStdio | undefined;
 let webServer: acp.McpServerStdio | undefined;
 let teamServer: acp.McpServerStdio | undefined;
+let reactionServer: acp.McpServerStdio | undefined;
 const probes = new Map<string, acp.McpServer[]>();
 const cancels = new Map<string, AbortController>();
 
@@ -210,6 +212,10 @@ const app = acp
     teamServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-team" && "command" in s,
     );
+    reactionServer = params.mcpServers.find(
+      (s): s is acp.McpServerStdio =>
+        s.name === "fio-reactions" && "command" in s,
+    );
     model = "tiny";
     effort = "low";
     const id = `s-${process.pid}-${sessions.size + 1}-${Date.now() % 100000}`;
@@ -237,6 +243,10 @@ const app = acp
     );
     teamServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-team" && "command" in s,
+    );
+    reactionServer = params.mcpServers.find(
+      (s): s is acp.McpServerStdio =>
+        s.name === "fio-reactions" && "command" in s,
     );
     if (sessions.has(params.sessionId))
       throw new acp.RequestError(-32602, "Already loaded");
@@ -341,6 +351,7 @@ const app = acp
               waitFor?: string;
               stop?: acp.StopReason;
               fail?: boolean;
+              react?: Record<string, unknown>;
             }
         )[]) {
           if (typeof step === "string") await say(step);
@@ -351,6 +362,46 @@ const app = acp
             writeFileSync(step.waitFor + ".blocked", "");
             while (!existsSync(step.waitFor) && !cancel.signal.aborted)
               await new Promise((resolve) => setTimeout(resolve, 10));
+          } else if (step.react) {
+            if (!reactionServer) {
+              record("reaction/result", { isError: true });
+              continue;
+            }
+            await client.notify(acp.methods.client.session.update, {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "script-react",
+                title: "mcp__fio-reactions__react",
+                kind: "other",
+                status: "in_progress",
+              },
+            });
+            const { Client } =
+              await import("@modelcontextprotocol/sdk/client/index.js");
+            const { StdioClientTransport } =
+              await import("@modelcontextprotocol/sdk/client/stdio.js");
+            const mcp = new Client({ name: "reaction-fixture", version: "1" });
+            try {
+              await mcp.connect(
+                new StdioClientTransport({
+                  command: reactionServer.command,
+                  args: reactionServer.args,
+                  env: Object.fromEntries(
+                    reactionServer.env.map(({ name, value }) => [name, value]),
+                  ),
+                }),
+              );
+              const [tool] = (await mcp.listTools()).tools;
+              if (tool?.name !== "react") throw new Error("Missing react tool");
+              const result = await mcp.callTool({
+                name: tool.name,
+                arguments: step.react,
+              });
+              record("reaction/result", result);
+            } finally {
+              await mcp.close();
+            }
           } else if (step.update)
             await client.notify(acp.methods.client.session.update, {
               sessionId,

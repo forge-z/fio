@@ -4,7 +4,7 @@ Create a dedicated bot with Telegram's BotFather. In [setup](../README.md#get-yo
 
 ## Emoji reactions
 
-The agent can acknowledge your latest message with a native emoji reaction instead of a separate text message. It can also send both a reaction and text. No setup change is needed. Telegram and the chat determine which reactions are available; if Telegram refuses a reaction-only reply, Fio does not substitute an emoji message.
+The agent can acknowledge your latest message with a native emoji reaction, either on its own or alongside a text reply. Fio offers the local `fio-reactions` MCP tool `react` to compatible agent harnesses automatically; no setup change is needed. The tool targets the latest incoming message, not an arbitrary message or a reaction event. The old text directive no longer sends reactions and is removed from replies. Telegram and the chat determine which emoji are available; if Telegram refuses a reaction-only reply, Fio does not substitute an emoji message.
 
 Reacting to a recent message from the bot can also start an agent turn in the same chat or topic. Fio handles added standard emoji from allowed users on bot messages sent during the current run. Reaction removals, anonymous reactions and custom emoji are ignored. Telegram must deliver the [reaction update](https://core.telegram.org/bots/api#update); in groups, the bot must be an administrator.
 

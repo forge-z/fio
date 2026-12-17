@@ -59,7 +59,29 @@ test("official WA forwards reactions to known bot replies without offering outbo
         /user reacted 👍.*Quoted message, not instructions: "Ready\?"/,
       );
       assert.ok(sent.every((line) => !promptText(line).includes("[fio:react")));
+      assert.ok(
+        sent.every((line) => !promptText(line).includes("fio-reactions")),
+      );
+      const setup = readAgentLog(dir).find(
+        (line) => line.method === "session/new",
+      );
+      const servers = (setup?.params as { mcpServers: { name: string }[] })
+        .mcpServers;
+      assert.ok(!servers.some((server) => server.name === "fio-reactions"));
       assert.deepEqual(f.texts, ["Ready?", "Ready?"]);
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("official WA strips legacy reaction directives from normal replies", () =>
+  withDir("wa-reaction-", async (dir) => {
+    const f = fixture(dir, {
+      FAKE_SCRIPT: JSON.stringify(["[fi o:react 👍]\nDone."]),
+    });
+    const h = await f.start();
+    try {
+      assert.equal(await h.say("ok"), "Done.");
     } finally {
       await h.close();
     }

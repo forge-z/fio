@@ -13,6 +13,7 @@ import type {
 } from "../channels/telegram-menu.js";
 import type { BotConfig } from "../config.js";
 import type { startFiles } from "../files/server.js";
+import type { startReactions } from "../reactions/server.js";
 import type { HarnessSwitchRequest } from "../restart.js";
 import type { Store } from "../store.js";
 import type { startTeam, TeamPeer } from "../team.js";
@@ -90,6 +91,7 @@ export interface ChatState {
   key: string;
   threadId?: number;
   files?: Awaited<ReturnType<typeof startFiles>>;
+  reactions?: Awaited<ReturnType<typeof startReactions>>;
   team?: Awaited<ReturnType<typeof startTeam>>;
   cancelled?: boolean;
   chatId: string;

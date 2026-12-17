@@ -30,6 +30,7 @@ import {
 import type { Store } from "../store.js";
 import { denyPermission } from "./approvals.js";
 import { scheduleNamespace } from "./outbox.js";
+import { stripReactionDirectives } from "./reaction.js";
 import { SCHEDULE_POLL_MS, type ChatState } from "./types.js";
 
 export interface ScheduleHost {
@@ -428,7 +429,7 @@ export class ScheduleController {
       );
       signal.throwIfAborted();
       if (!allowed()) return unavailable();
-      const final = output.text.trim();
+      const final = stripReactionDirectives(output.text).trim();
       const report = monitor
         ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
         : undefined;
