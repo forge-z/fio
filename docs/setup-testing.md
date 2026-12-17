@@ -11,7 +11,7 @@ docker run --rm -i --network none "$(docker compose images -q fio)" sh -ec '
 ' < fio.example.yaml
 ```
 
-Look for `Bot: claude`, `Session: none yet` and the command list. A missing persona warning is expected. No model answered. The test container exits and is removed; the Compose service still needs [setup](../README.md#get-your-first-reply).
+Look for `Bot: claude`, `Session: none yet` and the command list. A warning about missing workspace instruction files is expected. No model answered. The test container exits and is removed; the Compose service still needs [setup](../README.md#get-your-first-reply).
 
 The image reads `/data/fio.yaml`. Each bot gets its own workspace under `/data/bots/<name>/workspace`, separate from memory and channel state. Never overwrite an existing configuration with the example.
 
@@ -36,4 +36,4 @@ After [building from source](../CONTRIBUTING.md), run this POSIX shell example f
 )
 ```
 
-Expect an unmanaged account, no extra MCP servers, a console status with no session yet and a report with zero turns. A missing persona warning is normal. Remove the printed temporary directory after inspection. Use a real TTY to check the interactive setup menu: piping answers can select a different interface.
+Expect an unmanaged account, no extra MCP servers, a console status with no session yet and a report with zero turns. A warning about missing workspace instruction files is normal. Remove the printed temporary directory after inspection. Use a real TTY to check the interactive setup menu: piping answers can select a different interface.
