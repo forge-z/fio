@@ -38,6 +38,7 @@ import {
 } from "./relay/commands.js";
 import { HarnessController } from "./relay/harness-control.js";
 import { flushOutbox, withdrawPending } from "./relay/outbox.js";
+import { parseReactionReply } from "./relay/reaction.js";
 import { ScheduleController } from "./relay/schedules.js";
 import { SelectionController } from "./relay/selection.js";
 import { SessionController } from "./relay/session.js";
@@ -867,7 +868,10 @@ export class Relay {
       );
       if (handled) return;
     }
-    if (this.approvals.handleTextReply(chat, message, text, replyToSender, now))
+    if (
+      !message.reaction &&
+      this.approvals.handleTextReply(chat, message, text, replyToSender, now)
+    )
       return;
     if (message.unsupported) {
       replyToSender(message.text, message.messageId);
@@ -1212,7 +1216,9 @@ export class Relay {
       ]);
       if (!valid()) return;
       if (result.stopReason !== "end_turn") throw new Error();
-      await this.channel.sendText(t.chat, result.text.trim() || "(No reply.)");
+      await this.channel.sendText(t.chat, result.text.trim() || "(No reply.)", {
+        trackReaction: false,
+      });
       if (valid()) t.complete(body);
     } catch {
       if (valid()) {
@@ -1490,8 +1496,15 @@ export class Relay {
   private async turn(chat: ChatState, batch: InboundMessage[]) {
     const started = this.now();
     const clock = Date.now();
+    const latest = batch.at(-1)!;
     const replyTo =
-      this.channel.id === "telegram" ? undefined : batch.at(-1)!.messageId;
+      this.channel.id === "telegram" || latest.reaction
+        ? undefined
+        : latest.messageId;
+    const parseReply =
+      this.channel.sendReaction && !latest.reaction
+        ? parseReactionReply
+        : (text: string) => ({ text, emoji: undefined });
     chat.lastTyping = 0;
     if (this.channel.id === "telegram") this.startTelegramTyping(chat);
     else this.typing(chat);
@@ -1639,6 +1652,9 @@ export class Relay {
         )
           active.failedTools = (active.failedTools ?? 0) + 1;
         if (update.sessionUpdate === "tool_call") {
+          const parsed = parseReply(pending);
+          if (parsed.emoji) filtered = true;
+          pending = parsed.text;
           if (pending) visibleBlocks.push(pending);
           const block = pending.trim();
           pending = "";
@@ -1734,6 +1750,9 @@ export class Relay {
       return;
     }
     if (!result || stopped) return;
+    const final = parseReply(pending);
+    if (final.emoji) filtered = true;
+    pending = final.text;
     const finish = (text: string) => {
       const reply = text.trim();
       if (result.stopReason === "end_turn") return reply;
@@ -1746,6 +1765,21 @@ export class Relay {
       if (final) this.say(chat, final, replyTo, undefined, "markdown");
       return;
     }
+    const reaction = result.stopReason === "end_turn" ? final.emoji : undefined;
+    let sentEmoji: string | undefined;
+    if (reaction) {
+      try {
+        await this.channel.sendReaction!(
+          chat.chatId,
+          latest.messageId,
+          reaction,
+        );
+        sentEmoji = reaction;
+      } catch {
+        if (!this.stopped)
+          this.log.warn("Could not send the message reaction.");
+      }
+    }
     const empty = "(The agent finished without a reply.)";
     const transcript = filtered
       ? [...visibleBlocks, pending].reduce(
@@ -1756,13 +1790,13 @@ export class Relay {
           "",
         )
       : result.text;
-    this.automatic.reply(batch, finish(transcript) || empty, {
+    this.automatic.reply(batch, finish(transcript) || sentEmoji || empty, {
       stopReason: result.stopReason,
       tools,
       failed: failedTools,
     });
     const reply = finish(interactive ? pending : result.text);
-    if (!hasProgress)
+    if (!hasProgress && (!reaction || reply))
       this.say(chat, reply || empty, replyTo, undefined, "markdown");
     else if (reply) await this.sendBlock(chat, reply, "markdown");
   }

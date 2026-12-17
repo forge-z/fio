@@ -672,7 +672,7 @@ test("polling answers callbacks before dispatch, rejects non-private callbacks a
     await channel.pollOnce();
     assert.deepEqual(
       tg.calls.find((c) => c.method === "getUpdates")?.body.allowed_updates,
-      ["message", "callback_query"],
+      ["message", "callback_query", "message_reaction"],
     );
     assert.deepEqual(received, [
       {

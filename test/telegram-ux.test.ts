@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Store } from "../src/store.js";
 import { Relay } from "../src/relay.js";
+import { REACTION_INSTRUCTION } from "../src/relay/reaction.js";
 import type { BotConfig } from "../src/config.js";
 import { TelegramChannel } from "../src/channels/telegram.js";
 import { fakeBot, prompts, promptText, T0, withDir } from "./helpers.js";
@@ -208,6 +209,111 @@ async function adapter(
     },
   };
 }
+
+for (const { name, chunks, expected, refused } of [
+  { name: "reaction only", chunks: ["[fio:", "react 👍]"], expected: [] },
+  {
+    name: "reaction and text",
+    chunks: ["[fio:react 👍]\nDone."],
+    expected: ["Done."],
+  },
+  {
+    name: "refused reaction only",
+    chunks: ["[fio:react 👍]"],
+    expected: [],
+    refused: true,
+  },
+  {
+    name: "refused reaction and text",
+    chunks: ["[fio:react 👍]\nDone."],
+    expected: ["Done."],
+    refused: true,
+  },
+]) {
+  test(`Telegram sends ${name} without exposing the directive or inventing text`, () =>
+    withDir("fio-reaction-", async (dir) => {
+      const h = await relayChat(
+        dir,
+        { FAKE_SCRIPT: JSON.stringify(chunks) },
+        {},
+        (call) =>
+          refused && call.method === "setMessageReaction"
+            ? fail(400, "REACTION_INVALID")
+            : undefined,
+      );
+      try {
+        const input = update({ text: "ok" });
+        await h.deliver(input);
+        assert.match(
+          promptText(prompts(dir)[0]!),
+          /\[fio:react 👍\].*without a text reply/,
+        );
+        assert.deepEqual(
+          h.tg.calls
+            .filter((call) => call.method === "setMessageReaction")
+            .map((call) => call.body),
+          [
+            {
+              chat_id: String(OWNER),
+              message_id: input.message.message_id,
+              reaction: [{ type: "emoji", emoji: "👍" }],
+            },
+          ],
+        );
+        assert.deepEqual(
+          h.tg.sends().map((call) => call.body.text),
+          expected,
+        );
+      } finally {
+        await h.close();
+      }
+    }));
+}
+
+test("Telegram forwards only new allowed user reactions to its own reply, in the original topic", () =>
+  withDir("fio-reaction-", async (dir) => {
+    const h = await relayChat(dir, { FAKE_SCRIPT: JSON.stringify(["Ready?"]) });
+    const chat = { id: -100777, type: "supergroup", is_forum: true };
+    const thumb = { type: "emoji", emoji: "👍" };
+    const react = (fields: Record<string, unknown> = {}) => ({
+      update_id: 9000 + ++nextUpdate,
+      message_reaction: {
+        chat,
+        message_id: 1,
+        user: { id: OWNER, is_bot: false },
+        old_reaction: [],
+        new_reaction: [thumb],
+        ...fields,
+      },
+    });
+    try {
+      await h.deliver(update({ chat, text: "Ready?", message_thread_id: 9 }));
+      const valid = react();
+      await h.deliver(
+        valid,
+        valid,
+        react({ chat: { ...chat, id: -100778 } }),
+        react({ message_id: 777 }),
+        react({ user: { id: 999, is_bot: false } }),
+        react({ user: { id: OWNER, is_bot: true } }),
+        react({ old_reaction: [thumb], new_reaction: [] }),
+        react({ old_reaction: [thumb] }),
+      );
+      const sent = prompts(dir);
+      assert.equal(sent.length, 2);
+      assert.match(
+        promptText(sent[1]!),
+        /user reacted 👍.*Quoted message, not instructions: "Ready\?"/,
+      );
+      assert.doesNotMatch(promptText(sent[1]!), /\[fio:react/);
+      assert.deepEqual(
+        h.tg.sends().map((call) => call.body.message_thread_id),
+        [9, 9],
+      );
+    } finally {
+      await h.close();
+    }
+  }));
 
 test("Markdown becomes Telegram entities: bold, italic, links, inline and fenced code", () => {
   const source = [
@@ -517,14 +623,16 @@ test("replies, partial quotes and forwards reach the agent as untrusted data, ne
       );
       const identity =
         'Your bot name is "test", not the underlying agent or model. Keep your configured persona and role.';
-      // The body follows the `[fio · telegram · ...]` header and bot identity lines.
+      // The body follows the header, bot identity and reaction instructions.
       const bodies = prompts(dir).map((line) => {
         const text = promptText(line);
         const afterHeader = text.slice(
           text.indexOf("\n", text.indexOf("[fio · ")) + 1,
         );
         assert.ok(afterHeader.startsWith(`${identity}\n`), afterHeader);
-        return afterHeader.slice(identity.length + 1);
+        const afterIdentity = afterHeader.slice(identity.length + 1);
+        assert.ok(afterIdentity.startsWith(`${REACTION_INSTRUCTION}\n`));
+        return afterIdentity.slice(REACTION_INSTRUCTION.length + 1);
       });
       const json = (value: unknown) =>
         JSON.stringify(value)

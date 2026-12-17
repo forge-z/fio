@@ -41,6 +41,30 @@ async function waitFor(ok: () => boolean, ms = 6000) {
   while (!ok() && Date.now() < end) await delay(30);
   assert.ok(ok());
 }
+
+test("official WA forwards reactions to known bot replies without offering outbound reactions", () =>
+  withDir("wa-reaction-", async (dir) => {
+    const f = fixture(dir, { FAKE_SCRIPT: JSON.stringify(["Ready?"]) });
+    const h = await f.start();
+    try {
+      assert.equal(await h.say("Tell me when ready."), "Ready?");
+      await h.react("wamid.1", "👍");
+      await h.react("wamid.out1", "");
+      await h.react("wamid.out1", "👍", other);
+      await h.react("wamid.out1", "👍");
+      const sent = prompts(dir);
+      assert.equal(sent.length, 2);
+      assert.match(
+        promptText(sent[1]!),
+        /user reacted 👍.*Quoted message, not instructions: "Ready\?"/,
+      );
+      assert.ok(sent.every((line) => !promptText(line).includes("[fio:react")));
+      assert.deepEqual(f.texts, ["Ready?", "Ready?"]);
+    } finally {
+      await h.close();
+    }
+  }));
+
 test("WA private memory, usage, new and stop stay local", () =>
   withDir("wac-", async (dir) => {
     const f = fixture(dir);

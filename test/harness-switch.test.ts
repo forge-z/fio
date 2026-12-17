@@ -45,6 +45,7 @@ import { RestartUnknown } from "../src/restart.js";
 import { harnessDraft, listProfiles, profileMenu } from "../src/profiles.js";
 import { CONTINUITY_INTRO } from "../src/memory/automatic.js";
 import { Relay } from "../src/relay.js";
+import { REACTION_INSTRUCTION } from "../src/relay/reaction.js";
 import { Store } from "../src/store.js";
 import { saveWeb } from "../src/web/config.js";
 import { FAKE_AGENT, FakeChannel, TSX, withDir } from "./helpers.js";
@@ -1866,7 +1867,7 @@ test("hot harness switch via Telegram and CLI swaps one bot in place while sibli
       for (const item of carried?.not ?? [])
         assert.ok(!history.includes(item), item);
       const lines = text.split("\n");
-      assert.equal(lines.length, 3, text);
+      assert.equal(lines.length, 4, text);
       assert.match(
         lines[0]!,
         /^\[fio · telegram · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [^\]]+\]$/,
@@ -1875,7 +1876,8 @@ test("hot harness switch via Telegram and CLI swaps one bot in place while sibli
         lines[1],
         `Your bot name is ${JSON.stringify(name)}, not the underlying agent or model. Keep your configured persona and role.`,
       );
-      assert.equal(lines[2], body);
+      assert.equal(lines[2], REACTION_INSTRUCTION);
+      assert.equal(lines[3], body);
       assert.doesNotMatch(text, /# persona/);
       return text;
     };
