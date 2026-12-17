@@ -353,14 +353,12 @@ for (const [name, updates, final = true] of [
           assert.deepEqual(
             { ...run },
             {
-              state: "failed",
+              state: "silent",
               result: null,
-              error: "Agent returned no completion report.",
+              error: null,
             },
           );
-          assert.deepEqual(texts, [
-            "Agent task #1 failed. Check /crons history.",
-          ]);
+          assert.deepEqual(texts, []);
         } else if (diagnostic) {
           assert.deepEqual(
             { ...run },

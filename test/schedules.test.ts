@@ -291,7 +291,7 @@ test("Portuguese prompt gets a live scoped stdio MCP. Only literal oi goes throu
       assert.match(
         tools.find((t) => t.name === "schedule_agent_create")?.description ??
           "",
-        /report what it checked even when there is nothing to report/i,
+        /automatically.*nothing to report.*exactly NOTHING.*no message/i,
       );
       assert.deepEqual(tools.map((t) => t.name).sort(), [
         "schedule_agent_create",

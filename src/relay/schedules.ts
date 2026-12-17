@@ -264,7 +264,9 @@ export class ScheduleController {
             });
             const report = outcome.error
               ? "Failed: " + outcome.error
-              : outcome.result || "Failed: Empty agent response";
+              : outcome.result === "NOTHING"
+                ? "Silent (NOTHING)"
+                : outcome.result || "Failed: Empty agent response";
             const snippet = report
               .slice(0, 3900)
               .replace(/[\uD800-\uDBFF]$/, "");
@@ -409,7 +411,7 @@ export class ScheduleController {
         "Report any part of the task you could not complete.";
       const instruction = notice
         ? notice + " " + reportMissing
-        : "If there is nothing to report, briefly confirm what you checked.";
+        : "If there is nothing to report, reply with exactly NOTHING.";
       const monitor =
         this.host.isTelegram() && run.text.startsWith("[monitor]\n");
       const text = [
@@ -460,7 +462,8 @@ export class ScheduleController {
             }.`,
           ),
         };
-      const raw = report ?? final;
+      const routine = !!report && report !== "NOTHING";
+      const raw = routine ? report : final;
       if (!raw)
         return {
           ...metadata,
@@ -472,11 +475,7 @@ export class ScheduleController {
               : "Empty agent response",
           ),
         };
-      if (raw === "NOTHING")
-        return {
-          ...metadata,
-          error: withNotice("Agent returned no completion report."),
-        };
+      if (raw === "NOTHING") return { ...metadata, result: raw };
       if (raw === text.trim() || raw === run.text.trim())
         return {
           ...metadata,
@@ -491,7 +490,7 @@ export class ScheduleController {
         };
       return {
         ...metadata,
-        routine: !!report && !notice,
+        routine: routine && !notice,
         result: raw,
       };
     } catch (error) {

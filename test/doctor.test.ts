@@ -389,17 +389,13 @@ test("doctor exposes overdue runs and safe timeout metadata without exposing too
         "Agent failed during agent turn: invalid parameters.",
         "Harness request failed (the original failure was not recorded).",
         "Harness reported a failed execute tool call (no tool error detail was recorded).",
-        "No completion report (legacy silent outcome; result unverified).",
       ],
     );
     assert.ok(!result.stdout.includes(SECRET));
     const rendered = doctor(dir, [], env);
     assert.equal(rendered.status, 0, rendered.stderr);
     assert.match(rendered.stdout, /#3 still running past its timeout/);
-    assert.match(
-      rendered.stdout,
-      /#7 \(schedule #7\) silent after 60s.*No completion report/,
-    );
+    assert.doesNotMatch(rendered.stdout, /#7 \(schedule #7\)|\bsilent\b/);
     assert.ok(rendered.stdout.includes(timeout));
   }));
 
