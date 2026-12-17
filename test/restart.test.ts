@@ -119,7 +119,11 @@ test("fio run reports gateway readiness independently and stays reloadable", asy
       channel: { type: "whatsapp_agent", token_env: "WA_TOKEN" },
       agent: { command: "unused" },
     };
-    const headless = { name: "headless", agent: { command: "unused" } };
+    const headless = {
+      name: "headless",
+      teams: ["ops"],
+      agent: { command: "unused" },
+    };
     const save = (bots: object[]) =>
       writeFileSync(file, JSON.stringify({ bots }));
     save([
@@ -208,7 +212,14 @@ test("fio run with only a gateway-less bot stays up and rolls back a bad soul on
       writeFileSync(
         file,
         JSON.stringify({
-          bots: [{ name: "headless", soul, agent: { command: "unused" } }],
+          bots: [
+            {
+              name: "headless",
+              teams: ["ops"],
+              soul,
+              agent: { command: "unused" },
+            },
+          ],
         }),
       );
     save("operator");
@@ -595,5 +606,62 @@ test("scheduler ownership conflict gives safe guidance to a second run", async (
     } finally {
       release();
       store.close();
+    }
+  }));
+
+test("fio run with only headless bots stays alive when restart socket fails", async () =>
+  withDir("fio-headless-nosock-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    const data = join(dir, "data");
+    mkdirSync(data, { recursive: true });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        bots: [
+          {
+            name: "headless",
+            teams: ["ops"],
+            agent: { command: "unused" },
+          },
+        ],
+      }),
+    );
+    // Occupy the restart socket so fio run's listenRestart fails.
+    const blocker = await listenRestart(file, data, async () => {});
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        TSX,
+        fileURLToPath(new URL("../src/main.ts", import.meta.url)),
+        "run",
+      ],
+      {
+        cwd: dir,
+        env: { HOME: dir, PATH: process.env.PATH },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    try {
+      for (let i = 0; i < 200 && child.exitCode === null; i++) {
+        if (
+          output.includes("[headless] started (none channel).") &&
+          output.includes("Setup restart unavailable.")
+        )
+          break;
+        await delay(25);
+      }
+      assert.match(output, /\[headless\] started \(none channel\)\./);
+      assert.match(output, /Setup restart unavailable\./);
+      await delay(250);
+      assert.equal(child.exitCode, null, output);
+    } finally {
+      blocker.close();
+      child.kill("SIGTERM");
+      assert.equal((await closed)[0], 0, output);
     }
   }));

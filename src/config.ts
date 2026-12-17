@@ -855,12 +855,22 @@ export function inspectConfig(
     const declared = typeof token === "string" ? token.trim() : "";
     if (value.enabled !== undefined && typeof value.enabled !== "boolean")
       problems.push(`${path}.enabled must be true or false`);
+    const teams = teamTags(strings(value.teams, `${path}.teams`, problems));
+    const channel = channelConfig(value.channel, `${path}.channel`, problems);
+    if (
+      !channel &&
+      !teams.length &&
+      (value.channel === undefined || value.channel === null)
+    )
+      problems.push(
+        `${path} must configure a gateway channel or at least one team tag`,
+      );
     return {
       name,
       enabled: value.enabled === undefined || value.enabled === true,
-      teams: teamTags(strings(value.teams, `${path}.teams`, problems)),
+      teams,
       ...(timezone ? { timezone } : {}),
-      channel: channelConfig(value.channel, `${path}.channel`, problems),
+      channel,
       ...(token != null && !ENV_NAME.test(declared)
         ? { invalidTokenEnv: declared }
         : {}),

@@ -128,9 +128,17 @@ test("Team edits multiple tags, keeps or clears them, and replaces old HTTP sett
       ]);
       assert.doesNotMatch(readFileSync(file, "utf8"), /a2a|obsolete/);
       assert.equal(loadConfig(file, {}).bots[0].channel, undefined);
-      await drive(file, [...teamMenu, "-", ...save]);
-      assert.deepEqual(loadConfig(file, {}).bots[0].teams, []);
-      assert.equal(server.calls, 2);
+      // Clearing team tags on a headless bot cannot be saved without a gateway.
+      await drive(file, [...teamMenu, "-", "s", "b", "b", "s"]);
+      assert.match(
+        output.join("\n"),
+        /Choose a name, harness, and either a gateway or at least one Team tag before saving\./,
+      );
+      assert.deepEqual(loadConfig(file, {}).bots[0].teams, [
+        "research",
+        "support",
+      ]);
+      assert.equal(server.calls, 1);
     } finally {
       server.close();
     }
@@ -550,7 +558,80 @@ test("a new bot cannot be staged without its required fields", async (t) =>
     await drive(file, ["2", "1", "s", "b", "b", "s"]);
     assert.match(
       output.join("\n"),
-      /Choose a name, harness and gateway before saving\./,
+      /Choose a name, harness, and either a gateway or at least one Team tag before saving\./,
     );
     assert.ok(!existsSync(file));
+  }));
+
+test("setup supports creating a headless bot with team tags and blocks orphan headless bots", async (t) =>
+  isolated("fio-sections-headless-", async (dir) => {
+    const output = capture(t);
+    const file = join(dir, "fio.yaml");
+    const server = await restarts(file);
+    try {
+      // New bot -> name "worker", custom harness, Gateway -> 3 (None), try save (blocked), add Team "research", save.
+      await drive(file, [
+        "2",
+        "1",
+        "1",
+        "worker",
+        "2",
+        "c",
+        `${process.execPath} --version`,
+        "",
+        "3",
+        "3",
+        "s",
+        "5",
+        "research",
+        "s",
+        "s",
+        "s",
+      ]);
+      const text = output.join("\n");
+      assert.match(text, /3 - None \(headless; requires Team tags\)/);
+      assert.match(
+        text,
+        /Choose a name, harness, and either a gateway or at least one Team tag before saving\./,
+      );
+      const config = loadConfig(file, {});
+      assert.equal(config.bots.length, 1);
+      assert.equal(config.bots[0].name, "worker");
+      assert.equal(config.bots[0].channel, undefined);
+      assert.deepEqual(config.bots[0].teams, ["research"]);
+      assert.equal(server.calls, 1);
+    } finally {
+      server.close();
+    }
+  }));
+
+test("setup allows switching a fresh gateway bot to headless when it has a team tag", async (t) =>
+  isolated("fio-sections-switch-headless-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "helper",
+            teams: ["ops"],
+            channel: { type: "telegram", allowed_user_ids: [1] },
+            agent: { command: process.execPath, args: ["--version"] },
+          },
+        ],
+      }),
+    );
+    const server = await restarts(file);
+    try {
+      // Bots -> Edit bot -> helper -> Gateway -> 3 (None) -> save -> save -> save
+      await drive(file, ["2", "2", "1", "2", "3", "s", "s", "s"]);
+      assert.match(output.join("\n"), /Gateway set to None \(headless\)\./);
+      const config = loadConfig(file, {});
+      assert.equal(config.bots[0].channel, undefined);
+      assert.deepEqual(config.bots[0].teams, ["ops"]);
+      assert.equal(server.calls, 1);
+    } finally {
+      server.close();
+    }
   }));

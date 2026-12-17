@@ -29,7 +29,7 @@ import { MemoryFiles } from "../memory/files.js";
 import { listProfiles } from "../profiles.js";
 import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
-import { startTeam, TeamTool } from "../team.js";
+import { startTeam, TeamTool, type TeamTaskRequest } from "../team.js";
 import { denyPermission } from "./approvals.js";
 import {
   HANDOFF_CAP,
@@ -111,7 +111,7 @@ export class SessionController {
     );
     try {
       const bridge = await startTeam(
-        new TeamTool(bot, options.teamPeers),
+        new TeamTool(bot, this.host.store, options.teamPeers, this.host.now),
         source ? ["--import", import.meta.resolve("tsx"), script] : [script],
       );
       if (signal?.aborted || this.host.isStopped() || !agent.alive) {
@@ -125,7 +125,7 @@ export class SessionController {
     }
   }
 
-  async teamTask(task: string, path: readonly string[], signal: AbortSignal) {
+  async teamTask(request: TeamTaskRequest, signal: AbortSignal) {
     const { bot } = this.host;
     const agent = await AcpAgent.start({
       ...this.agentProcess(),
@@ -136,6 +136,7 @@ export class SessionController {
       onPermission: async (request) => denyPermission(request),
     });
     let team: Awaited<ReturnType<typeof this.teamServer>>;
+    let onAbort: (() => void) | undefined;
     try {
       team = await this.teamServer(agent, signal);
       const servers = [this.memoryServer(), ...(team ? [team.spec] : [])];
@@ -145,12 +146,16 @@ export class SessionController {
         signal,
       );
       signal.throwIfAborted();
-      team?.tool.begin(path);
+      onAbort = () => {
+        void agent.cancel(sessionId);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      team?.tool.begin(request.path, request.origin, request.id);
       const prompt = [
         this.header("team", 1) + this.soulBlock(),
-        `Task delegated by teammate ${path.at(-2)}. Return the result to that teammate. Do not include credentials or unrelated private information.`,
+        `Task #${request.id} delegated by teammate ${request.path.at(-2)}. Return the result to that teammate. Do not include credentials or unrelated private information.`,
         "",
-        task,
+        request.task,
       ].join("\n");
       let reply = "";
       let toolGap = false;
@@ -178,6 +183,7 @@ export class SessionController {
         throw new Error("No completed team reply.");
       return reply.trim();
     } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
       team?.close();
       await agent.close();
     }

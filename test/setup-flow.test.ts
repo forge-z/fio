@@ -457,7 +457,9 @@ for (const reject of [false, true])
         "123:synthetic",
       );
       assert.ok(
-        output.includes("Choose a name, harness and gateway before saving."),
+        output.includes(
+          "Choose a name, harness, and either a gateway or at least one Team tag before saving.",
+        ),
       );
       await delay(150);
       assert.ok(!output.includes("Fio restarted."));

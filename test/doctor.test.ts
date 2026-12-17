@@ -28,7 +28,11 @@ function doctor(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
 
 test("doctor lists a bot without a gateway in text and JSON", () =>
   withDir("fio-doctor-headless-", async (dir) => {
-    const headless = { name: "headless", agent: { command: process.execPath } };
+    const headless = {
+      name: "headless",
+      teams: ["ops"],
+      agent: { command: process.execPath },
+    };
     const telegram = {
       name: "wired",
       agent: headless.agent,
