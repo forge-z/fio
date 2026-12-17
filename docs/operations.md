@@ -2,6 +2,20 @@
 
 Run `docker compose` commands from the project directory on the host. Run `fio` commands in the container as the service user. For Coolify, use the service terminal and logs instead.
 
+## CLI reference
+
+| Command                               | What it does                                                                                                  |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `fio setup`                           | Opens the interactive menu for harness accounts, bots, and search and extraction.                             |
+| `fio login personal`                  | Signs in to the saved account tagged `personal`; it does not change a bot's account.                          |
+| `fio run`                             | Starts enabled bots. The supplied container already runs this command after the first configuration is saved. |
+| `fio chat --bot desk`                 | Opens a separate console conversation for the saved bot `desk`.                                               |
+| `fio doctor --json`                   | Prints machine-readable diagnostics; omit `--json` for a text report.                                         |
+| `fio check-whatsapp --bot desk`       | Checks the selected WhatsApp bot's key against the live API.                                                  |
+| `fio telemetry --bot desk --hours 24` | Reads recorded usage for that bot across chats. The default is 24 hours.                                      |
+
+For targeted setup, see [account listing and switching](harness-switching.md), [agent and MCP settings](tools.md), and [the search and extraction menu](tools.md#search-and-extraction-for-all-bots). Run `fio --help` for the installed command list.
+
 ## Diagnose a missing reply
 
 Start with `fio doctor` (or `docker compose exec fio fio doctor`). Add `--json`
@@ -49,13 +63,19 @@ A global reload skips invalid bots and bots without gateway tokens, just like st
 
 Set the name in **New bot**. It is permanent and appears only in the editor title when you edit the bot. To change gateways on a bot with history, create a new bot instead. Switch only one existing bot's harness per save, separately from changes to that bot's gateway or MCP credentials.
 
+**Bots → Delete bot** retires the bot after you type its name and save at the root. It leaves the data on disk and reserves the name; it is not a data wipe.
+
 After setup, check `/status` again. Changing an environment variable requires recreating the container. For an image update, back up first, then use `docker compose up -d --build` with the same project and volume. Check the bot again after startup.
 
-## Backup and restore
+## Advanced configuration
 
 Outside Docker, the CLI selects `--config`, then `FIO_CONFIG`, then `./fio.yaml`. `FIO_DATA_DIR` defaults to `data` beside the configuration. Inside the supplied image, the defaults are `/data/fio.yaml` and `/data`.
 
-The supplied Compose file mounts `fio_data` at `/data`. Keep the entire volume, not just `/data/fio.yaml`. It includes `fio.sqlite`, `bots/` (including memory and channel state), `credentials/`, `profiles/`, `home/`, `harnesses/` and optional `web.json`. Also protect any custom workspaces outside the volume and keep a separate secure record of runtime secrets. A YAML backup alone cannot restore a conversation or login.
+[The example YAML](../fio.example.yaml) is a field reference and an [offline test fixture](setup-testing.md), not an installation template. Prefer `fio setup` for routine changes. Edit the saved YAML only for advanced settings not exposed in setup, such as [private MCP OAuth hosts](tools.md#private-mcp-oauth-hosts) or a [bot without a gateway](tools.md#bot-teams). Back up before editing, avoid concurrent setup sessions, and keep secret values out of YAML. Restart the matching relay to apply direct file edits and check its logs for skipped bots.
+
+## Backup and restore
+
+The supplied Compose file mounts `fio_data` at `/data`. Keep the entire volume, not just `/data/fio.yaml`. It includes `fio.sqlite`, `bots/` (including memory and channel state), `credentials/`, `profiles/`, `home/`, `harnesses/`, optional `web.json` and any Executor CLI sign-ins under `executor-cli/`. Also protect any custom workspaces outside the volume and keep a separate secure record of runtime secrets. A YAML backup alone cannot restore a conversation or login.
 
 1. Record the running revision and actual volume name. Stop the service with `docker compose stop fio` and close console sessions and other writers. Confirm the service is stopped.
 2. Snapshot or archive the volume with your storage tooling, preserving ownership, permissions, hidden files and SQLite sidecars. Encrypt the backup and restrict access. Restart the original with `docker compose start fio` when the snapshot is complete. Never use `down -v` for an update.

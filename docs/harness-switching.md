@@ -6,6 +6,8 @@ A **harness** is the executable that talks to a model. An **account** is a login
 
 Run `fio setup` in a private interactive container terminal. Choose **Harnesses → New** for a new installation or **Add account** for another login on an installed harness. Pick a unique tag. Confirming the tag installs the CLI if necessary, saves the account immediately and starts interactive login. Going back does not undo installation or account creation. If sign-in fails after the tag is saved, run `fio login <tag>` in the container, for example `fio login personal`. Quote tags with spaces. Do not create another account just to retry. Signing in does not select that account for a bot.
 
+`fio login <harness>` can also offer to add the first named account for an already installed harness that supports new accounts. Once that harness has named accounts, use the saved tag rather than the harness name.
+
 - Codex, Claude Code and Antigravity CLI have provider-specific login prompts. Follow the URL or device instructions in the terminal. Return codes only to the sign-in prompt.
 - For GitHub Copilot and Pi with MCP, use `/login` in the **provider CLI**, not the bot chat. Select a provider when Pi asks.
 - For OpenCode, choose the native flow or enter an OpenCode Go key at the hidden prompt. Saving a key is not proof it works.

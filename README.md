@@ -12,13 +12,15 @@
 
 You need Docker with Compose v2.24 or later, outbound internet access, a supported agent account and one gateway credential. For Telegram, create a bot with BotFather and have your numeric Telegram user ID ready. For WhatsApp, check [Agent Platform eligibility and pairing](docs/whatsapp-agent.md) first.
 
-1. **Start the service.** Clone or download this repository and open a private interactive terminal in the directory containing `fio.example.yaml`. Run:
+1. **Start the service.** Clone or download this repository and open a private interactive terminal in the directory containing `docker-compose.yml`. Run:
 
    ```sh
    docker compose config -q
    docker compose up -d --build
    docker compose exec fio fio setup
    ```
+
+   Use the interactive setup to create and update your configuration; you do not need to copy or edit `fio.example.yaml`.
 
    If you see `Harness ACP` instead of **Fio setup**, stop with Ctrl-C and reopen setup in a terminal without pipes or `-T`. Over SSH, allocate a terminal with `ssh -t` when passing a command.
 
@@ -28,7 +30,7 @@ You need Docker with Compose v2.24 or later, outbound internet access, a support
 
 2. **Sign in.** In the interactive terminal choose **Harnesses → New**, select your harness and give the account a tag, for example `personal`. Confirming the tag immediately installs the CLI if needed, saves the account and starts login. Finish the provider prompts and press `s` in Harnesses. To retry a saved login, run `fio login <tag>` in the container, for example `fio login personal`.
 
-3. **Connect a bot.** Open **Bots → New bot**, choose **Name** and enter `desk`. Select your account under **Harness** and follow any model and thinking prompts. Open **Gateway**, select the channel and paste its token at the hidden prompt. For Telegram enter your [numeric user ID](docs/telegram.md) (required). **Press `s` at each of three levels:** the bot editor, then **Bots**, then **Fio setup → Save and restart**. Choosing `b` in Bots discards the new bot. The container starts the relay automatically. Do not start another `fio run`.
+3. **Connect a bot.** Open **Bots → New bot**, choose **Name** and enter `desk`. Open **Gateway**, select the channel and paste its token at the hidden prompt. For Telegram enter your [numeric user ID](docs/telegram.md) (required). Then select your account under **Harness** and follow any model and thinking prompts. **Press `s` at each of three levels:** the bot editor, then **Bots**, then **Fio setup → Save and restart**. Choosing `b` in Bots discards the new bot. The container starts the relay automatically. Do not start another `fio run`.
 
 4. **Check both paths.** For WhatsApp, read the [live compatibility warning](docs/whatsapp-agent.md#chat-controls) first. In the authorized private chat, send `/status`. A status reply confirms routing, not model access. Now send “Reply with the word violet without using tools.” A model reply in that same chat verifies the round trip. If either step fails, [diagnose the missing reply](docs/operations.md).
 
@@ -38,7 +40,7 @@ You need Docker with Compose v2.24 or later, outbound internet access, a support
 - [Accounts, tags and switching](docs/harness-switching.md) · [MCP servers and web tools](docs/tools.md)
 - [Bot teams](docs/tools.md#bot-teams) · Set shared tags in **fio setup → Bots → Edit bot → Team**.
 - [Memory, deletion and continuity](docs/memory.md) · [Reminders and scheduled tasks](docs/crons.md)
-- [Backups, updates and troubleshooting](docs/operations.md) · [Usage reports](docs/telemetry.md)
-- [Configuration example](fio.example.yaml) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+- [CLI reference, backups and troubleshooting](docs/operations.md) · [Usage reports](docs/telemetry.md)
+- [Advanced configuration reference](docs/operations.md#advanced-configuration) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
 For scripted setup, see [agent and MCP options](docs/tools.md) and [harness selectors](docs/harness-switching.md). Run `fio --help` inside the container for the installed command list.

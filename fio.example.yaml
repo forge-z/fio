@@ -1,4 +1,5 @@
-# fio.example.yaml: copy to fio.yaml and edit.
+# Advanced field reference and disposable test fixture. Use fio setup for
+# normal installation and changes; do not copy over a saved fio.yaml.
 #
 # Secrets never go in this file. A channel names the environment variable
 # that holds its token (token_env). In agent/MCP `env`, a variable whose name
@@ -26,7 +27,7 @@ bots:
       allowed_user_ids: []
     agent:
       command: npx
-      args: ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"]
+      args: ["-y", "@agentclientprotocol/claude-agent-acp@0.118.1"]
       env:
         # Optional: Claude Code can also use its own login.
         ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
@@ -63,7 +64,7 @@ bots:
       retry_ambiguous_sends: false
     agent:
       command: npx
-      args: ["-y", "@agentclientprotocol/codex-acp@2.14.1"]
+      args: ["-y", "@agentclientprotocol/codex-acp@2.16.1"]
       env:
         # Optional: Codex can also use its own login.
         OPENAI_API_KEY: ${OPENAI_API_KEY}

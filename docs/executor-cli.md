@@ -4,10 +4,14 @@ Fio can attach the official Executor CLI to a bot as a stdio MCP server.
 `executor mcp` bridges the signed-in host's MCP endpoint over stdio, so the
 tools granted to that sign-in appear in chat sessions and cron runs.
 
-Everything is optional and per bot: pick **Bots → New/Edit bot → MCP →
-Executor CLI** in `fio setup`, or write the row yourself.
+Everything is optional and per bot. In `fio setup`, open **Bots**, choose
+**New bot** or **Edit bot**, then choose **MCP → Executor CLI**. Complete
+the named sign-in and press `s` in MCP, the bot editor, **Bots** and the
+main menu. Use setup for sign-in; writing the row alone cannot authorize it.
 
 ## Configuration
+
+For advanced reference, setup writes a YAML row like this under the bot:
 
 ```yaml
 mcp_servers:

@@ -10,9 +10,11 @@ Bots running in the same `fio run` process can delegate to any other running bot
 
 Each delegated task starts a separate session with the receiving bot's workspace, harness and memory tool, not either bot's chat history. Only the task and the reply go between bots; delegated sessions do not have gateway tools, configured external MCP servers, or interactive approvals. Calls cannot revisit a bot already in the call chain and have a nesting limit. Only group bots whose operators, workspaces and data you trust to collaborate; team tags are not a security sandbox.
 
+For an internal bot with no chat gateway, [advanced YAML configuration](operations.md#advanced-configuration) can omit `channel` or set it to `null`. The interactive **New bot** editor requires a gateway. A bot without one can receive team tasks, but it does not read the terminal under `fio run`; use `fio chat --bot <name>` to talk to it directly.
+
 ## MCP for one bot
 
-Model Context Protocol (MCP) servers expose tools to the agent. Open `fio setup` → **Bots**. Choose **New bot** and set its name, harness and gateway, or choose **Edit bot** and select an existing bot. Open **MCP**. For Executor OAuth, choose the connection link option and follow the browser prompts.
+Model Context Protocol (MCP) servers expose tools to the agent. Open `fio setup` → **Bots**. Choose **New bot** and set its name, harness and gateway, or choose **Edit bot** and select an existing bot. Open **MCP**. For Executor HTTP OAuth, choose **Executor custom connection link + OAuth PKCE** and follow the browser prompts. For the local stdio bridge, choose [Executor CLI](executor-cli.md) and sign in to a named connection.
 
 To connect a custom server, choose **5 - Custom URL**.
 
@@ -30,6 +32,8 @@ When the authorization server advertises support for the `iss` response paramete
 
 OAuth requires HTTPS on the standard port (443) and uses public IPs by default. The protected resource metadata must identify the exact URL you entered. The sign-in service can use a separate host. Its authorization, token and registration endpoints must share its origin. Fio uses the advertised permissions and checks the callback before sending the code. If the service refuses a refresh, sign in again.
 
+### Private MCP OAuth hosts
+
 If the Fio machine can reach an MCP server over a LAN or VPN, add its hostname to a single top-level line in `fio.yaml`. For example, this enables OAuth for GOWA at `https://gowa.forgez.me/mcp`:
 
 ```yaml
@@ -41,6 +45,8 @@ List exact DNS hostnames separated by commas, without wildcards, IP literals, po
 Only listed endpoints can use private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and Tailscale's `100.64.0.0/10`) or IPv6 ULA (`fc00::/7`). Fio rejects mixed public/private DNS answers, loopback, link-local (including cloud metadata), unspecified, multicast, broadcast and documentation addresses. A separate private sign-in host must be listed by its own name. The exception applies only to MCP OAuth and the OAuth proxy; it does not change web browsing or extraction.
 
 Only list hosts you control or trust: this gives MCP OAuth access from Fio to that internal host. The browser you use for consent must also be able to reach the sign-in service. When signing in to GOWA, authorize only the device and WhatsApp scopes you need.
+
+### Credentials and maintenance
 
 Fio saves only a credential reference in YAML. It keeps keys and tokens in private files under the data directory. Each OAuth login belongs to one bot, server name and exact URL. Fio refreshes tokens for open sessions and scheduled tasks, including after a restart. The harness uses a local proxy for OAuth requests. For a manually entered key, the harness receives the Bearer header directly and controls redirects. Use only a trusted harness.
 
@@ -64,8 +70,10 @@ fio setup mcp --bot desk --add docs --url https://tools.example/mcp --bearer-env
 
 Open **Search & extract → Primary provider**, choose a service such as Tavily and enter its key privately. Optionally choose a different fallback. Press `s` in **Search & extract**, then `s` at the root. Both operations use the selected order. Selecting **None** for the primary clears the fallback and disables both operations. This is not a per-bot switch.
 
+Run `fio setup web` to open just this menu. It also needs an interactive terminal. Saving a change writes `web.json` in the data directory and requests a restart if the bot configuration already exists.
+
 For Tavily, check `TAVILY_API_KEY_FILE` before `TAVILY_API_KEY` and then the saved key if authentication fails. An invalid file override can prevent use of a saved key. Queries and URLs may reach both providers and incur charges. Do not submit private links. Treat retrieved instructions as untrusted.
 
 ## Model and effort
 
-Open **Bots → Edit bot → desk → Harness**. Select the account to discover model and thinking choices. Discovery can launch the adapter and contact the provider. The terminal equivalent, `fio setup agent --bot desk`, inspects advertised choices. To set a default, append `--model` or `--effort` followed by an ID from that adapter. Do not guess IDs. Apply changes and check the next session. See [Telegram](telegram.md) and [WhatsApp](whatsapp-agent.md#chat-controls) for channel-specific overrides.
+Open **Bots → Edit bot → desk → Harness**. Select the account to discover model and thinking choices. Discovery can launch the adapter and contact the provider. The terminal equivalent, `fio setup agent --bot desk`, inspects advertised choices. To set a default, append `--model` or `--effort` followed by an ID from that adapter. Do not guess IDs. The scripted command saves to YAML but does not restart the relay; restart it to apply changes and check the next session. See [Telegram](telegram.md) and [WhatsApp](whatsapp-agent.md#chat-controls) for channel-specific overrides.
