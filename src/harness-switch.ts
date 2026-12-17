@@ -632,7 +632,7 @@ async function validate(
           `pi-acp ${pi} does not forward MCP servers, and this bot has configured MCP servers. Remove them or choose another harness.`,
         );
       warnings.push(
-        `Warning: pi-acp ${pi} does not forward MCP servers, so built-in Fio MCP tools (fio-memory, fio-web, fio-schedule, fio-files) are unavailable; shared memory files are kept.`,
+        `Warning: pi-acp ${pi} does not forward MCP servers, so built-in Fio MCP tools (fio-memory, fio-web, fio-schedule, fio-files, fio-reactions) are unavailable; shared memory files are kept.`,
       );
     }
     if (

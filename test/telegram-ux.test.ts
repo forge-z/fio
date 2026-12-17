@@ -7,7 +7,14 @@ import { Relay } from "../src/relay.js";
 import { REACTION_INSTRUCTION } from "../src/relay/reaction.js";
 import type { BotConfig } from "../src/config.js";
 import { TelegramChannel } from "../src/channels/telegram.js";
-import { fakeBot, prompts, promptText, T0, withDir } from "./helpers.js";
+import {
+  fakeBot,
+  prompts,
+  promptText,
+  readAgentLog,
+  T0,
+  withDir,
+} from "./helpers.js";
 import {
   formatMarkdown,
   splitFormatted,
@@ -211,21 +218,21 @@ async function adapter(
 }
 
 for (const { name, chunks, expected, refused } of [
-  { name: "reaction only", chunks: ["[fio:", "react 👍]"], expected: [] },
+  { name: "reaction only", chunks: [], expected: [] },
   {
     name: "reaction and text",
-    chunks: ["[fio:react 👍]\nDone."],
+    chunks: ["Done."],
     expected: ["Done."],
   },
   {
     name: "refused reaction only",
-    chunks: ["[fio:react 👍]"],
+    chunks: [],
     expected: [],
     refused: true,
   },
   {
     name: "refused reaction and text",
-    chunks: ["[fio:react 👍]\nDone."],
+    chunks: ["Done."],
     expected: ["Done."],
     refused: true,
   },
@@ -234,8 +241,15 @@ for (const { name, chunks, expected, refused } of [
     withDir("fio-reaction-", async (dir) => {
       const h = await relayChat(
         dir,
-        { FAKE_SCRIPT: JSON.stringify(chunks) },
-        {},
+        {
+          FAKE_SCRIPT: JSON.stringify([
+            { react: { emoji: "👍", messageId: "1" } },
+            { react: { emoji: "👍" } },
+            { react: { emoji: "❤️" } },
+            ...chunks,
+          ]),
+        },
+        { progressMessages: true },
         (call) =>
           refused && call.method === "setMessageReaction"
             ? fail(400, "REACTION_INVALID")
@@ -244,9 +258,16 @@ for (const { name, chunks, expected, refused } of [
       try {
         const input = update({ text: "ok" });
         await h.deliver(input);
-        assert.match(
-          promptText(prompts(dir)[0]!),
-          /\[fio:react 👍\].*without a text reply/,
+        const prompt = promptText(prompts(dir)[0]!);
+        assert.ok(prompt.includes(REACTION_INSTRUCTION));
+        assert.doesNotMatch(prompt, /\[fio:react/);
+        assert.deepEqual(
+          readAgentLog(dir)
+            .filter((line) => line.method === "reaction/result")
+            .map((line) =>
+              Boolean((line.params as { isError?: boolean }).isError),
+            ),
+          [true, !!refused, true],
         );
         assert.deepEqual(
           h.tg.calls
@@ -270,9 +291,36 @@ for (const { name, chunks, expected, refused } of [
     }));
 }
 
+for (const text of ["", "Done."])
+  test(`Telegram strips split legacy directives from progress and final text (reply: ${text || "none"})`, () =>
+    withDir("fio-legacy-reaction-", async (dir) => {
+      const h = await relayChat(dir, {
+        FAKE_SCRIPT: JSON.stringify([
+          "[fi ",
+          "o:react 👍] (fix typo — proper: [fio:react 👍])",
+          { tool: "Reading files" },
+          `${text}\n\`[ FIO : REACT ❤️ ]\``,
+        ]),
+      });
+      try {
+        await h.deliver(update({ text: "ok" }));
+        assert.ok(
+          !h.tg.calls.some((call) => call.method === "setMessageReaction"),
+        );
+        assert.deepEqual(
+          h.tg.sends().map((call) => call.body.text),
+          text ? [text] : [],
+        );
+      } finally {
+        await h.close();
+      }
+    }));
+
 test("Telegram forwards only new allowed user reactions to its own reply, in the original topic", () =>
   withDir("fio-reaction-", async (dir) => {
-    const h = await relayChat(dir, { FAKE_SCRIPT: JSON.stringify(["Ready?"]) });
+    const h = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([{ react: { emoji: "👍" } }, "Ready?"]),
+    });
     const chat = { id: -100777, type: "supergroup", is_forum: true };
     const thumb = { type: "emoji", emoji: "👍" };
     const react = (fields: Record<string, unknown> = {}) => ({
@@ -306,6 +354,20 @@ test("Telegram forwards only new allowed user reactions to its own reply, in the
         /user reacted 👍.*Quoted message, not instructions: "Ready\?"/,
       );
       assert.doesNotMatch(promptText(sent[1]!), /\[fio:react/);
+      assert.ok(!promptText(sent[1]!).includes(REACTION_INSTRUCTION));
+      assert.equal(
+        h.tg.calls.filter((call) => call.method === "setMessageReaction")
+          .length,
+        1,
+      );
+      assert.deepEqual(
+        readAgentLog(dir)
+          .filter((line) => line.method === "reaction/result")
+          .map((line) =>
+            Boolean((line.params as { isError?: boolean }).isError),
+          ),
+        [false, true],
+      );
       assert.deepEqual(
         h.tg.sends().map((call) => call.body.message_thread_id),
         [9, 9],

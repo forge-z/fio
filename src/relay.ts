@@ -38,7 +38,7 @@ import {
 } from "./relay/commands.js";
 import { HarnessController } from "./relay/harness-control.js";
 import { flushOutbox, withdrawPending } from "./relay/outbox.js";
-import { parseReactionReply } from "./relay/reaction.js";
+import { stripReactionDirectives } from "./relay/reaction.js";
 import { ScheduleController } from "./relay/schedules.js";
 import { SelectionController } from "./relay/selection.js";
 import { SessionController } from "./relay/session.js";
@@ -479,6 +479,7 @@ export class Relay {
       chat.agent?.mcpProxy.close();
       this.abortSetup(chat);
       chat.files?.tool.end();
+      chat.reactions?.end();
       chat.team?.tool.end();
       this.withdrawProgress(chat);
       chat.turn?.notice?.controller.abort();
@@ -568,11 +569,13 @@ export class Relay {
       chat.idleTimer = undefined;
       try {
         chat.files?.close();
+        chat.reactions?.close();
         chat.team?.close();
       } catch {
         // Ignore bridge teardown errors after the swap has committed.
       }
       chat.files = undefined;
+      chat.reactions = undefined;
       chat.team = undefined;
       chat.scheduleKey = undefined;
       if (chat.agent) detached.push(chat.agent);
@@ -646,6 +649,7 @@ export class Relay {
       [...this.chats.values()].map(async (chat) => {
         clearTimeout(chat.idleTimer);
         chat.files?.close();
+        chat.reactions?.close();
         chat.team?.close();
         const starting = this.abortSetup(chat);
         const agent = chat.agent;
@@ -1155,6 +1159,7 @@ export class Relay {
       this.selections.delete(key);
       clearTimeout(chat.idleTimer);
       chat.files?.close();
+      chat.reactions?.close();
       chat.team?.close();
     }
   }
@@ -1216,9 +1221,11 @@ export class Relay {
       ]);
       if (!valid()) return;
       if (result.stopReason !== "end_turn") throw new Error();
-      await this.channel.sendText(t.chat, result.text.trim() || "(No reply.)", {
-        trackReaction: false,
-      });
+      const reply = stripReactionDirectives(result.text).trim();
+      if (reply || !result.text.trim())
+        await this.channel.sendText(t.chat, reply || "(No reply.)", {
+          trackReaction: false,
+        });
       if (valid()) t.complete(body);
     } catch {
       if (valid()) {
@@ -1350,6 +1357,7 @@ export class Relay {
         this.abortSetup(chat);
         chat.forceRotate = false;
         chat.files?.tool.end();
+        chat.reactions?.end();
         chat.team?.tool.end();
         if (openTeamTasks.length) {
           const peers = this.options.teamPeers?.() ?? [];
@@ -1501,10 +1509,6 @@ export class Relay {
       this.channel.id === "telegram" || latest.reaction
         ? undefined
         : latest.messageId;
-    const parseReply =
-      this.channel.sendReaction && !latest.reaction
-        ? parseReactionReply
-        : (text: string) => ({ text, emoji: undefined });
     chat.lastTyping = 0;
     if (this.channel.id === "telegram") this.startTelegramTyping(chat);
     else this.typing(chat);
@@ -1515,6 +1519,17 @@ export class Relay {
     let pending = "";
     const visibleBlocks: string[] = [];
     let filtered = false;
+    let removedDirective = false;
+    let reactionAttempted = false;
+    let sentEmoji: string | undefined;
+    const stripDirectives = (text: string) => {
+      const clean = stripReactionDirectives(text);
+      if (clean !== text) {
+        removedDirective = true;
+        filtered = true;
+      }
+      return clean;
+    };
     let hasProgress = false;
     let sessionId: string | undefined;
     let result: PromptResult | undefined;
@@ -1533,12 +1548,14 @@ export class Relay {
           : undefined;
       const recall = await this.automatic.recall(batch);
       if (chat.cancelled || this.stopped) return;
+      const reactions = latest.reaction ? undefined : chat.reactions;
       prompt = this.sessions.buildPrompt(
         batch,
         agent,
         handoff,
         since === undefined ? "" : this.automatic.continuity(batch, since),
         recall,
+        !!reactions,
       );
       chat.turn = {
         sessionId,
@@ -1605,6 +1622,30 @@ export class Relay {
           });
       }
       const active = chat.turn;
+      reactions?.begin(async (emoji) => {
+        if (
+          reactionAttempted ||
+          this.stopped ||
+          chat.cancelled ||
+          active.stopped ||
+          chat.turn !== active ||
+          chat.reactions !== reactions ||
+          chat.agent !== agent ||
+          !agent.alive ||
+          !this.channel.sendReaction
+        )
+          return false;
+        reactionAttempted = true;
+        try {
+          await this.channel.sendReaction(chat.chatId, latest.messageId, emoji);
+          sentEmoji = emoji;
+          return true;
+        } catch {
+          if (!this.stopped)
+            this.log.warn("Could not send the message reaction.");
+          return false;
+        }
+      });
       if (
         batch.every(
           (message) =>
@@ -1652,9 +1693,7 @@ export class Relay {
         )
           active.failedTools = (active.failedTools ?? 0) + 1;
         if (update.sessionUpdate === "tool_call") {
-          const parsed = parseReply(pending);
-          if (parsed.emoji) filtered = true;
-          pending = parsed.text;
+          pending = stripDirectives(pending);
           if (pending) visibleBlocks.push(pending);
           const block = pending.trim();
           pending = "";
@@ -1662,8 +1701,16 @@ export class Relay {
             hasProgress = true;
             this.progress(chat, block, "markdown");
           }
-          if (this.bot.progressMessages && update.title)
-            this.progress(chat, `… ${update.title}`);
+          if (this.bot.progressMessages && update.title) {
+            const title = stripReactionDirectives(update.title).trim();
+            if (
+              title &&
+              !/^(?:mcp__fio[-_]reactions__|fio[-_]reactions[/: ]+)?react(?:\s*\(.*\))?$/i.test(
+                title,
+              )
+            )
+              this.progress(chat, `… ${title}`);
+          }
         }
         if (
           update.sessionUpdate === "compaction_update" &&
@@ -1694,6 +1741,7 @@ export class Relay {
     } finally {
       chat.turn?.notice?.controller.abort();
       chat.files?.tool.end();
+      chat.reactions?.end();
       chat.team?.tool.end();
       chat.stopTyping?.();
       this.schedules.revokeScheduleGrant(chat);
@@ -1750,9 +1798,7 @@ export class Relay {
       return;
     }
     if (!result || stopped) return;
-    const final = parseReply(pending);
-    if (final.emoji) filtered = true;
-    pending = final.text;
+    pending = stripDirectives(pending);
     const finish = (text: string) => {
       const reply = text.trim();
       if (result.stopReason === "end_turn") return reply;
@@ -1765,38 +1811,24 @@ export class Relay {
       if (final) this.say(chat, final, replyTo, undefined, "markdown");
       return;
     }
-    const reaction = result.stopReason === "end_turn" ? final.emoji : undefined;
-    let sentEmoji: string | undefined;
-    if (reaction) {
-      try {
-        await this.channel.sendReaction!(
-          chat.chatId,
-          latest.messageId,
-          reaction,
-        );
-        sentEmoji = reaction;
-      } catch {
-        if (!this.stopped)
-          this.log.warn("Could not send the message reaction.");
-      }
-    }
     const empty = "(The agent finished without a reply.)";
-    const transcript = filtered
-      ? [...visibleBlocks, pending].reduce(
-          (text, block) =>
-            /\S$/.test(text) && /^\S/.test(block)
-              ? text + "\n\n" + block
-              : text + block,
-          "",
-        )
-      : result.text;
+    const transcript =
+      interactive && filtered
+        ? [...visibleBlocks, pending].reduce(
+            (text, block) =>
+              /\S$/.test(text) && /^\S/.test(block)
+                ? text + "\n\n" + block
+                : text + block,
+            "",
+          )
+        : stripDirectives(result.text);
     this.automatic.reply(batch, finish(transcript) || sentEmoji || empty, {
       stopReason: result.stopReason,
       tools,
       failed: failedTools,
     });
-    const reply = finish(interactive ? pending : result.text);
-    if (!hasProgress && (!reaction || reply))
+    const reply = finish(interactive ? pending : transcript);
+    if (!hasProgress && (reply || (!reactionAttempted && !removedDirective)))
       this.say(chat, reply || empty, replyTo, undefined, "markdown");
     else if (reply) await this.sendBlock(chat, reply, "markdown");
   }
