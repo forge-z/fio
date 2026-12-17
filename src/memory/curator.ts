@@ -780,6 +780,7 @@ export class Curator {
       selected?: number;
       procedures?: boolean;
       used?: (source: number) => void;
+      transcript?: (hasFacts: boolean) => string;
     } = {},
   ) {
     const facts = this.facts(owner).filter(
@@ -839,7 +840,8 @@ export class Curator {
     return (
       rules +
       procedure +
-      (lines.length ? INTRO + JSON.stringify(lines) + "\n\n" : "")
+      (lines.length ? INTRO + JSON.stringify(lines) + "\n\n" : "") +
+      (options.transcript?.(lines.length > 0) ?? "")
     );
   }
 

@@ -42,6 +42,15 @@ function ask(memory: AutomaticMemory, text: string, who = "42") {
   return memory.context([input]);
 }
 
+test("topic prompts do not reuse unthreaded transcript excerpts", async (t) => {
+  const { open } = fixture(t);
+  const memory = open();
+  memory.capture(message("A nota 4961 ficou como rascunho."));
+  const topic = { ...message("E a nota 4961?"), threadId: 3 };
+  memory.capture(topic);
+  assert.doesNotMatch(await memory.recall([topic]), /Relevant past messages/);
+});
+
 test("pending user evidence survives reopening, corrections win, retrieval is relevant and exact", (t) => {
   const { open } = fixture(t);
   const first = open();

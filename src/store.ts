@@ -224,6 +224,8 @@ export const legacyHarnessKey = (bot: string) => "harness-legacy:" + bot;
 /** kv key holding the time of a chat's last /new or /model reset. */
 const chatResetKey = (bot: string, chatId: string) =>
   "chat-reset:" + JSON.stringify([bot, chatId]);
+const chatResetTranscriptKey = (bot: string, chatId: string) =>
+  "chat-reset-transcript:" + JSON.stringify([bot, chatId]);
 /** Session end reasons that start a chat over on every account. */
 const CHAT_RESETS = ["/new", "preferences reset"];
 
@@ -564,6 +566,17 @@ export class Store {
       chatId,
     );
     this.setKv(chatResetKey(bot, chatId), String(now));
+    const sequence = this.get<{ seq: number }>(
+      "SELECT seq FROM sqlite_sequence WHERE name='transcripts'",
+    );
+    this.setKv(chatResetTranscriptKey(bot, chatId), String(sequence?.seq ?? 0));
+  }
+
+  transcriptReset(bot: string, chatId: string) {
+    const id = this.getKv(chatResetTranscriptKey(bot, chatId));
+    return id === undefined
+      ? { at: Number(this.getKv(chatResetKey(bot, chatId)) ?? 0), id: 0 }
+      : { at: 0, id: Number(id) };
   }
 
   /**

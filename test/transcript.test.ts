@@ -89,3 +89,48 @@ test("lookup by id is scoped and expires with search", (t) => {
   );
   assert.equal(history.read(scope, id!, 91 * day), undefined);
 });
+
+test("relevant excerpts are scoped, bounded and match whole references before the current turn", (t) => {
+  const { history } = fixture(t);
+  const append = (text: string, at = 90 * day) =>
+    history.append(scope, "assistant", text, at)!;
+  append("Bling: nota 4961 expirou.", 1);
+  const reset = { at: 0, id: append("Bling: nota 4961 antes da sessão.") };
+  append("Bling: nota 14961 não é a mesma.");
+  for (const key of Object.keys(scope))
+    history.append(
+      { ...scope, [key]: "other" },
+      "assistant",
+      "Bling: nota 4961 fora do escopo.",
+      90 * day,
+    );
+  const wanted = append(
+    "Informação adicional. ".repeat(50) + "Bling: nota 4961 em revisão.",
+  );
+  const current = append("Bling: nota 4961 é a mensagem atual.");
+  const result = history.relevant(
+    scope,
+    "O que aconteceu com a nota 4961 no Bling?",
+    current,
+    90 * day + 2,
+    reset,
+  );
+  assert.deepEqual(
+    result.map(({ id }) => id),
+    [wanted],
+  );
+  assert.match(result[0].text, /^….*Bling: nota 4961 em revisão\.$/);
+
+  for (let index = 0; index < 5; index++)
+    append("Vistoria hidráulica completa: " + index);
+  assert.equal(
+    history.relevant(
+      scope,
+      "Como ficou a vistoria hidraulica?",
+      Infinity,
+      90 * day + 2,
+      reset,
+    ).length,
+    3,
+  );
+});
