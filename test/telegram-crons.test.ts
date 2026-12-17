@@ -947,7 +947,15 @@ const printUpdates = [
 for (const [name, updates, expected] of [
   ["print", printUpdates, null],
   ["isolated", [chunk(" NOTHING\n")], null],
-  ["denied", [chunk("NOTHING")], false],
+  [
+    "denied",
+    [
+      tool,
+      { ...done, rawOutput: { permissionDenied: true } },
+      chunk("NOTHING"),
+    ],
+    false,
+  ],
   [
     "tool error payload",
     [tool, { ...done, rawOutput: { isError: true } }, chunk("NOTHING")],
@@ -1020,7 +1028,6 @@ for (const [name, updates, expected] of [
     withDir("fio-result-", async (dir) => {
       const f = fixture(dir, {
         FAKE_UPDATES: JSON.stringify(updates),
-        FAKE_PROBE_PERMISSION: name === "denied" ? "1" : "",
       });
       await f.start();
       try {

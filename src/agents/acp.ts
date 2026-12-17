@@ -38,7 +38,7 @@ export interface AgentProcessOptions {
   /** Stop the whole process group, including during initialization. */
   signal?: AbortSignal;
   choices?: Choices;
-  sessionMode?: string;
+  sessionMode?: string | readonly string[];
   sessionTimeoutMs?: number;
 }
 
@@ -214,19 +214,22 @@ export class AcpAgent {
   }
 
   private resolveTargetMode(
-    requested: string,
+    requested: string | readonly string[],
     available: readonly string[],
     current: string | undefined,
     error: SessionSetupError,
   ): string | undefined {
-    if (requested === "auto") {
-      if (available.includes("auto") || current === "auto") return "auto";
-      if (available.includes("accept-edits") || current === "accept-edits")
-        return "accept-edits";
-      return undefined;
-    }
-    if (current === requested || available.includes(requested))
-      return requested;
+    const candidates =
+      requested === "auto"
+        ? ["auto", "accept-edits"]
+        : typeof requested === "string"
+          ? [requested]
+          : requested;
+    const target = candidates.find(
+      (mode) => current === mode || available.includes(mode),
+    );
+    if (target || requested === "auto" || typeof requested !== "string")
+      return target;
     throw error;
   }
 
@@ -238,7 +241,9 @@ export class AcpAgent {
     const modeId = this.options.sessionMode;
     if (!modeId) return response.configOptions;
     const error = new SessionSetupError(
-      "Antigravity could not apply the selected approval mode. Check Antigravity approvals in fio setup.",
+      typeof modeId === "string"
+        ? "Antigravity could not apply the selected approval mode. Check Antigravity approvals in fio setup."
+        : "The harness could not apply the scheduled approval mode.",
     );
     const option = response.configOptions?.find(
       (option) => option.category === "mode" && option.type === "select",
@@ -313,7 +318,8 @@ export class AcpAgent {
         this.sessionModes.set(sessionId, target);
         return response.configOptions;
       }
-      if (modeId === "auto") return response.configOptions;
+      if (modeId === "auto" || typeof modeId !== "string")
+        return response.configOptions;
       throw error;
     } catch {
       signal?.throwIfAborted();

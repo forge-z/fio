@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Store } from "../src/store.js";
 import { Relay, HELP_TEXT } from "../src/relay.js";
@@ -126,30 +127,66 @@ test("scheduled ACP runs use bot defaults, scoped tools and independent sessions
     }
   }));
 
-test("scheduled permission requests cannot escalate or open interactive approvals", () =>
-  withDir("fio-deny-", async (dir) => {
-    const bot = fakeBot(dir, {}, { FAKE_PROBE_PERMISSION: "1" });
-    const h = await harness(dir, bot);
-    try {
-      createSchedule(h.store, scope, "PERMISSION", once, T0, {});
-      h.clock.now = due;
-      await h.relay.tick();
-      assert.deepEqual(
-        readAgentLog(dir).find((l) => l.method === "probe/permission")?.params,
-        { outcome: "cancelled" },
+for (const [command, protocol, modes, mode, args] of [
+  ["agy", "legacy", "default,auto", "auto", ["acp"]],
+  ["agy", "config", "default,accept-edits,plan", "accept-edits", ["acp"]],
+  ["codex-acp", "config", "default,agent,agent-full-access", "agent", []],
+  ["codex-acp", "config", "default,workspace-write", undefined, []],
+  ["claude-agent-acp", "legacy", "default,auto,acceptEdits", "auto", []],
+  ["claude-agent-acp", "legacy", "default,acceptEdits", "acceptEdits", []],
+  ["opencode", "config", "default,build,plan", undefined, ["acp"]],
+  ["fio-pi-acp", "", "", undefined, []],
+] as const)
+  test(`scheduled permissions for ${command} (mode: ${mode ?? "unchanged"}, ${modes || "no modes"})`, () =>
+    withDir("fio-cron-approve-", async (dir) => {
+      const bot = fakeBot(
+        dir,
+        { approvals: { timeoutMinutes: 10, antigravityMode: "default" } },
+        {
+          FAKE_PROBE_PERMISSION: "1",
+          FAKE_AGY_MODE: protocol,
+          FAKE_SESSION_MODES: modes,
+        },
       );
-      assert.equal(h.store.all("SELECT 1 FROM approvals").length, 0);
-      assert.equal(
-        scheduleHistory(h.store, scope, 1)[0].error,
-        "Scheduled tool permission denied.",
+      const path = join(dir, command);
+      writeFileSync(
+        path,
+        `#!/bin/sh\nexec ${[bot.agent.command, ...bot.agent.args]
+          .map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'")
+          .join(" ")}\n`,
+        { mode: 0o700 },
       );
-      assert.deepEqual(h.channel.texts(), [
-        "Agent task #1 failed. Check /crons history.",
-      ]);
-    } finally {
-      await h.close();
-    }
-  }));
+      bot.agent.command = path;
+      bot.agent.args = [...args];
+      const h = await harness(dir, bot);
+      try {
+        createSchedule(h.store, scope, "PERMISSION", once, T0, {});
+        h.clock.now = due;
+        await h.relay.tick();
+        const log = readAgentLog(dir);
+        assert.deepEqual(
+          log.find((l) => l.method === "probe/permission")?.params,
+          { outcome: "selected", optionId: "allow" },
+        );
+        const modeCalls = log.filter((l) =>
+          ["session/set_mode", "session/set_config_option"].includes(l.method),
+        );
+        assert.deepEqual(
+          modeCalls.map((l) => l.params.modeId ?? l.params.value),
+          mode ? [mode] : [],
+        );
+        if (mode)
+          assert.ok(
+            log.indexOf(modeCalls[0]) <
+              log.findIndex((l) => l.method === "session/prompt"),
+          );
+        assert.equal(h.store.all("SELECT 1 FROM approvals").length, 0);
+        assert.equal(scheduleHistory(h.store, scope, 1)[0].state, "succeeded");
+        assert.deepEqual(h.channel.texts(), ["permission: selected always"]);
+      } finally {
+        await h.close();
+      }
+    }));
 
 test("revoked queued tasks never start the agent or send a result", () =>
   withDir("fio-revoked-", async (dir) => {

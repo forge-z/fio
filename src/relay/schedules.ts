@@ -32,7 +32,11 @@ import {
   type Schedule,
 } from "../schedule/schedules.js";
 import type { Store } from "../store.js";
-import { denyPermission } from "./approvals.js";
+import {
+  approvePermission,
+  denyPermission,
+  scheduledPermissionModes,
+} from "./approvals.js";
 import { scheduleNamespace } from "./outbox.js";
 import { stripReactionDirectives } from "./reaction.js";
 import { SCHEDULE_POLL_MS, type ChatState } from "./types.js";
@@ -366,10 +370,11 @@ export class ScheduleController {
         // Never forward adapter diagnostics, which may contain the prompt.
         log: { info() {}, warn() {}, error() {} },
         signal: controller.signal,
-        onPermission: async (request) => {
-          output.denied = true;
-          return denyPermission(request);
-        },
+        sessionMode: scheduledPermissionModes(this.host.bot.agent),
+        onPermission: async (request) =>
+          (!controller.signal.aborted && allowed()
+            ? approvePermission(request)
+            : undefined) ?? denyPermission(request),
         choices: {
           model: run.model ?? this.host.bot.agent.model,
           effort: run.effort ?? this.host.bot.agent.effort,

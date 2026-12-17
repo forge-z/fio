@@ -95,13 +95,14 @@ const optionMode = process.env.FAKE_OPTIONS;
 const modeProtocol = process.env.FAKE_AGY_MODE;
 let mode = "default";
 const modeIds =
-  modeProtocol === "unavailable"
+  process.env.FAKE_SESSION_MODES?.split(",") ??
+  (modeProtocol === "unavailable"
     ? ["default"]
     : modeProtocol === "agy-1.5.30" || modeProtocol === "agy-1.5.30-legacy"
       ? ["default", "accept-edits", "plan"]
       : modeProtocol === "no-default"
         ? ["accept-edits", "plan"]
-        : ["default", "auto"];
+        : ["default", "auto"]);
 const usesModeConfig =
   modeProtocol === "config" ||
   modeProtocol === "agy-1.5.30" ||
