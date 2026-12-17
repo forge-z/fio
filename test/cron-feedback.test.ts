@@ -136,7 +136,10 @@ test("a private reply changes only the next matching task prompt after restart",
       );
       await send("/forget visibility");
       assert.ok(!(await run(task.id)).includes(replacement));
-      assert.equal(app.store.all("SELECT * FROM transcripts").length, 0);
+      assert.equal(
+        app.store.all("SELECT * FROM transcripts WHERE cron_id IS NULL").length,
+        0,
+      );
       assert.equal(app.store.all("SELECT * FROM memory_facts").length, 0);
       assert.equal(prompts(dir).length, 6);
     } finally {

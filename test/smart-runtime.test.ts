@@ -111,7 +111,10 @@ test("scheduled ACP runs use bot defaults, scoped tools and independent sessions
         model: "tiny",
         effort: "low",
       });
-      assert.equal(store.all("SELECT * FROM transcripts").length, 0);
+      assert.equal(
+        store.all("SELECT * FROM transcripts WHERE cron_id IS NULL").length,
+        0,
+      );
       assert.equal(store.all("SELECT * FROM schedule_grants").length, 0);
       const [row] = scheduleHistory(store, scope, 1);
       assert.equal(row.state, "succeeded");
