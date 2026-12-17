@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
-import { startA2a } from "../a2a/server.js";
 import { AcpAgent, AgentExited, type PromptResult } from "../agents/acp.js";
 import { runtimeServers } from "../agents/mcp.js";
 import {
@@ -30,6 +29,8 @@ import { MemoryFiles } from "../memory/files.js";
 import { listProfiles } from "../profiles.js";
 import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
+import { startTeam, TeamTool } from "../team.js";
+import { denyPermission } from "./approvals.js";
 import {
   HANDOFF_CAP,
   HANDOFF_INTRO,
@@ -101,6 +102,77 @@ export class SessionController {
     return { name: "fio-memory", command: process.execPath, args, env: [] };
   }
 
+  private async teamServer(agent: AcpAgent, signal?: AbortSignal) {
+    const { bot, options } = this.host;
+    if (!bot.teams.length || !options.teamPeers) return;
+    const source = import.meta.url.endsWith(".ts");
+    const script = fileURLToPath(
+      new URL(`../team-mcp.${source ? "ts" : "js"}`, import.meta.url),
+    );
+    try {
+      const bridge = await startTeam(
+        new TeamTool(bot, options.teamPeers),
+        source ? ["--import", import.meta.resolve("tsx"), script] : [script],
+      );
+      if (signal?.aborted || this.host.isStopped() || !agent.alive) {
+        bridge.close();
+        return;
+      }
+      void agent.exited.then(() => bridge.close());
+      return bridge;
+    } catch {
+      this.host.log.warn("Team tool unavailable. Check local socket access.");
+    }
+  }
+
+  async teamTask(task: string, path: readonly string[], signal: AbortSignal) {
+    const { bot } = this.host;
+    const agent = await AcpAgent.start({
+      ...this.agentProcess(),
+      log: { info() {}, warn() {}, error() {} },
+      signal,
+      sessionTimeoutMs: 120_000,
+      choices: { model: bot.agent.model, effort: bot.agent.effort },
+      onPermission: async (request) => denyPermission(request),
+    });
+    try {
+      const team = await this.teamServer(agent, signal);
+      const servers = [this.memoryServer(), ...(team ? [team.spec] : [])];
+      const { sessionId } = await agent.newSession(
+        bot.agent.cwd,
+        servers,
+        signal,
+      );
+      signal.throwIfAborted();
+      team?.tool.begin(path);
+      const prompt = [
+        this.header("team", 1) + this.soulBlock(),
+        `Task delegated by teammate ${path.at(-2)}. Return the result to that teammate. Do not include credentials or unrelated private information.`,
+        "",
+        task,
+      ].join("\n");
+      let reply = "";
+      const result = await agent.prompt(
+        sessionId,
+        [{ type: "text", text: prompt }],
+        (update) => {
+          if (
+            update.sessionUpdate === "agent_message_chunk" &&
+            update.content.type === "text" &&
+            (update.content.annotations?.audience?.includes("user") ?? true)
+          )
+            reply += update.content.text;
+        },
+      );
+      signal.throwIfAborted();
+      if (result.stopReason !== "end_turn" || !reply.trim())
+        throw new Error("No completed team reply.");
+      return reply.trim();
+    } finally {
+      await agent.close();
+    }
+  }
+
   async mcpServers(agent: AcpAgent, chat?: ChatState, signal?: AbortSignal) {
     const servers: acp.McpServer[] = [this.memoryServer(chat)];
     if (this.host.options.webSocket)
@@ -115,12 +187,13 @@ export class SessionController {
         ],
         env: [],
       });
-    // A scheduled session gets no interactive file, A2A or scheduling capability.
+    // A scheduled session gets no interactive file or scheduling capability.
     if (chat) {
       chat.files?.close();
       chat.files = undefined;
-      chat.a2a?.close();
-      chat.a2a = undefined;
+      chat.team?.close();
+      chat.team = await this.teamServer(agent, signal);
+      if (chat.team) servers.push(chat.team.spec);
       if (
         this.host.isTelegram() &&
         this.host.channel.telegramFiles &&
@@ -152,33 +225,7 @@ export class SessionController {
           );
         }
       }
-      const a2aPeers = this.host.bot.a2aPeers.filter((name) =>
-        Boolean(this.host.options.a2a?.peers[name]),
-      );
-      if (
-        a2aPeers.length > 0 &&
-        this.host.channel.id !== "none" &&
-        process.platform === "linux" &&
-        !this.host.isStopped()
-      ) {
-        try {
-          const a2a = await startA2a(
-            a2aPeers,
-            this.serverScript("a2a"),
-            this.host.now,
-          );
-          if (this.host.isStopped() || signal?.aborted || !agent.alive)
-            a2a.close();
-          else {
-            chat.a2a = a2a;
-            servers.push(a2a.spec);
-            void agent.exited.then(() => a2a.close());
-          }
-        } catch {
-          this.host.log.warn("A2A peer tool unavailable.");
-        }
-      }
-      // File or A2A setup may have outlived /stop. Never reset a paused proxy then.
+      // File setup may have outlived /stop. Never reset a paused proxy then.
       signal?.throwIfAborted();
       // The stdio child receives no agent environment or channel credentials.
       // Its opaque key only resolves during this session's ordinary turns.
@@ -218,7 +265,6 @@ export class SessionController {
         botName: this.host.bot.name,
         proxy: agent.mcpProxy,
         privateHosts: this.host.options.mcpPrivateHosts,
-        reservedEnv: this.host.bot.reservedTokenEnvs,
         log: (line) => this.host.log.warn(line),
         onUnavailable: (index) => unavailable.push(index + 1),
       },

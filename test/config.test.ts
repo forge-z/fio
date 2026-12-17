@@ -17,6 +17,14 @@ import { withDir } from "./helpers.js";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const options = { env: {}, baseDir: "/srv/fio" };
 
+test("non-map config keeps the invalid-config diagnostic", () => {
+  for (const text of ["", "invalid", "[]"])
+    assert.throws(
+      () => parseConfig(text, options),
+      /Invalid config: the file must be a map/,
+    );
+});
+
 test("omitted and null channels are equivalent and do not affect gateway bots", () => {
   const config = parseConfig(
     `bots:

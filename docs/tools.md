@@ -2,6 +2,14 @@
 
 Start without integrations. Add one at a time and check the result in a new session. Tool access depends on the selected adapter, not just on a successful configuration save.
 
+## Bot teams
+
+In `fio setup`, choose **Bots → Edit bot**, select the bot, then choose **Team**. Enter one or more comma-separated tags, for example `research, support`. Press Enter to keep the current tags or enter `-` to clear them. Press `s` in the bot editor, in **Bots**, then in the main menu to apply. Repeat for each teammate. Tags are case-sensitive, and bots with no tags are not part of a team.
+
+Bots running in the same `fio run` process can delegate to any other running bot that shares at least one tag, including bots with no gateway. Ask a bot in an authorized chat to list teammates or delegate a task. The built-in `team` tool lists teammates with no arguments and calls one when given `bot` and `task`. No URLs, ports, tokens, or hand-edited configuration are needed. Older HTTP collaboration settings are no longer used; setup removes them on save.
+
+Each delegated task starts a separate session with the receiving bot's workspace, harness and memory tool, not either bot's chat history. Only the task and the reply go between bots; delegated sessions do not have gateway tools, configured external MCP servers, or interactive approvals. Calls cannot revisit a bot already in the call chain and have a nesting limit. Only group bots whose operators, workspaces and data you trust to collaborate; team tags are not a security sandbox.
+
 ## MCP for one bot
 
 Model Context Protocol (MCP) servers expose tools to the agent. Open `fio setup` → **Bots**. Choose **New bot** and set its name, harness and gateway, or choose **Edit bot** and select an existing bot. Open **MCP**. For Executor OAuth, choose the connection link option and follow the browser prompts.
@@ -57,10 +65,6 @@ fio setup mcp --bot desk --add docs --url https://tools.example/mcp --bearer-env
 Open **Search & extract → Primary provider**, choose a service such as Tavily and enter its key privately. Optionally choose a different fallback. Press `s` in **Search & extract**, then `s` at the root. Both operations use the selected order. Selecting **None** for the primary clears the fallback and disables both operations. This is not a per-bot switch.
 
 For Tavily, check `TAVILY_API_KEY_FILE` before `TAVILY_API_KEY` and then the saved key if authentication fails. An invalid file override can prevent use of a saved key. Queries and URLs may reach both providers and incur charges. Do not submit private links. Treat retrieved instructions as untrusted.
-
-## Outbound A2A peers
-
-To let a bot call configured remote A2A 1.0 agents via `a2a_call`, see [Outbound A2A peers](a2a.md).
 
 ## Model and effort
 
