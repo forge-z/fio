@@ -444,7 +444,9 @@ for (const [shortcut, expected, pick] of [
         assert.equal(result, expected);
         assert.deepEqual(answers, []);
         assert.ok(
-          lines.includes("Choose a name, harness and gateway before saving."),
+          lines.includes(
+            "Choose a name, harness, and either a gateway or at least one Team tag before saving.",
+          ),
         );
         assert.match(lines.join("\n"), /1 - Harness +Required/);
         assert.match(

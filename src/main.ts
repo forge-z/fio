@@ -228,11 +228,16 @@ async function runPrepared(
       }
     }
   }
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
   let restarting: Promise<void> | undefined;
   let switching: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   function shutdown(code: number) {
     stopping ??= (async () => {
+      if (keepAlive) {
+        clearInterval(keepAlive);
+        keepAlive = undefined;
+      }
       control?.close();
       await restarting?.catch(() => undefined);
       await switching?.catch(() => undefined);
@@ -474,11 +479,26 @@ async function runPrepared(
     active.web?.close();
     active = candidate;
     if (!runnable.length) waitForSetup();
-    else updateControlRef();
+    else updateKeepAlive();
   }
-  function updateControlRef() {
-    if (relays.some((relay) => !relay.botConfig.channel)) control?.ref();
-    else control?.unref();
+  function updateKeepAlive() {
+    const need =
+      !stopping &&
+      (!relays.length || relays.some((relay) => !relay.botConfig.channel));
+    if (control) {
+      if (need) control.ref();
+      else control.unref();
+      if (keepAlive) {
+        clearInterval(keepAlive);
+        keepAlive = undefined;
+      }
+      return;
+    }
+    if (need && !keepAlive) keepAlive = setInterval(() => {}, 60 * 60_000);
+    else if (!need && keepAlive) {
+      clearInterval(keepAlive);
+      keepAlive = undefined;
+    }
   }
   function waitForSetup() {
     if (control) {
@@ -494,12 +514,13 @@ async function runPrepared(
         applyRestart,
         applyTargetedSwitch,
       );
-      updateControlRef();
+      updateKeepAlive();
       publishReadiness();
     } catch {
       stamp().warn(
         "Setup restart unavailable. Check data directory permissions, path length and other running instances.",
       );
+      updateKeepAlive();
     }
   }
   process.once("SIGINT", () => void shutdown(0));

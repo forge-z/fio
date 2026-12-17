@@ -29,7 +29,7 @@ test("team tags must be a list of strings", () => {
   );
 });
 
-test("team tool discovers matching running bots and delegates in their own sessions without loops", async () =>
+test("team tool delegates asynchronously, persists SQLite state, delivers results back, and blocks loops", async () =>
   withDir("fio-team-test-", async (dir) => {
     const store = new Store(":memory:");
     const channel = new FakeChannel();
@@ -79,12 +79,27 @@ test("team tool discovers matching running bots and delegates in their own sessi
           },
         ),
       );
-      const response = await channel.waitFor(/Available teammates:/);
-      assert.match(response.text, /Available teammates: beta, gamma/);
-      assert.match(response.text, /No available teammate by that name/);
-      assert.match(response.text, /reply 1 to: support task/);
-      assert.match(response.text, /Team call would create a loop/);
-      await alpha.idle();
+      const ack = await channel.waitFor(/Available teammates:/);
+      assert.match(ack.text, /Available teammates: beta, gamma/);
+      assert.match(ack.text, /No available teammate by that name/);
+      assert.match(ack.text, /Delegated task #\d+ to gamma \(open\)/);
+      assert.match(ack.text, /Delegated task #\d+ to beta \(open\)/);
+
+      const gammaReply = await channel.waitFor(/Teammate gamma \(task #\d+\):/);
+      assert.match(gammaReply.text, /reply 1 to: support task/);
+      const betaReply = await channel.waitFor(/Teammate beta \(task #\d+\):/);
+      assert.match(betaReply.text, /Team call would create a loop/);
+
+      await Promise.all([alpha, beta, gamma].map((item) => item.idle()));
+      const tasks = store.listTeamTasks("alpha", "42");
+      assert.equal(tasks.length, 2);
+      assert.deepEqual(
+        tasks.map((row) => [row.target_bot, row.state]),
+        [
+          ["gamma", "done"],
+          ["beta", "done"],
+        ],
+      );
       assert.equal(prompts(join(dir, "alpha")).length, 2);
       assert.equal(prompts(join(dir, "other")).length, 0);
       assert.equal(prompts(join(dir, "disabled")).length, 0);
@@ -108,7 +123,10 @@ test("team tool discovers matching running bots and delegates in their own sessi
           { outcome: "cancelled" },
         );
         const [prompt] = prompts(bot.agent.cwd);
-        assert.match(promptText(prompt), /Task delegated by teammate alpha/);
+        assert.match(
+          promptText(prompt),
+          /Task #\d+ delegated by teammate alpha/,
+        );
         assert.doesNotMatch(promptText(prompt), /private alpha history/);
         assert.equal(
           store.db
@@ -123,9 +141,188 @@ test("team tool discovers matching running bots and delegates in their own sessi
     }
   }));
 
+test("async delegation does not block the caller and supports status and cancellation", async () =>
+  withDir("fio-team-cancel-", async (dir) => {
+    const store = new Store(":memory:");
+    const channel = new FakeChannel();
+    const relays: Relay[] = [];
+    const alphaDir = join(dir, "alpha");
+    const slowDir = join(dir, "slow");
+    mkdirSync(alphaDir);
+    mkdirSync(slowDir);
+    const alpha = new Relay({
+      bot: fakeBot(alphaDir, { name: "alpha", teams: ["ops"] }),
+      store,
+      channel,
+      teamPeers: () => relays,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    const slow = new Relay({
+      bot: fakeBot(
+        slowDir,
+        { name: "slow", teams: ["ops"], channel: undefined },
+        { FAKE_DELAY_MS: "5000" },
+      ),
+      store,
+      channel: new HeadlessChannel(),
+      teamPeers: () => relays,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    relays.push(alpha, slow);
+    try {
+      await Promise.all([alpha.start(), slow.start()]);
+      const startedAt = Date.now();
+      await channel.push(request({ bot: "slow", task: "long running job" }));
+      const ack = await channel.waitFor(/Delegated task #1 to slow \(open\)/);
+      assert.ok(
+        Date.now() - startedAt < 4000,
+        "delegation returned without waiting for slow teammate",
+      );
+      assert.match(ack.text, /Delegated task #1 to slow \(open\)/);
+      assert.equal(store.getTeamTask(1)?.state, "open");
+
+      await channel.push(
+        request(
+          { action: "status", task_id: 1 },
+          { action: "cancel", task_id: 1 },
+          { action: "status", task_id: 1 },
+        ),
+      );
+      const cancelled = await channel.waitFor(/Cancelled task #1 for slow/);
+      assert.match(cancelled.text, /Task #1 \(slow\): open\./);
+      assert.match(cancelled.text, /Task #1 \(slow\): cancelled\./);
+      await Promise.all([alpha.idle(), slow.idle()]);
+      assert.equal(store.getTeamTask(1)?.state, "cancelled");
+      assert.equal(
+        channel.sent.some((m) => m.text.includes("Teammate slow (task #1)")),
+        false,
+      );
+    } finally {
+      await Promise.all(relays.map((item) => item.stop()));
+      store.close();
+    }
+  }));
+
+test("/stop cancels open async team tasks for the conversation", async () =>
+  withDir("fio-team-stop-", async (dir) => {
+    const store = new Store(":memory:");
+    const channel = new FakeChannel();
+    const relays: Relay[] = [];
+    const alphaDir = join(dir, "alpha");
+    const slowDir = join(dir, "slow");
+    mkdirSync(alphaDir);
+    mkdirSync(slowDir);
+    const alpha = new Relay({
+      bot: fakeBot(alphaDir, { name: "alpha", teams: ["ops"] }),
+      store,
+      channel,
+      teamPeers: () => relays,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    const slow = new Relay({
+      bot: fakeBot(
+        slowDir,
+        { name: "slow", teams: ["ops"], channel: undefined },
+        { FAKE_DELAY_MS: "5000" },
+      ),
+      store,
+      channel: new HeadlessChannel(),
+      teamPeers: () => relays,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    relays.push(alpha, slow);
+    try {
+      await Promise.all([alpha.start(), slow.start()]);
+      await channel.push(request({ bot: "slow", task: "long job" }));
+      await channel.waitFor(/Delegated task #1 to slow \(open\)/);
+      await alpha.idle();
+      assert.equal(store.getTeamTask(1)?.state, "open");
+      await channel.push("/stop");
+      const stopped = await channel.waitFor(/^Stopped\.$/);
+      assert.equal(stopped.text, "Stopped.");
+      await Promise.all([alpha.idle(), slow.idle()]);
+      assert.equal(store.getTeamTask(1)?.state, "cancelled");
+    } finally {
+      await Promise.all(relays.map((item) => item.stop()));
+      store.close();
+    }
+  }));
+
+test("failed async team task records failed state and notifies requesting conversation", async () =>
+  withDir("fio-team-fail-", async (dir) => {
+    const store = new Store(":memory:");
+    const channel = new FakeChannel();
+    const relays: Relay[] = [];
+    const alphaDir = join(dir, "alpha");
+    const brokenDir = join(dir, "broken");
+    mkdirSync(alphaDir);
+    mkdirSync(brokenDir);
+    const alpha = new Relay({
+      bot: fakeBot(alphaDir, { name: "alpha", teams: ["ops"] }),
+      store,
+      channel,
+      teamPeers: () => relays,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    const broken = new Relay({
+      bot: fakeBot(
+        brokenDir,
+        { name: "broken", teams: ["ops"], channel: undefined },
+        { FAKE_ERROR: "1" },
+      ),
+      store,
+      channel: new HeadlessChannel(),
+      teamPeers: () => relays,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    relays.push(alpha, broken);
+    try {
+      await Promise.all([alpha.start(), broken.start()]);
+      await channel.push(request({ bot: "broken", task: "crash please" }));
+      await channel.waitFor(/Delegated task #1 to broken \(open\)/);
+      const notice = await channel.waitFor(/Teammate broken failed task #1\./);
+      assert.equal(notice.text, "Teammate broken failed task #1.");
+      await Promise.all([alpha.idle(), broken.idle()]);
+      const row = store.getTeamTask(1);
+      assert.equal(row?.state, "failed");
+      assert.ok(row?.error);
+    } finally {
+      await Promise.all(relays.map((item) => item.stop()));
+      store.close();
+    }
+  }));
+
+test("open team tasks are marked failed on store restart", () =>
+  withDir("fio-team-restart-", async (dir) => {
+    const dbFile = join(dir, "fio.sqlite");
+    const first = new Store(dbFile);
+    const created = first.createTeamTask({
+      originBot: "alpha",
+      requesterBot: "alpha",
+      chatId: "1",
+      channel: "console",
+      targetBot: "beta",
+      task: "unfinished",
+      path: ["alpha", "beta"],
+      now: 1000,
+    });
+    assert.equal(created.state, "open");
+    first.close();
+
+    const reopened = new Store(dbFile);
+    try {
+      const row = reopened.getTeamTask(created.id);
+      assert.equal(row?.state, "failed");
+      assert.equal(row?.error, "interrupted by restart");
+    } finally {
+      reopened.close();
+    }
+  }));
+
 test("teamTask separates text emitted before and after a tool call", async () =>
   withDir("fio-team-gap-", async (dir) => {
     const store = new Store(":memory:");
+    const delivered: string[] = [];
     const bot = fakeBot(
       dir,
       { name: "worker", teams: ["ops"], channel: undefined },
@@ -137,20 +334,48 @@ test("teamTask separates text emitted before and after a tool call", async () =>
         ]),
       },
     );
+    const leadPeer = {
+      botConfig: fakeBot(dir, { name: "lead", teams: ["ops"] }),
+      startTeamTask: () => false,
+      cancelTeamTask: () => {},
+      deliverTeamResult: (_origin: unknown, text: string) => {
+        delivered.push(text);
+      },
+    };
     const relay = new Relay({
       bot,
       store,
       channel: new HeadlessChannel(),
+      teamPeers: () => [leadPeer, relay],
       log: { info() {}, warn() {}, error() {} },
     });
     try {
       await relay.start();
-      const reply = await relay.runTeamTask(
-        "check status",
-        ["lead", "worker"],
-        new AbortController().signal,
+      const row = store.createTeamTask({
+        originBot: "lead",
+        requesterBot: "lead",
+        chatId: "1",
+        channel: "console",
+        targetBot: "worker",
+        task: "check status",
+        path: ["lead", "worker"],
+        now: Date.now(),
+      });
+      assert.equal(
+        relay.startTeamTask({
+          id: row.id,
+          task: row.task,
+          path: ["lead", "worker"],
+          origin: { bot: "lead", chatId: "1", channel: "console" },
+        }),
+        true,
       );
-      assert.equal(reply, "Checking...\n\nDone.");
+      await relay.idle();
+      assert.equal(store.getTeamTask(row.id)?.state, "done");
+      assert.equal(store.getTeamTask(row.id)?.result, "Checking...\n\nDone.");
+      assert.deepEqual(delivered, [
+        `Teammate worker (task #${row.id}):\n\nChecking...\n\nDone.`,
+      ]);
     } finally {
       await relay.stop();
       store.close();
@@ -158,13 +383,20 @@ test("teamTask separates text emitted before and after a tool call", async () =>
   }));
 
 test("startTeam removes its temporary directory on close", async () => {
-  const bot = fakeBot(process.cwd(), { name: "alpha", teams: ["ops"] });
-  const bridge = await startTeam(new TeamTool(bot, () => []), ["noop.js"]);
-  const endpoint = bridge.spec.args.at(-1)!;
-  const socketDir =
-    process.platform === "win32" ? undefined : dirname(endpoint);
-  if (socketDir) assert.equal(existsSync(socketDir), true);
-  bridge.close();
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  if (socketDir) assert.equal(existsSync(socketDir), false);
+  const store = new Store(":memory:");
+  try {
+    const bot = fakeBot(process.cwd(), { name: "alpha", teams: ["ops"] });
+    const bridge = await startTeam(new TeamTool(bot, store, () => []), [
+      "noop.js",
+    ]);
+    const endpoint = bridge.spec.args.at(-1)!;
+    const socketDir =
+      process.platform === "win32" ? undefined : dirname(endpoint);
+    if (socketDir) assert.equal(existsSync(socketDir), true);
+    bridge.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    if (socketDir) assert.equal(existsSync(socketDir), false);
+  } finally {
+    store.close();
+  }
 });

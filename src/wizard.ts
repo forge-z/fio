@@ -211,6 +211,7 @@ async function gateway(
   pending: Map<string, string>,
   dir: string,
   guard: (type: string) => string | undefined,
+  creating: boolean,
 ) {
   const current = bot.get("channel");
   const currentType = isMap(current) ? current.get("type") : undefined;
@@ -219,8 +220,12 @@ async function gateway(
       ? "1"
       : currentType === "whatsapp_agent"
         ? "2"
-        : undefined;
-  console.log("\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform");
+        : currentType === undefined && !creating
+          ? "3"
+          : undefined;
+  console.log(
+    "\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform\n3 - None (headless; requires Team tags)",
+  );
   const pick = (
     await io.ask(fallback ? "Gateway (Enter keeps current)" : "Gateway")
   )
@@ -228,7 +233,13 @@ async function gateway(
     .toLowerCase();
   if (!pick || sectionAction(pick) === "back") return;
   const type =
-    pick === "1" ? "telegram" : pick === "2" ? "whatsapp_agent" : undefined;
+    pick === "1"
+      ? "telegram"
+      : pick === "2"
+        ? "whatsapp_agent"
+        : pick === "3" || pick === "none"
+          ? "none"
+          : undefined;
   if (!type) {
     console.log("Invalid choice.");
     return;
@@ -237,6 +248,21 @@ async function gateway(
   const refusal = guard(type);
   if (refusal) {
     console.log(refusal);
+    return;
+  }
+  if (type === "none") {
+    if (isMap(current)) {
+      const oldEnv = current.get("token_env");
+      if (typeof oldEnv === "string") pending.delete(oldEnv);
+    }
+    bot.delete("channel");
+    const teams = bot.get("teams");
+    const hasTeams = isSeq(teams) && teams.items.length > 0;
+    console.log(
+      hasTeams
+        ? "Gateway set to None (headless)."
+        : "Gateway set to None (headless). Add at least one Team tag before saving.",
+    );
     return;
   }
   const same = isMap(current) && current.get("type") === type;
@@ -396,11 +422,10 @@ export async function editBot(
         "Telegram · " + (users.length ? users.join(", ") : "no users allowed")
       );
     }
-    return typeof type === "string"
-      ? (GATEWAY_LABELS[type] ?? type)
-      : creating
-        ? "Required"
-        : "None";
+    if (typeof type === "string") return GATEWAY_LABELS[type] ?? type;
+    const teams = bot.get("teams");
+    const hasTeams = isSeq(teams) && teams.items.length > 0;
+    return creating && !hasTeams ? "Required (or Team)" : "None";
   }
   async function askName() {
     for (;;) {
@@ -445,7 +470,15 @@ export async function editBot(
       try {
         const config = preview();
         const agent = config.bots[index];
-        const issues = config.errors[index];
+        const issues = config.errors[index].filter(
+          (issue) =>
+            !(
+              creating &&
+              issue.includes(
+                "must configure a gateway channel or at least one team tag",
+              )
+            ),
+        );
         if (!agent?.agent.command || issues.length) {
           console.log(
             "Model and thinking stay at agent defaults until the bot settings are valid:\n" +
@@ -509,6 +542,8 @@ export async function editBot(
     } catch {
       if (waToken)
         return `${saved.name} already has WhatsApp history, so its token cannot be replaced and this bot keeps its gateway. Create a new bot for a different WhatsApp agent.`;
+      if (type === "none")
+        return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Removing its gateway would strand that history, so this bot keeps its gateway. Create a new bot without a gateway instead.`;
       return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Changing its gateway would mix that history, so this bot keeps its gateway. Create a new bot for ${GATEWAY_LABELS[type]} instead.`;
     }
   }
@@ -550,7 +585,15 @@ ${SECTION_END}`);
       if (result === "changed") draft.explicitChoices = false;
       if (result) await chooseOptions();
     } else if (key === gatewayKey)
-      await gateway(io, doc, bot, pending, status.dataDir, gatewayGuard);
+      await gateway(
+        io,
+        doc,
+        bot,
+        pending,
+        status.dataDir,
+        gatewayGuard,
+        creating,
+      );
     else if (key === mcpKey)
       await mcpMenu(
         io,
@@ -565,19 +608,29 @@ ${SECTION_END}`);
           "Team tags, comma-separated (e.g. research, support; - clears; Enter keeps current)",
         )
       ).trim();
-      if (value === "-") bot.delete("teams");
-      else if (value) {
+      if (value === "-") {
+        bot.delete("teams");
+        if (!bot.getIn(["channel", "type"]))
+          console.log(
+            "Team tags cleared. Choose a gateway or add a Team tag before saving.",
+          );
+      } else if (value) {
         const next = teamTags(value.split(","));
         if (next.length) bot.set("teams", doc.createNode(next));
         else bot.delete("teams");
       }
     } else if (action === "save") {
+      const hasChannel = !!bot.getIn(["channel", "type"]);
+      const rawTeams = bot.get("teams");
+      const hasTeams = isSeq(rawTeams) && rawTeams.items.length > 0;
       if (
         !name() ||
         !bot.getIn(["agent", "command"]) ||
-        (creating && !bot.getIn(["channel", "type"]))
+        (!hasChannel && !hasTeams)
       ) {
-        console.log("Choose a name, harness and gateway before saving.");
+        console.log(
+          "Choose a name, harness, and either a gateway or at least one Team tag before saving.",
+        );
         continue;
       }
       const config = preview();

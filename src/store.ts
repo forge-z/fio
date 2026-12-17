@@ -165,6 +165,29 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS turns_window ON turns (bot, started_at);
 CREATE INDEX IF NOT EXISTS turns_latest ON turns (bot, chat_id, session_id, id)
   WHERE kind='turn';
+CREATE TABLE IF NOT EXISTS team_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot TEXT NOT NULL,
+  requester_bot TEXT NOT NULL,
+  requester_chat_id TEXT NOT NULL,
+  requester_thread_id INTEGER,
+  requester_channel TEXT NOT NULL,
+  requester_senders TEXT,
+  target_bot TEXT NOT NULL,
+  task TEXT NOT NULL,
+  path TEXT NOT NULL,
+  parent_task_id INTEGER,
+  state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','done','failed','cancelled')),
+  result TEXT,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  completed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS team_tasks_origin ON team_tasks (bot, requester_chat_id, state, id);
+CREATE INDEX IF NOT EXISTS team_tasks_target ON team_tasks (target_bot, state, id);
+CREATE INDEX IF NOT EXISTS team_tasks_parent ON team_tasks (parent_task_id) WHERE parent_task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS team_tasks_retention ON team_tasks (bot, updated_at) WHERE state <> 'open';
 `;
 
 // Nullable additions only. Rows written before the upgrade retain a NULL source.
@@ -182,6 +205,28 @@ export function turnColumns(db: DatabaseSync) {
       .all()
       .map((row) => row.name),
   );
+}
+
+export type TeamTaskState = "open" | "done" | "failed" | "cancelled";
+
+export interface TeamTaskRow {
+  id: number;
+  bot: string;
+  requester_bot: string;
+  requester_chat_id: string;
+  requester_thread_id: number | null;
+  requester_channel: ChannelId;
+  requester_senders: string | null;
+  target_bot: string;
+  task: string;
+  path: string;
+  parent_task_id: number | null;
+  state: TeamTaskState;
+  result: string | null;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
 }
 
 export interface SessionRow {
@@ -328,6 +373,13 @@ export class Store {
     );
     // An approval cannot outlive the agent process that asked for it.
     this.run("UPDATE approvals SET state='expired' WHERE state='pending'");
+    // An in-flight async team delegation cannot survive a process restart.
+    const restartAt = Date.now();
+    this.run(
+      "UPDATE team_tasks SET state='failed', error='interrupted by restart', updated_at=?, completed_at=? WHERE state='open'",
+      restartAt,
+      restartAt,
+    );
     // Sessions and chat choices belong to one harness profile ('' = legacy).
     if (
       !this.get(
@@ -463,6 +515,11 @@ export class Store {
       );
       this.run(
         "DELETE FROM agent_runs WHERE bot=? AND updated_at<? AND state NOT IN ('queued','running')",
+        bot,
+        history,
+      );
+      this.run(
+        "DELETE FROM team_tasks WHERE bot=? AND updated_at<? AND state <> 'open'",
         bot,
         history,
       );
@@ -789,5 +846,123 @@ export class Store {
       now,
       id,
     );
+  }
+
+  createTeamTask(input: {
+    originBot: string;
+    requesterBot: string;
+    chatId: string;
+    threadId?: number;
+    channel: ChannelId;
+    senders?: readonly string[];
+    targetBot: string;
+    task: string;
+    path: readonly string[];
+    parentTaskId?: number;
+    now: number;
+  }) {
+    const id = Number(
+      this.run(
+        `INSERT INTO team_tasks (
+          bot, requester_bot, requester_chat_id, requester_thread_id,
+          requester_channel, requester_senders, target_bot, task, path,
+          parent_task_id, state, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+        input.originBot,
+        input.requesterBot,
+        input.chatId,
+        input.threadId ?? null,
+        input.channel,
+        input.senders?.length ? JSON.stringify(input.senders) : null,
+        input.targetBot,
+        input.task,
+        JSON.stringify(input.path),
+        input.parentTaskId ?? null,
+        input.now,
+        input.now,
+      ).lastInsertRowid,
+    );
+    return this.getTeamTask(id)!;
+  }
+
+  getTeamTask(id: number) {
+    return this.get<TeamTaskRow>("SELECT * FROM team_tasks WHERE id=?", id);
+  }
+
+  listTeamTasks(
+    originBot: string,
+    chatId: string,
+    threadId?: number,
+    state?: TeamTaskState,
+  ) {
+    const clauses = ["bot=?", "requester_chat_id=?"];
+    const params: SQLInputValue[] = [originBot, chatId];
+    if (threadId === undefined) clauses.push("requester_thread_id IS NULL");
+    else {
+      clauses.push("requester_thread_id=?");
+      params.push(threadId);
+    }
+    if (state) {
+      clauses.push("state=?");
+      params.push(state);
+    }
+    return this.all<TeamTaskRow>(
+      `SELECT * FROM team_tasks WHERE ${clauses.join(" AND ")} ORDER BY id ASC`,
+      ...params,
+    );
+  }
+
+  openChildTeamTasks(parentTaskId: number) {
+    return this.all<TeamTaskRow>(
+      "SELECT * FROM team_tasks WHERE parent_task_id=? AND state='open' ORDER BY id ASC",
+      parentTaskId,
+    );
+  }
+
+  completeTeamTask(
+    id: number,
+    state: "done" | "failed",
+    outcome: { result?: string; error?: string },
+    now: number,
+  ) {
+    return (
+      Number(
+        this.run(
+          "UPDATE team_tasks SET state=?, result=?, error=?, updated_at=?, completed_at=? WHERE id=? AND state='open'",
+          state,
+          outcome.result ?? null,
+          outcome.error ?? null,
+          now,
+          now,
+          id,
+        ).changes,
+      ) > 0
+    );
+  }
+
+  cancelTeamTask(id: number, now: number) {
+    return (
+      Number(
+        this.run(
+          "UPDATE team_tasks SET state='cancelled', updated_at=?, completed_at=? WHERE id=? AND state='open'",
+          now,
+          now,
+          id,
+        ).changes,
+      ) > 0
+    );
+  }
+
+  cancelOpenTeamTasksForChat(
+    originBot: string,
+    chatId: string,
+    threadId: number | undefined,
+    now: number,
+  ) {
+    return transaction(this.db, () => {
+      const open = this.listTeamTasks(originBot, chatId, threadId, "open");
+      for (const row of open) this.cancelTeamTask(row.id, now);
+      return open;
+    });
   }
 }

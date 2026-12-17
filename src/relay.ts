@@ -57,6 +57,12 @@ import {
 import { SwitchBusy, type HarnessSwitchRequest } from "./restart.js";
 import { digest } from "./schedule/schedules.js";
 import { transaction, type Store } from "./store.js";
+import {
+  cancelTeamTaskTree,
+  MAX_TEAM_TEXT,
+  type TeamOrigin,
+  type TeamTaskRequest,
+} from "./team.js";
 import { telemetryHours, telemetryReport, turnMetrics } from "./telemetry.js";
 
 export { HANDOFF_PROMPT, HELP_TEXT, flushOutbox, type RelayOptions };
@@ -90,7 +96,10 @@ export class Relay {
   private cleanupTimer?: ReturnType<typeof setInterval>;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private oauthRefresh?: { stop(): void };
-  private teamTask?: Promise<string>;
+  private readonly teamTasks = new Map<
+    number,
+    { controller: AbortController; promise: Promise<void> }
+  >();
   private stopped = false;
   private scheduledTasks = 0;
   private busyTasks = 0;
@@ -224,29 +233,109 @@ export class Relay {
     return this.bot;
   }
 
-  async runTeamTask(
-    task: string,
-    path: readonly string[],
-    caller: AbortSignal,
+  startTeamTask(request: TeamTaskRequest): boolean {
+    if (this.stopped || this.harnessControl.isSwitching || !this.bot.enabled)
+      return false;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, this.shutdown.signal]);
+    const promise = this.runTeamTaskAsync(request, controller, signal).finally(
+      () => {
+        this.teamTasks.delete(request.id);
+      },
+    );
+    this.teamTasks.set(request.id, { controller, promise });
+    return true;
+  }
+
+  cancelTeamTask(id: number) {
+    this.teamTasks.get(id)?.controller.abort();
+  }
+
+  deliverTeamResult(origin: TeamOrigin, text: string) {
+    this.store.enqueue(
+      this.bot.name,
+      origin.chatId,
+      text,
+      undefined,
+      this.now(),
+      undefined,
+      this.isTelegram && origin.chatId.startsWith("-") && origin.senders?.length
+        ? [...origin.senders]
+        : undefined,
+      origin.channel,
+      origin.threadId,
+      this.isWhatsApp ? "markdown" : undefined,
+    );
+    if (!this.stopped) void this.flush();
+  }
+
+  private deliverToOrigin(origin: TeamOrigin, text: string) {
+    const target =
+      origin.bot === this.bot.name
+        ? this
+        : this.options
+            .teamPeers?.()
+            .find(({ botConfig }) => botConfig.name === origin.bot);
+    if (target) {
+      target.deliverTeamResult(origin, text);
+      return;
+    }
+    this.store.enqueue(
+      origin.bot,
+      origin.chatId,
+      text,
+      undefined,
+      this.now(),
+      undefined,
+      origin.senders?.length ? [...origin.senders] : undefined,
+      origin.channel,
+      origin.threadId,
+    );
+  }
+
+  private async runTeamTaskAsync(
+    request: TeamTaskRequest,
+    controller: AbortController,
+    signal: AbortSignal,
   ) {
-    if (
-      this.stopped ||
-      this.teamTask ||
-      this.harnessControl.isSwitching ||
-      !this.bot.enabled
-    )
-      throw new Error("Teammate is unavailable.");
-    const signal = AbortSignal.any([
-      caller,
-      this.shutdown.signal,
-      AbortSignal.timeout(120_000),
-    ]);
-    const pending = this.sessions.teamTask(task, path, signal);
-    this.teamTask = pending;
     try {
-      return await pending;
-    } finally {
-      this.teamTask = undefined;
+      const reply = (await this.sessions.teamTask(request, signal)).slice(
+        0,
+        MAX_TEAM_TEXT,
+      );
+      if (controller.signal.aborted || this.shutdown.signal.aborted) return;
+      if (
+        !this.store.completeTeamTask(
+          request.id,
+          "done",
+          { result: reply },
+          this.now(),
+        )
+      )
+        return;
+      this.deliverToOrigin(
+        request.origin,
+        `Teammate ${this.bot.name} (task #${request.id}):\n\n${reply}`,
+      );
+    } catch (error) {
+      if (controller.signal.aborted || this.shutdown.signal.aborted) return;
+      const detail =
+        error instanceof Error && error.message
+          ? error.message
+          : "Teammate could not complete the task.";
+      if (
+        !this.store.completeTeamTask(
+          request.id,
+          "failed",
+          { error: detail },
+          this.now(),
+        )
+      )
+        return;
+      this.deliverToOrigin(
+        request.origin,
+        `Teammate ${this.bot.name} failed task #${request.id}.`,
+      );
     }
   }
 
@@ -402,7 +491,10 @@ export class Relay {
       chat.approval?.answer({ outcome: "cancelled" });
     }
     await this.closeAgents();
-    await this.teamTask?.catch(() => undefined);
+    for (const task of this.teamTasks.values()) task.controller.abort();
+    await Promise.allSettled(
+      [...this.teamTasks.values()].map((task) => task.promise),
+    );
     await Promise.allSettled([...this.closingAgents]);
     await this.schedules.worker;
     await Promise.all([...this.chats.values()].map((chat) => chat.chain));
@@ -414,7 +506,7 @@ export class Relay {
   isSwitchBusy(ownBusyTasks = 0) {
     return (
       this.busyTasks > ownBusyTasks ||
-      !!this.teamTask ||
+      this.teamTasks.size > 0 ||
       this.harnessControl.isSwitching ||
       this.schedules.hasRunningTask ||
       this.schedules.hasWorker ||
@@ -502,7 +594,7 @@ export class Relay {
   get isIdle() {
     return (
       this.scheduledTasks === 0 &&
-      !this.teamTask &&
+      !this.teamTasks.size &&
       !this.schedules.hasWorker &&
       !this.flushing &&
       [...this.chats.values()].every(
@@ -516,7 +608,9 @@ export class Relay {
     for (;;) {
       const chains = [...this.chats.values()].map((chat) => chat.chain);
       await Promise.all(chains);
-      await this.teamTask?.catch(() => undefined);
+      await Promise.allSettled(
+        [...this.teamTasks.values()].map((task) => task.promise),
+      );
       await this.schedules.worker;
       await this.flushing;
       const replies = [...this.statusReplies];
@@ -528,7 +622,7 @@ export class Relay {
         settled &&
         !replies.length &&
         !this.statusReplies.size &&
-        !this.teamTask &&
+        !this.teamTasks.size &&
         chains.length === this.chats.size &&
         !this.schedules.hasWorker &&
         !this.flushing
@@ -566,7 +660,7 @@ export class Relay {
   liveAgents() {
     return (
       Number(this.schedules.hasRunningTask) +
-      Number(!!this.teamTask) +
+      this.teamTasks.size +
       [...this.chats.values()].filter((chat) => chat.agent?.alive).length
     );
   }
@@ -1229,6 +1323,12 @@ export class Relay {
         return;
       }
       case "stop": {
+        const openTeamTasks = this.store.listTeamTasks(
+          this.bot.name,
+          chat.chatId,
+          chat.threadId,
+          "open",
+        );
         const busy = !!(
           chat.turn ||
           chat.setup ||
@@ -1236,7 +1336,8 @@ export class Relay {
           chat.pendingSelections.size ||
           chat.draining ||
           chat.queue.length ||
-          chat.approval
+          chat.approval ||
+          openTeamTasks.length
         );
         chat.cancelled = true;
         chat.pendingSelections.clear();
@@ -1244,6 +1345,11 @@ export class Relay {
         chat.forceRotate = false;
         chat.files?.tool.end();
         chat.team?.tool.end();
+        if (openTeamTasks.length) {
+          const peers = this.options.teamPeers?.() ?? [];
+          for (const row of openTeamTasks)
+            cancelTeamTaskTree(this.store, peers, row.id, this.now());
+        }
         chat.queue.length = 0;
         chat.stopTyping?.();
         this.approvals.cancelApproval(chat);
@@ -1499,7 +1605,13 @@ export class Relay {
                 this.allowedWhatsAppOwner(message.senderId))),
         )
       )
-        chat.team?.tool.begin([this.bot.name]);
+        chat.team?.tool.begin([this.bot.name], {
+          bot: this.bot.name,
+          chatId: chat.chatId,
+          threadId: chat.threadId,
+          channel: chat.channel,
+          senders: chat.batchSenders,
+        });
       result = await agent.prompt(sessionId, prompt, (update) => {
         if (
           this.stopped ||

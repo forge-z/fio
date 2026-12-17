@@ -25,13 +25,15 @@ test("non-map config keeps the invalid-config diagnostic", () => {
     );
 });
 
-test("omitted and null channels are equivalent and do not affect gateway bots", () => {
+test("omitted and null channels are equivalent for team bots and do not affect gateway bots", () => {
   const config = parseConfig(
     `bots:
   - name: omitted
+    teams: [ops]
     agent: {command: node}
   - name: null-channel
     channel: null
+    teams: [ops]
     agent: {command: node}
   - name: wired
     channel: {type: telegram}
@@ -47,6 +49,19 @@ test("omitted and null channels are equivalent and do not affect gateway bots", 
       { type: "telegram", tokenEnv: "TELEGRAM_BOT_TOKEN", allowedUserIds: [] },
     ],
   );
+});
+
+test("bots without a gateway channel require at least one team tag", () => {
+  for (const yaml of [
+    "bots: [{name: orphan, agent: {command: node}}]",
+    "bots: [{name: orphan, channel: null, agent: {command: node}}]",
+    "bots: [{name: orphan, channel: null, teams: [], agent: {command: node}}]",
+  ]) {
+    assert.throws(
+      () => parseConfig(yaml, options),
+      /must configure a gateway channel or at least one team tag/,
+    );
+  }
 });
 
 test("a supplied channel must have a supported type", () => {

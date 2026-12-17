@@ -71,7 +71,7 @@ After setup, check `/status` again. Changing an environment variable requires re
 
 Outside Docker, the CLI selects `--config`, then `FIO_CONFIG`, then `./fio.yaml`. `FIO_DATA_DIR` defaults to `data` beside the configuration. Inside the supplied image, the defaults are `/data/fio.yaml` and `/data`.
 
-[The example YAML](../fio.example.yaml) is a field reference and an [offline test fixture](setup-testing.md), not an installation template. Prefer `fio setup` for routine changes. Edit the saved YAML only for advanced settings not exposed in setup, such as [private MCP OAuth hosts](tools.md#private-mcp-oauth-hosts) or a [bot without a gateway](tools.md#bot-teams). Back up before editing, avoid concurrent setup sessions, and keep secret values out of YAML. Restart the matching relay to apply direct file edits and check its logs for skipped bots.
+[The example YAML](../fio.example.yaml) is a field reference and an [offline test fixture](setup-testing.md), not an installation template. Prefer `fio setup` for routine changes, including [headless team bots](tools.md#bot-teams). Edit the saved YAML only for advanced settings not exposed in setup, such as [private MCP OAuth hosts](tools.md#private-mcp-oauth-hosts). Back up before editing, avoid concurrent setup sessions, and keep secret values out of YAML. Restart the matching relay to apply direct file edits and check its logs for skipped bots.
 
 ## Backup and restore
 
