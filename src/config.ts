@@ -100,6 +100,15 @@ export interface A2aPeerConfig {
 export interface A2aConfig {
   peers: Record<string, A2aPeerConfig>;
   privateHosts?: string[];
+  serve?: A2aServeConfig;
+}
+
+export interface A2aServeConfig {
+  bot: string;
+  bind: { host: string; port: number };
+  publicUrl: string;
+  skillDescription: string;
+  allow: { name: string; tokenEnv: string }[];
 }
 
 export interface BotConfig {
@@ -522,6 +531,81 @@ function parseA2aPrivateHosts(value: unknown, problems: Problems): string[] {
   return [...new Set(rawList)];
 }
 
+function a2aServeConfig(
+  value: unknown,
+  problems: Problems,
+): A2aServeConfig | undefined {
+  if (value === undefined) return;
+  const at = "a2a.serve";
+  if (!isMap(value)) {
+    problems.push(`${at} must be a map`);
+    return;
+  }
+  checkKeys(
+    value,
+    at,
+    ["bot", "bind", "public_url", "skill_description", "allow"],
+    problems,
+  );
+  const bot = str(value.bot, `${at}.bot`, problems);
+  const publicUrl = str(value.public_url, `${at}.public_url`, problems);
+  try {
+    const url = new URL(publicUrl);
+    if (
+      !/^https?:\/\//i.test(publicUrl) ||
+      url.username ||
+      url.password ||
+      /[?#]/.test(publicUrl)
+    )
+      throw new Error();
+  } catch {
+    problems.push(
+      `${at}.public_url must be an HTTP(S) endpoint URL without credentials, query or fragment`,
+    );
+  }
+  const skillDescription = str(
+    value.skill_description,
+    `${at}.skill_description`,
+    problems,
+  );
+  const address = str(value.bind, `${at}.bind`, problems, "127.0.0.1:9900");
+  const match = /^(?:\[([\da-f:.]+)\]|([a-z\d.-]+)):(\d+)$/i.exec(address);
+  const port = Number(match?.[3]);
+  if (!match || port < 1 || port > 65535 || (match[1] && isIP(match[1]) !== 6))
+    problems.push(`${at}.bind must be host:port or [IPv6]:port`);
+  const bind = { host: match?.[1] ?? match?.[2] ?? "", port };
+  const allow: A2aServeConfig["allow"] = [];
+  const names = new Set<string>();
+  const refs = new Set<string>();
+  if (!isMap(value.allow) || !Object.keys(value.allow).length)
+    problems.push(`${at}.allow must be a non-empty map of peers`);
+  else
+    for (const [name, entry] of Object.entries(value.allow)) {
+      const path = `${at}.allow.${name}`;
+      if (!MCP_NAME.test(name) || names.has(name.toLowerCase())) {
+        problems.push(`${path}: invalid or duplicate peer name`);
+        continue;
+      }
+      names.add(name.toLowerCase());
+      if (!isMap(entry)) {
+        problems.push(`${path} must be a map`);
+        continue;
+      }
+      checkKeys(entry, path, ["token_env"], problems);
+      const tokenEnv =
+        typeof entry.token_env === "string" ? entry.token_env.trim() : "";
+      if (!ENV_NAME.test(tokenEnv))
+        problems.push(`${path}.token_env must be an environment variable name`);
+      else if (refs.has(tokenEnv))
+        problems.push(`${path}.token_env must be unique among inbound peers`);
+      else {
+        refs.add(tokenEnv);
+        allow.push({ name, tokenEnv });
+      }
+    }
+  return { bot, bind, publicUrl, skillDescription, allow };
+}
+
 function a2aConfig(value: unknown, problems: Problems): A2aConfig {
   if (value === undefined || value === null)
     return { peers: {}, privateHosts: [] };
@@ -529,16 +613,21 @@ function a2aConfig(value: unknown, problems: Problems): A2aConfig {
     problems.push("a2a must be a map");
     return { peers: {}, privateHosts: [] };
   }
-  checkKeys(value, "a2a", ["peers", "private_hosts"], problems);
+  checkKeys(value, "a2a", ["peers", "private_hosts", "serve"], problems);
   const privateHosts = parseA2aPrivateHosts(value.private_hosts, problems);
+  const serve = a2aServeConfig(value.serve, problems);
+  const config: A2aConfig = {
+    peers: {},
+    privateHosts,
+    ...(serve ? { serve } : {}),
+  };
   const rawPeers = value.peers;
-  if (rawPeers === undefined || rawPeers === null)
-    return { peers: {}, privateHosts };
+  if (rawPeers === undefined || rawPeers === null) return config;
   if (!isMap(rawPeers)) {
     problems.push("a2a.peers must be a map of peer names to peer settings");
-    return { peers: {}, privateHosts };
+    return config;
   }
-  const peers: Record<string, A2aPeerConfig> = {};
+  const { peers } = config;
   const seen = new Set<string>();
   for (const [name, entry] of Object.entries(rawPeers)) {
     const at = `a2a.peers.${name}`;
@@ -597,7 +686,7 @@ function a2aConfig(value: unknown, problems: Problems): A2aConfig {
       ...(allowPrivate ? { allowPrivate: true } : {}),
     };
   }
-  return { peers, privateHosts };
+  return config;
 }
 
 function mcpServers(
@@ -1144,8 +1233,23 @@ export function inspectConfig(
       }
     }
   }
+  if (
+    a2a.serve &&
+    !bots.some((bot) => bot.name === a2a.serve!.bot && bot.enabled)
+  )
+    throw invalidConfig(["a2a.serve.bot must name an enabled bot"]);
   const a2aTokenEnvs: string[] = [];
-  for (const peer of Object.values(a2a.peers)) {
+  const a2aCredentials = [
+    ...Object.values(a2a.peers).map((peer) => ({
+      ...peer,
+      path: `a2a.peers.${peer.name}`,
+    })),
+    ...(a2a.serve?.allow ?? []).map((peer) => ({
+      ...peer,
+      path: `a2a.serve.allow.${peer.name}`,
+    })),
+  ];
+  for (const peer of a2aCredentials) {
     if (!peer.tokenEnv) continue;
     a2aTokenEnvs.push(peer.tokenEnv);
     if (secretKind(peer.tokenEnv)) {
@@ -1155,17 +1259,15 @@ export function inspectConfig(
         channelEnv[peer.tokenEnv] = value;
         privateValues.add(value);
       } catch {
-        throw invalidConfig([
-          `a2a.peers.${peer.name} has an unavailable credential`,
-        ]);
+        throw invalidConfig([`${peer.path} has an unavailable credential`]);
       }
     }
   }
   const web = webVariables(channelEnv, dataDir);
-  for (const peer of Object.values(a2a.peers)) {
+  for (const peer of a2aCredentials) {
     if (peer.tokenEnv && web(peer.tokenEnv))
       throw invalidConfig([
-        `a2a.peers.${peer.name}.token_env conflicts with a web credential`,
+        `${peer.path}.token_env conflicts with a web credential`,
       ]);
   }
   const reservedNames = [
