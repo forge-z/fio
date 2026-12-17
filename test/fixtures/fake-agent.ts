@@ -95,7 +95,18 @@ const optionMode = process.env.FAKE_OPTIONS;
 const modeProtocol = process.env.FAKE_AGY_MODE;
 let mode = "default";
 const modeIds =
-  modeProtocol === "unavailable" ? ["default"] : ["default", "auto"];
+  modeProtocol === "unavailable"
+    ? ["default"]
+    : modeProtocol === "agy-1.5.30" || modeProtocol === "agy-1.5.30-legacy"
+      ? ["default", "accept-edits", "plan"]
+      : modeProtocol === "no-default"
+        ? ["accept-edits", "plan"]
+        : ["default", "auto"];
+const usesModeConfig =
+  modeProtocol === "config" ||
+  modeProtocol === "agy-1.5.30" ||
+  modeProtocol === "no-default";
+if (modeProtocol === "no-default") mode = "accept-edits";
 function modeOptions() {
   const modes =
     modeProtocol && modeProtocol !== "config"
@@ -105,7 +116,7 @@ function modeOptions() {
         }
       : undefined;
   const config = configOptions();
-  if (modeProtocol === "config")
+  if (usesModeConfig)
     config.push({
       id: "mode",
       category: "mode",
@@ -289,7 +300,7 @@ const app = acp
       !sessions.has(params.sessionId)
     )
       throw new acp.RequestError(-32602, "bad option");
-    if (modeProtocol === "config" && params.configId === "mode") {
+    if (usesModeConfig && params.configId === "mode") {
       if (!modeIds.includes(params.value))
         throw new acp.RequestError(-32602, "bad mode");
       mode = params.value;
