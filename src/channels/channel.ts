@@ -96,7 +96,7 @@ export interface ChannelSendResult {
 export type InlineKeyboard = { text: string; callback_data: string }[][];
 
 export interface Channel {
-  readonly id: ChannelId;
+  readonly id: ChannelId | "none";
   /** Stable scope of the official WhatsApp key; never a raw credential. */
   readonly whatsappScope?: string;
   isPrivateOwner?(id: string): boolean;

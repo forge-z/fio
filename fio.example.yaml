@@ -4,6 +4,8 @@
 # that holds its token (token_env). In agent/MCP `env`, a variable whose name
 # looks like a secret (KEY, TOKEN, SECRET, PASSWORD) must be a ${VAR}
 # reference. Only basic process variables and explicit agent.env entries are forwarded.
+# Omit channel (or set channel: null) to run a bot without a gateway.
+# It won't read the terminal during fio run; use fio chat --bot <name> for local chat.
 #
 # Data (SQLite, memory, WhatsApp cursor) lives in FIO_DATA_DIR, default
 # ./data next to this file. Relative paths resolve against this file.

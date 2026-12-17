@@ -103,6 +103,7 @@ test("first run, independent Claude profiles, hidden gateways, discard, root sav
     assert.deepEqual(typed, ["123:synthetic", "synthetic-wa"]);
     const config = loadConfig(file);
     const [one, two] = config.bots;
+    assert.ok(one.channel && two.channel);
     assert.equal(one.agent.command, two.agent.command);
     const envs = config.bots.map((bot) =>
       agentEnv(bot, config.bots, {
@@ -308,6 +309,7 @@ test("switches between named profiles without carrying provider overrides, refus
       previous.agent.env.FIO_PROFILE,
     );
     assert.match(logs.join(" "), /in use/);
+    assert.ok(edited.channel && previous.channel);
     assert.equal(edited.channel.tokenEnv, previous.channel.tokenEnv);
   }));
 test("managed MCP credentials stay with the original bot on a piped duplicate", async (t) =>
@@ -449,6 +451,7 @@ for (const reject of [false, true])
       );
       for (let n = 0; !existsSync(file) && n < 100; n++) await delay(10);
       const config = loadConfig(file);
+      assert.ok(config.bots[0].channel);
       assert.equal(
         readSecret(config.dataDir, config.bots[0].channel.tokenEnv!),
         "123:synthetic",

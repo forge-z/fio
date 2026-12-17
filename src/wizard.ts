@@ -393,7 +393,9 @@ export async function editBot(
     }
     return typeof type === "string"
       ? (GATEWAY_LABELS[type] ?? type)
-      : "Required";
+      : creating
+        ? "Required"
+        : "None";
   }
   async function askName() {
     for (;;) {
@@ -438,9 +440,7 @@ export async function editBot(
       try {
         const config = preview();
         const agent = config.bots[index];
-        const issues = config.errors[index].filter(
-          (issue) => !issue.includes(".channel is required"),
-        );
+        const issues = config.errors[index];
         if (!agent?.agent.command || issues.length) {
           console.log(
             "Model and thinking stay at agent defaults until the bot settings are valid:\n" +
@@ -492,9 +492,9 @@ export async function editBot(
     const saved = ctx.saved;
     // Root save refuses a different WhatsApp token for a bot with history.
     const waToken =
-      saved?.channel.type === "whatsapp_agent" && type === "whatsapp_agent";
+      saved?.channel?.type === "whatsapp_agent" && type === "whatsapp_agent";
     if (
-      !saved ||
+      !saved?.channel ||
       (saved.channel.type === type && !waToken) ||
       saved.channel.type === "console"
     )
@@ -555,7 +555,7 @@ ${SECTION_END}`);
       if (
         !name() ||
         !bot.getIn(["agent", "command"]) ||
-        !bot.getIn(["channel", "type"])
+        (creating && !bot.getIn(["channel", "type"]))
       ) {
         console.log("Choose a name, harness and gateway before saving.");
         continue;

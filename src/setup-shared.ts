@@ -59,12 +59,13 @@ export function validateEditedBotChannel(params: {
   value: (ref: string) => string | undefined;
 }) {
   const { doc, previous, bot, previousUsers, dataDir, value } = params;
-  const token = bot.invalidTokenEnv ?? bot.channel.tokenEnv;
-  const oldToken = previous.invalidTokenEnv ?? previous.channel.tokenEnv;
-  if (bot.channel.type !== previous.channel.type) {
-    if (previous.channel.type !== "console") requireFreshBot(previous, dataDir);
+  const token = bot.invalidTokenEnv ?? bot.channel?.tokenEnv;
+  const oldToken = previous.invalidTokenEnv ?? previous.channel?.tokenEnv;
+  if (bot.channel?.type !== previous.channel?.type) {
+    if (previous.channel && previous.channel.type !== "console")
+      requireFreshBot(previous, dataDir);
   } else if (
-    previous.channel.type === "telegram" &&
+    previous.channel?.type === "telegram" &&
     token &&
     oldToken !== token &&
     (!oldToken ||
@@ -79,8 +80,8 @@ export function validateEditedBotChannel(params: {
   }
   if (token && token !== oldToken) reserveTokens(doc, previous, token);
   if (
-    previous.channel.type === "whatsapp_agent" &&
-    bot.channel.type === "whatsapp_agent"
+    previous.channel?.type === "whatsapp_agent" &&
+    bot.channel?.type === "whatsapp_agent"
   ) {
     if (oldToken !== token) {
       const key = oldToken && value(oldToken);

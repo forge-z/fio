@@ -24,6 +24,46 @@ function doctor(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
   );
 }
 
+test("doctor lists a bot without a gateway in text and JSON", () =>
+  withDir("fio-doctor-headless-", async (dir) => {
+    const headless = { name: "headless", agent: { command: process.execPath } };
+    const telegram = {
+      name: "wired",
+      agent: headless.agent,
+      channel: { type: "telegram", token_env: "WIRED_TOKEN" },
+    };
+    for (const others of [[], [telegram]]) {
+      writeFileSync(
+        join(dir, "fio.yaml"),
+        stringify({ bots: [headless, ...others] }),
+      );
+      const json = doctor(dir, ["--json"]);
+      assert.equal(json.status, 0, json.stderr);
+      const report = JSON.parse(json.stdout);
+      assert.equal(report.config.status, "valid");
+      assert.deepEqual(report.bots[0], {
+        bot: 1,
+        enabled: true,
+        configProblems: 0,
+        gateway: "none",
+        missingEnv: [],
+        savedCredentialUnavailable: false,
+        status: "checked",
+        harness: "responded",
+        mcp: [],
+      });
+      assert.equal(report.bots.length, 1 + others.length);
+      if (others.length)
+        assert.deepEqual(report.bots[1].missingEnv, ["WIRED_TOKEN"]);
+      const text = doctor(dir, []);
+      assert.equal(text.status, 0, text.stderr);
+      assert.match(
+        text.stdout,
+        /Bot #1 \(none\):\n  Missing environment variables: none/,
+      );
+    }
+  }));
+
 test("doctor is paste-safe in both formats and reads live and checkpointed SQLite state", () =>
   withDir("fio-doctor-", async (dir) => {
     const file = join(dir, "custom.yaml");

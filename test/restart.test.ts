@@ -119,6 +119,7 @@ test("fio run reports gateway readiness independently and stays reloadable", asy
       channel: { type: "whatsapp_agent", token_env: "WA_TOKEN" },
       agent: { command: "unused" },
     };
+    const headless = { name: "headless", agent: { command: "unused" } };
     const save = (bots: object[]) =>
       writeFileSync(file, JSON.stringify({ bots }));
     save([
@@ -173,15 +174,17 @@ test("fio run reports gateway readiness independently and stays reloadable", asy
     try {
       await until(() => existsSync(snapshot));
       assert.deepEqual(read(), { pid: child.pid, gateways: {} });
-      save([telegram, whatsapp]);
+      save([telegram, whatsapp, headless]);
       await requestRestart(file, data);
       await until(
         () =>
           read().gateways.tg?.status === "ready" &&
-          read().gateways.wa?.status === "stopped",
+          read().gateways.wa?.status === "stopped" &&
+          output.includes("[headless] started"),
       );
       assert.equal(read().gateways.tg.gateway, "telegram");
       assert.equal(read().gateways.wa.reason, "API key rejected");
+      assert.equal(read().gateways.headless, undefined);
       assert.doesNotMatch(readFileSync(snapshot, "utf8"), /1:fake|fake-key/);
       save([{ ...telegram, enabled: false }]);
       await requestRestart(file, data);
@@ -190,6 +193,97 @@ test("fio run reports gateway readiness independently and stays reloadable", asy
       child.kill("SIGTERM");
       assert.equal((await closed)[0], 0, output);
     }
+  });
+});
+
+test("fio run with only a gateway-less bot stays up and rolls back a bad soul on reload", async () => {
+  await withDir("fio-headless-", async (dir) => {
+    const file = join(dir, "fio.yaml");
+    const data = join(dir, "data");
+    const snapshot = join(data, "readiness.json");
+    const soulDir = join(data, "souls");
+    mkdirSync(soulDir, { recursive: true });
+    writeFileSync(join(soulDir, "operator.md"), "A local operator persona.");
+    const save = (soul: string) =>
+      writeFileSync(
+        file,
+        JSON.stringify({
+          bots: [{ name: "headless", soul, agent: { command: "unused" } }],
+        }),
+      );
+    save("operator");
+    const args = [
+      "--import",
+      TSX,
+      fileURLToPath(new URL("../src/main.ts", import.meta.url)),
+    ];
+    const env = { HOME: dir, PATH: process.env.PATH };
+    const child = spawn(process.execPath, [...args, "run"], {
+      cwd: dir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    try {
+      for (
+        let i = 0;
+        (!existsSync(snapshot) ||
+          !output.includes("[headless] started") ||
+          !output.includes("No workspace instruction files")) &&
+        child.exitCode === null &&
+        i < 200;
+        i++
+      )
+        await delay(25);
+      assert.ok(existsSync(snapshot), output);
+      assert.deepEqual(JSON.parse(readFileSync(snapshot, "utf8")), {
+        pid: child.pid,
+        gateways: {},
+      });
+      assert.match(output, /No workspace instruction files/);
+      assert.match(output, /\[headless\] started/);
+      assert.doesNotMatch(output, /fio console/);
+      save("absent");
+      await assert.rejects(requestRestart(file, data), /Restart rejected/);
+      assert.deepEqual(JSON.parse(readFileSync(snapshot, "utf8")).gateways, {});
+      save("operator");
+      await requestRestart(file, data);
+      assert.deepEqual(JSON.parse(readFileSync(snapshot, "utf8")).gateways, {});
+    } finally {
+      child.kill("SIGTERM");
+      assert.equal((await closed)[0], 0, output);
+    }
+
+    const chat = spawnSync(
+      process.execPath,
+      [...args, "chat", "--bot", "headless"],
+      {
+        cwd: dir,
+        env,
+        input: "/help\n",
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    assert.equal(chat.status, 0, chat.stderr);
+    assert.match(chat.stdout, /fio console/);
+    assert.match(chat.stdout, /\/stop/);
+
+    const whatsapp = spawnSync(
+      process.execPath,
+      [...args, "check-whatsapp", "--bot", "headless"],
+      {
+        cwd: dir,
+        env,
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    assert.equal(whatsapp.status, 1, whatsapp.stderr);
+    assert.match(whatsapp.stderr, /headless is not a whatsapp_agent bot/);
   });
 });
 
