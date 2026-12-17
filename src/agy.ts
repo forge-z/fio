@@ -1,6 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
+
+export type AntigravityMode = "default" | "auto";
+
+export function isAgyAcp(agent: { command: string; args: string[] }) {
+  return (
+    ["agy", "antigravity", "antigravity-cli"].includes(
+      basename(agent.command),
+    ) && agent.args[0] === "acp"
+  );
+}
 
 // Pinned from the linux_{amd64,arm64}.json manifests referenced by
 // https://antigravity.google/cli/install.sh. Never run the remote installer.

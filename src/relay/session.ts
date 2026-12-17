@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { isAgyAcp } from "../agy.js";
 import { AcpAgent, AgentExited, type PromptResult } from "../agents/acp.js";
 import { runtimeServers } from "../agents/mcp.js";
 import {
@@ -338,6 +339,9 @@ export class SessionController {
   private async startInteractiveAgent(chat: ChatState, signal: AbortSignal) {
     const agent = await AcpAgent.start({
       ...this.agentProcess(true),
+      sessionMode: isAgyAcp(this.host.bot.agent)
+        ? this.host.bot.approvals.antigravityMode
+        : undefined,
       signal,
       sessionTimeoutMs: 120_000,
       // Agent stderr can echo prompts or credentials, even before session setup.

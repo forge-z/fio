@@ -38,6 +38,7 @@ export interface AgentProcessOptions {
   /** Stop the whole process group, including during initialization. */
   signal?: AbortSignal;
   choices?: Choices;
+  sessionMode?: string;
   sessionTimeoutMs?: number;
 }
 
@@ -207,6 +208,69 @@ export class AcpAgent {
     return this.choose(sessionId, this.options.choices ?? {});
   }
 
+  private async configureMode(
+    sessionId: string,
+    response: acp.NewSessionResponse | acp.LoadSessionResponse,
+    signal?: AbortSignal,
+  ) {
+    const modeId = this.options.sessionMode;
+    if (!modeId) return response.configOptions;
+    const error = new SessionSetupError(
+      "Antigravity could not apply the selected approval mode. Check Antigravity approvals in fio setup.",
+    );
+    const option = response.configOptions?.find(
+      (option) => option.category === "mode" && option.type === "select",
+    );
+    signal?.throwIfAborted();
+    try {
+      if (option?.type === "select") {
+        if (option.currentValue === modeId) return response.configOptions;
+        const values = option.options.flatMap((item) =>
+          "options" in item ? item.options : [item],
+        );
+        if (!values.some((value) => value.value === modeId)) throw error;
+        const result = await this.guard(
+          this.connection.agent.request(
+            acp.methods.agent.session.setConfigOption,
+            {
+              sessionId,
+              configId: option.id,
+              value: modeId,
+            },
+          ),
+          30_000,
+          signal,
+        );
+        if (
+          !result.configOptions.some(
+            (next) =>
+              next.id === option.id &&
+              next.type === "select" &&
+              next.currentValue === modeId,
+          )
+        )
+          throw error;
+        return result.configOptions;
+      }
+      if (response.modes?.currentModeId === modeId)
+        return response.configOptions;
+      if (!response.modes?.availableModes.some((mode) => mode.id === modeId))
+        throw error;
+      await this.guard(
+        this.connection.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId,
+        }),
+        30_000,
+        signal,
+      );
+      return response.configOptions;
+    } catch {
+      signal?.throwIfAborted();
+      throw error;
+    }
+  }
+
   private hasMcpSecrets = false;
 
   private async openSession<T>(
@@ -264,11 +328,12 @@ export class AcpAgent {
     try {
       const configOptions = await this.configure(
         sessionId,
-        response.configOptions,
+        await this.configureMode(sessionId, response, signal),
       );
       return { sessionId, configOptions };
     } catch (error) {
-      await this.closeSession(sessionId);
+      if (this.options.sessionMode && signal?.aborted) await this.close();
+      else await this.closeSession(sessionId);
       throw error;
     }
   }
@@ -291,7 +356,10 @@ export class AcpAgent {
       signal,
     );
     try {
-      await this.configure(sessionId, response.configOptions);
+      await this.configure(
+        sessionId,
+        await this.configureMode(sessionId, response, signal),
+      );
     } catch (error) {
       // A retry must not load an already open session into this process.
       await this.close();

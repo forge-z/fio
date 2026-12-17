@@ -2,6 +2,7 @@
 import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
 import { selectOption } from "./agent-wizard.js";
 import { ChoiceError } from "./agents/options.js";
+import { isAgyAcp } from "./agy.js";
 import {
   inspectConfig,
   teamTags,
@@ -547,10 +548,19 @@ export async function editBot(
       return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Changing its gateway would mix that history, so this bot keeps its gateway. Create a new bot for ${GATEWAY_LABELS[type]} instead.`;
     }
   }
-  const [harnessChoice, gatewayKey, mcpKey, teamKey] = creating
-    ? ["2", "3", "4", "5"]
-    : ["1", "2", "3", "4"];
+  const [harnessChoice, gatewayKey, mcpKey, teamKey, approvalKey] = creating
+    ? ["2", "3", "4", "5", "6"]
+    : ["1", "2", "3", "4", "5"];
   for (;;) {
+    const spec = draftAgentSpec(bot);
+    const agy = spec && isAgyAcp(spec);
+    const mode = bot.getIn(["approvals", "antigravity_mode"]);
+    const approvalLabel =
+      mode === "auto"
+        ? "Auto"
+        : mode === "default"
+          ? "Default"
+          : "Agent-managed";
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
     const teams = bot.get("teams");
@@ -563,7 +573,7 @@ ${harnessChoice} - Harness    ${accountLabel(bot, catalog)}
 ${gatewayKey} - Gateway    ${gatewayLabel()}
 ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
 ${teamKey} - Team       ${tags || "None"}
-${SECTION_END}`);
+${agy ? `${approvalKey} - Antigravity approvals · ${approvalLabel}\n` : ""}${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
     const action = sectionAction(key);
@@ -619,6 +629,19 @@ ${SECTION_END}`);
         if (next.length) bot.set("teams", doc.createNode(next));
         else bot.delete("teams");
       }
+    } else if (agy && key === approvalKey) {
+      console.log(
+        "\nAntigravity approvals\n1 - Default (Antigravity asks for approvals as needed)\n2 - Auto (allows workspace edits and sandboxed commands without asking)\n3 - Agent-managed (keep the agent's current mode)\nb - Back",
+      );
+      const choice = (await io.ask("Approval mode")).trim();
+      if (choice === "1" || choice === "2")
+        bot.setIn(
+          ["approvals", "antigravity_mode"],
+          choice === "1" ? "default" : "auto",
+        );
+      else if (choice === "3") bot.deleteIn(["approvals", "antigravity_mode"]);
+      else if (choice && sectionAction(choice) !== "back")
+        console.log("Invalid choice.");
     } else if (action === "save") {
       const hasChannel = !!bot.getIn(["channel", "type"]);
       const rawTeams = bot.get("teams");
