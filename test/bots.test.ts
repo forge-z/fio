@@ -461,7 +461,7 @@ test("repairing an overlong token name keeps existing references blocked", async
     const result = f.run("edit", "Astra", "NEW", "", "", "quit");
     const env = { [old]: "synthetic" };
     const { bots } = loadConfig(f.file, env);
-    assert.equal(bots[0].channel.tokenEnv, "NEW", result.stderr);
+    assert.equal(bots[0].channel?.tokenEnv, "NEW", result.stderr);
     assert.deepEqual(agentEnv(bots[1], bots, env), {});
   });
 });
@@ -781,6 +781,7 @@ test("WhatsApp edits preserve advanced settings and the parsed Astra config afte
     assert.deepEqual(updated[0], before);
     assert.equal(updated[1].timezone, "Europe/Paris");
     const channel = updated[1].channel;
+    assert.ok(channel);
     assert.equal(channel.type, "whatsapp_agent");
     assert.equal(channel.readReceipts, false);
     assert.deepEqual(channel.allowedUsers, ["user:7"]);

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -180,6 +181,7 @@ export async function harness(
   } = {},
 ): Promise<Harness> {
   const store = options.store ?? new Store(join(dir, "fio.sqlite"));
+  assert.ok(bot.channel);
   const channel = new FakeChannel(
     bot.channel.type === "whatsapp_agent" ? "whatsapp" : bot.channel.type,
   );

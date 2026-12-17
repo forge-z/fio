@@ -306,7 +306,8 @@ function missingSettings(
       missing.add(name);
     }
   }
-  if (bot.channel.type !== "console") check(bot.channel.tokenEnv);
+  if (bot.channel && bot.channel.type !== "console")
+    check(bot.channel.tokenEnv);
   for (const value of Object.values(bot.agent.env))
     resolveRefs(value, env, check);
   for (const server of bot.mcpServers) {
@@ -366,7 +367,7 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
         bot: index + 1,
         enabled: bot.enabled,
         configProblems: config.errors[index].length,
-        gateway: bot.channel.type,
+        gateway: bot.channel?.type ?? "none",
         ...missingSettings(bot, config.dataDir, env),
       };
       if (summary.configProblems)

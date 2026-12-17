@@ -184,7 +184,7 @@ export function requireNoSavedOwner(bot: BotConfig, dataDir: string) {
 }
 
 export function reserveTokens(doc: Document, bot: BotConfig, next?: string) {
-  for (const name of [bot.channel.tokenEnv, bot.invalidTokenEnv]) {
+  for (const name of [bot.channel?.tokenEnv, bot.invalidTokenEnv]) {
     if (!name || name === next || !ENV_REF_NAME.test(name)) continue;
     const reserved = doc.get("reserved_token_envs");
     if (!isSeq(reserved))
@@ -355,9 +355,11 @@ export async function administer(
       for (const [index, bot] of before.bots.entries()) {
         console.log(
           bot.name,
-          bot.channel.type,
+          bot.channel?.type ?? "none",
           bot.enabled ? "enabled" : "disabled",
-          bot.channel.type === "console" ? "" : bot.channel.tokenEnv,
+          !bot.channel || bot.channel.type === "console"
+            ? ""
+            : bot.channel.tokenEnv,
           bot.timezone ?? "process timezone",
           bot.agent.cwd,
           before.errors[index].length ? "(invalid)" : "",
@@ -440,7 +442,7 @@ export async function administer(
         if (
           action === "enable" &&
           index === changed &&
-          config.bots[index].channel.type === "telegram" &&
+          config.bots[index].channel?.type === "telegram" &&
           issues.length === 1 &&
           issues[0] ===
             `bots[${index}] workspace overlaps its memory or channel state` &&

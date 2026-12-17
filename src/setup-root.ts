@@ -164,11 +164,12 @@ export async function guidedSetup(
       const status = preview(doc);
       console.log("\nBots");
       if (!status.bots.length) console.log("No bots yet.");
-      status.bots.forEach((bot, i) =>
+      status.bots.forEach((bot, i) => {
+        const gateway = bot.channel?.type;
         console.log(
-          `  • ${bot.name} · ${GATEWAY_LABELS[bot.channel.type] ?? bot.channel.type}${bot.enabled ? "" : " · disabled"}${status.errors[i].length ? " · check settings" : ""}`,
-        ),
-      );
+          `  • ${bot.name} · ${gateway ? (GATEWAY_LABELS[gateway] ?? gateway) : "None"}${bot.enabled ? "" : " · disabled"}${status.errors[i].length ? " · check settings" : ""}`,
+        );
+      });
       const count = status.bots.length;
       console.log(
         "1 - New bot" +

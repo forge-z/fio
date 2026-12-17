@@ -301,14 +301,14 @@ export class Relay {
   private get isWhatsApp() {
     return (
       this.channel.id === "whatsapp" &&
-      this.bot.channel.type === "whatsapp_agent" &&
+      this.bot.channel?.type === "whatsapp_agent" &&
       !!this.channel.whatsappScope
     );
   }
 
   private allowedWhatsAppOwner = (id: string) =>
     this.isWhatsApp &&
-    this.bot.channel.type === "whatsapp_agent" &&
+    this.bot.channel?.type === "whatsapp_agent" &&
     this.bot.channel.allowedUsers.length <= 1 &&
     (!this.bot.channel.allowedUsers.length ||
       this.bot.channel.allowedUsers[0] === id) &&
@@ -319,13 +319,13 @@ export class Relay {
 
   private get isTelegram() {
     return (
-      this.channel.id === "telegram" && this.bot.channel.type === "telegram"
+      this.channel.id === "telegram" && this.bot.channel?.type === "telegram"
     );
   }
 
   private allowedTelegramUser = (id: string) =>
     this.channel.id === "telegram" &&
-    this.bot.channel.type === "telegram" &&
+    this.bot.channel?.type === "telegram" &&
     /^[1-9]\d*$/.test(id) &&
     this.bot.channel.allowedUserIds.some((user) => String(user) === id);
 
@@ -579,7 +579,7 @@ export class Relay {
         if (
           authorized() &&
           this.isTelegram &&
-          this.bot.channel.type === "telegram" &&
+          this.bot.channel?.type === "telegram" &&
           this.bot.channel.allowedUserIds.length === 1
         ) {
           const chat = this.chat(message);
@@ -672,7 +672,7 @@ export class Relay {
         if (
           body &&
           !active &&
-          this.bot.channel.type === "telegram" &&
+          this.bot.channel?.type === "telegram" &&
           this.bot.channel.allowedUserIds.length === 1
         ) {
           const owner = this.automatic.temporaryOwner(chat.chatId);
@@ -819,7 +819,7 @@ export class Relay {
           );
         // A switch changes the account, billing and sessions for every user.
         else if (
-          this.bot.channel.type !== "telegram" ||
+          this.bot.channel?.type !== "telegram" ||
           this.bot.channel.allowedUserIds.length !== 1
         )
           replyToSender(
@@ -932,6 +932,7 @@ export class Relay {
 
   /** Sends what the outbox holds. One flush at a time; a request during one runs again after it. */
   flush(): Promise<void> {
+    if (this.channel.id === "none") return Promise.resolve();
     if (this.flushing) {
       this.flushAgain = true;
       return this.flushing;
@@ -1046,7 +1047,7 @@ export class Relay {
     if (
       t.chat !== id ||
       this.now() >= t.expires ||
-      this.bot.channel.type !== "telegram" ||
+      this.bot.channel?.type !== "telegram" ||
       this.bot.channel.allowedUserIds.length !== 1 ||
       !this.allowedTelegramUser(id) ||
       this.automatic.temporaryOwner(id) !== t.owner

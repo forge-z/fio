@@ -171,6 +171,7 @@ test("bot drafts survive reopen, only root s publishes once and restarts", async
       assert.equal(server.calls, 1);
       const config = loadConfig(file);
       assert.equal(config.bots[0].name, "one");
+      assert.ok(config.bots[0].channel);
       assert.equal(
         readSecret(config.dataDir, config.bots[0].channel.tokenEnv!),
         "123:synthetic",

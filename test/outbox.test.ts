@@ -182,7 +182,7 @@ test("revoking one sender blocks a batched group turn but preserves another send
     } finally {
       await first.close();
     }
-    assert.equal(bot.channel.type, "telegram");
+    assert.equal(bot.channel?.type, "telegram");
     bot.channel.allowedUserIds = [43];
     const second = await harness(dir, bot);
     try {

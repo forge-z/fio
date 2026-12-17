@@ -171,6 +171,7 @@ test("whatsapp_agent channel config: defaults, and invalid fields are refused wi
     `bots:\n  - name: wa\n    channel:\n      type: whatsapp_agent\n${channel}    agent:\n      command: codex-acp\n`;
   const options = { env: {}, baseDir: "/srv/fio", dataDir: "/srv/data" };
   const channel = parseConfig(yaml(""), options).bots[0]!.channel;
+  assert.ok(channel);
   assert.equal(channel.type, "whatsapp_agent");
   if (channel.type !== "whatsapp_agent") return;
   assert.equal(channel.tokenEnv, "WA_AGENT_TOKEN");

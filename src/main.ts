@@ -22,6 +22,7 @@ import {
   type Logger,
 } from "./channels/channel.js";
 import { ConsoleChannel } from "./channels/console.js";
+import { HeadlessChannel } from "./channels/headless.js";
 import { localTranscriber } from "./files/transcribe.js";
 import { TelegramChannel } from "./channels/telegram.js";
 import { checkAgentKey } from "./channels/whatsapp-agent-api.js";
@@ -74,7 +75,7 @@ function flag(argv: string[], name: string) {
 }
 
 function token(bot: BotConfig, config: FioConfig) {
-  if (bot.channel.type === "console") return "";
+  if (!bot.channel || bot.channel.type === "console") return "";
   return (
     (
       readSecret(config.dataDir, bot.channel.tokenEnv) ??
@@ -96,7 +97,7 @@ function availableBots(
     if (errors.length) log.error(`[${bot.name}] skipped: ${errors.join(", ")}`);
     if (!bot.enabled || errors.length) return [];
     let credential = "";
-    if (requireToken && bot.channel.type !== "console") {
+    if (requireToken && bot.channel && bot.channel.type !== "console") {
       try {
         credential = token(bot, config);
       } catch {
@@ -121,7 +122,7 @@ function channelFor(
   log: Logger,
   credential: string,
 ): Channel {
-  switch (bot.channel.type) {
+  switch (bot.channel?.type) {
     case "telegram":
       return new TelegramChannel({
         botName: bot.name,
@@ -141,6 +142,8 @@ function channelFor(
       });
     case "console":
       return new ConsoleChannel();
+    case undefined:
+      return new HeadlessChannel();
   }
 }
 
@@ -198,7 +201,7 @@ async function runPrepared(
   let control: Awaited<ReturnType<typeof listenRestart>> | undefined;
   const readiness = new Map<
     string,
-    GatewayReadiness & { gateway: BotConfig["channel"]["type"] }
+    GatewayReadiness & { gateway: "telegram" | "whatsapp_agent" }
   >();
   function publishReadiness() {
     if (!control) return;
@@ -293,9 +296,9 @@ async function runPrepared(
     readiness.clear();
     for (const { bot, credential } of bots) {
       const log = prefixed(stamp(), `[${bot.name}]`);
-      const gateway = bot.channel.type;
+      const gateway = bot.channel?.type;
       const report = (state: GatewayReadiness) => {
-        if (!file || gateway === "console") return;
+        if (!file || !gateway || gateway === "console") return;
         readiness.set(bot.name, { gateway, ...state });
         log.info(`${gateway} readiness: ${state.status} (${state.reason}).`);
         publishReadiness();
@@ -470,6 +473,10 @@ async function runPrepared(
     active.web?.close();
     active = candidate;
     if (!runnable.length) waitForSetup();
+    else updateControlRef();
+  }
+  function updateControlRef() {
+    if (relays.some((relay) => !relay.botConfig.channel)) control?.ref();
     else control?.unref();
   }
   function waitForSetup() {
@@ -486,6 +493,7 @@ async function runPrepared(
         applyRestart,
         applyTargetedSwitch,
       );
+      updateControlRef();
       publishReadiness();
     } catch {
       stamp().warn(
@@ -625,7 +633,7 @@ export async function main(argv: string[]) {
       `--bot must name a bot in the config (${available.map(({ bot }) => bot.name).join(", ")})`,
     );
   if (command === "chat") return run(config, [bot]);
-  if (bot.channel.type !== "whatsapp_agent")
+  if (bot.channel?.type !== "whatsapp_agent")
     throw new Error(`${bot.name} is not a whatsapp_agent bot`);
   const key = token(bot, config);
   if (!key) throw new Error(`${bot.channel.tokenEnv} is not set`);

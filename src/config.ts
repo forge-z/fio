@@ -94,7 +94,7 @@ export interface BotConfig {
   name: string;
   /** IANA zone for the prompt header and daily notes. Default: the process zone. */
   timezone?: string;
-  channel: ChannelConfig;
+  channel?: ChannelConfig;
   /** Keep rejected token names out of other agents even when the channel uses a fallback. */
   invalidTokenEnv?: string;
   /** Config-wide reservations for agent and MCP environment filtering. */
@@ -287,9 +287,10 @@ function channelConfig(
   value: unknown,
   path: string,
   problems: Problems,
-): ChannelConfig {
+): ChannelConfig | undefined {
+  if (value === undefined || value === null) return undefined;
   if (!isMap(value)) {
-    problems.push(`${path} is required (a map with a type)`);
+    problems.push(`${path} must be a map with a type`);
     return { type: "console" };
   }
   const type = value.type;
@@ -600,11 +601,11 @@ export function storage(bot: BotConfig, dataDir: string) {
 }
 
 function tokenConflict(
-  a: ChannelConfig,
-  b: ChannelConfig,
+  a: ChannelConfig | undefined,
+  b: ChannelConfig | undefined,
   env: ParseOptions["env"],
 ) {
-  if (a.type === "console" || b.type === "console") return false;
+  if (!a || !b || a.type === "console" || b.type === "console") return false;
   if (a.tokenEnv === b.tokenEnv) return true;
   const left = env[a.tokenEnv]?.trim(),
     right = env[b.tokenEnv]?.trim();
@@ -902,7 +903,7 @@ export function inspectConfig(
     options.pending?.get(ref) ?? readSecret(dataDir, ref);
   for (const [index, bot] of bots.entries()) {
     const channel = bot.channel;
-    if (channel.type !== "console" && secretKind(channel.tokenEnv)) {
+    if (channel && channel.type !== "console" && secretKind(channel.tokenEnv)) {
       try {
         if (secretKind(channel.tokenEnv) !== channel.type) throw new Error();
         const value = credential(channel.tokenEnv)!;
@@ -976,7 +977,7 @@ export function inspectConfig(
         );
       }
     }
-    if (bot.channel.tokenEnv && web(bot.channel.tokenEnv))
+    if (bot.channel?.tokenEnv && web(bot.channel.tokenEnv))
       errors[index].push(
         `bots[${index}].channel.token_env conflicts with a web credential`,
       );
@@ -1080,13 +1081,13 @@ export function inspectConfig(
     );
     const projectRoot =
       !options.editing &&
-      bot.channel.type === "telegram" &&
+      bot.channel?.type === "telegram" &&
       list[i]?.memory_dir === undefined &&
       dataDir.startsWith(join(bot.agent.cwd, sep)) &&
       dataDir !== bot.agent.cwd &&
       memory === join(storage, "memory") &&
       state === join(storage, "whatsapp-agent");
-    const nestedSelf = options.editing || bot.channel.type !== "console";
+    const nestedSelf = options.editing || bot.channel?.type !== "console";
     function selfConflict(a: string, b: string) {
       return a === b || (nestedSelf && overlaps(a, b));
     }
@@ -1166,7 +1167,7 @@ export function inspectConfig(
         );
       const nested =
         options.editing ||
-        (bot.channel.type !== "console" && other.channel.type !== "console");
+        (bot.channel?.type !== "console" && other.channel?.type !== "console");
       if (
         paths[i].some((a) =>
           paths[j].some((b) => a === b || (nested && overlaps(a, b))),
@@ -1257,7 +1258,7 @@ function channelVariables(
   }
   for (const name of reserved) block(name);
   for (const other of bots) {
-    block(other.channel.tokenEnv);
+    block(other.channel?.tokenEnv);
     block(other.invalidTokenEnv);
   }
   return (name: string) =>

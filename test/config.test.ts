@@ -17,6 +17,48 @@ import { withDir } from "./helpers.js";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const options = { env: {}, baseDir: "/srv/fio" };
 
+test("omitted and null channels are equivalent and do not affect gateway bots", () => {
+  const config = parseConfig(
+    `bots:
+  - name: omitted
+    agent: {command: node}
+  - name: null-channel
+    channel: null
+    agent: {command: node}
+  - name: wired
+    channel: {type: telegram}
+    agent: {command: node}
+`,
+    options,
+  );
+  assert.deepEqual(
+    config.bots.map((bot) => bot.channel),
+    [
+      undefined,
+      undefined,
+      { type: "telegram", tokenEnv: "TELEGRAM_BOT_TOKEN", allowedUserIds: [] },
+    ],
+  );
+});
+
+test("a supplied channel must have a supported type", () => {
+  for (const [value, problem] of [
+    ["false", /channel .*a map with a type/],
+    ["[]", /channel .*a map with a type/],
+    ["{}", /channel\.type must be one of/],
+    ["{type: unknown}", /channel\.type must be one of/],
+  ] as const) {
+    assert.throws(
+      () =>
+        parseConfig(
+          `bots: [{name: bot, channel: ${value}, agent: {command: node}}]`,
+          options,
+        ),
+      problem,
+    );
+  }
+});
+
 test("fio.example.yaml parses: a Claude bot on Telegram and a Codex bot on WhatsApp Agent", () => {
   const text = readFileSync(
     new URL("../fio.example.yaml", import.meta.url),
@@ -24,7 +66,7 @@ test("fio.example.yaml parses: a Claude bot on Telegram and a Codex bot on Whats
   );
   const config = parseConfig(text, { env: {}, baseDir: ROOT });
   assert.deepEqual(
-    config.bots.map((bot) => [bot.name, bot.channel.type]),
+    config.bots.map((bot) => [bot.name, bot.channel?.type]),
     [
       ["claude", "telegram"],
       ["codex", "whatsapp_agent"],
@@ -76,6 +118,7 @@ test("defaults apply and relative paths resolve against the config file", () => 
   assert.equal(bot.approvals.timeoutMinutes, 10);
   assert.equal(bot.progressMessages, false);
   assert.equal(bot.memoryDir, "/var/lib/fio/bots/one/memory");
+  assert.ok(bot.channel);
   assert.equal(bot.channel.type, "telegram");
   if (bot.channel.type === "telegram") {
     assert.equal(bot.channel.tokenEnv, "TELEGRAM_BOT_TOKEN");
