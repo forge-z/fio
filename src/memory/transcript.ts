@@ -16,6 +16,7 @@ interface Entry {
   role: Role;
   text: string;
   at: number;
+  cronId?: number;
 }
 
 const RETENTION = 90 * 86_400_000;
@@ -43,22 +44,37 @@ export class Transcript {
       CREATE TABLE IF NOT EXISTS transcripts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         bot TEXT NOT NULL, channel TEXT NOT NULL, chat_id TEXT NOT NULL, sender_id TEXT NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('user','assistant')), text TEXT NOT NULL, at INTEGER NOT NULL
+        role TEXT NOT NULL CHECK(role IN ('user','assistant')), text TEXT NOT NULL, at INTEGER NOT NULL,
+        cron_id INTEGER
       );
       CREATE INDEX IF NOT EXISTS transcript_owner ON transcripts(bot,channel,chat_id,sender_id,at,id);
       CREATE INDEX IF NOT EXISTS transcript_expiry ON transcripts(bot,at);
     `);
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('transcripts') WHERE name='cron_id'",
+        )
+        .get()
+    )
+      db.exec("ALTER TABLE transcripts ADD COLUMN cron_id INTEGER");
   }
 
-  append(scope: MemoryScope, role: Role, text: string, nowMs: number) {
+  append(
+    scope: MemoryScope,
+    role: Role,
+    text: string,
+    nowMs: number,
+    cronId?: number,
+  ) {
     if (Buffer.byteLength(text) > 8000 || !text.trim() || !safeMemoryText(text))
       return;
     const key = owner(scope);
     const inserted = this.db
       .prepare(
-        "INSERT INTO transcripts(bot,channel,chat_id,sender_id,role,text,at) VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO transcripts(bot,channel,chat_id,sender_id,role,text,at,cron_id) VALUES (?,?,?,?,?,?,?,?)",
       )
-      .run(...key, role, text, nowMs);
+      .run(...key, role, text, nowMs, cronId ?? null);
     this.db
       .prepare(
         `DELETE FROM transcripts WHERE id IN (
@@ -72,12 +88,18 @@ export class Transcript {
   read(scope: MemoryScope, id: number, nowMs: number): Entry | undefined {
     const row = this.db
       .prepare(
-        `SELECT role,text,at FROM transcripts WHERE ${OWNER} AND id=? AND at>?`,
+        `SELECT role,text,at,cron_id FROM transcripts WHERE ${OWNER} AND id=? AND at>?`,
       )
       .get(...owner(scope), id, nowMs - RETENTION);
     if (!row || typeof row.text !== "string" || !safeMemoryText(row.text))
       return;
-    return { id, role: row.role as Role, text: row.text, at: Number(row.at) };
+    return {
+      id,
+      role: row.role as Role,
+      text: row.text,
+      at: Number(row.at),
+      ...(row.cron_id !== null && { cronId: Number(row.cron_id) }),
+    };
   }
 
   search(
@@ -89,10 +111,10 @@ export class Transcript {
     const matches = transcriptMatcher(query);
     const hits: Entry[] = [];
     const rows = this.db.prepare(
-      `SELECT id,role,text,at FROM transcripts WHERE ${OWNER} AND at>? ORDER BY at DESC,id DESC LIMIT ${MAX_ENTRIES}`,
+      `SELECT id,role,text,at,cron_id FROM transcripts WHERE ${OWNER} AND at>? ORDER BY at DESC,id DESC LIMIT ${MAX_ENTRIES}`,
     );
     for (const row of rows.iterate(...owner(scope), nowMs - RETENTION)) {
-      const { id, role: source, text, at } = row;
+      const { id, role: source, text, at, cron_id: cronId } = row;
       if (role && role !== source) continue;
       if (typeof text === "string" && matches(text) && safeMemoryText(text)) {
         hits.push({
@@ -100,6 +122,7 @@ export class Transcript {
           role: source as Role,
           text,
           at: Number(at),
+          ...(cronId !== null && { cronId: Number(cronId) }),
         });
         if (hits.length === 8) break;
       }
@@ -127,7 +150,7 @@ export class Transcript {
       : Math.ceil((2 * subjects.length) / 3);
     const hits: { id: number; role: Role; text: string; score: number }[] = [];
     const rows = this.db.prepare(
-      `SELECT id,role,text FROM transcripts WHERE ${OWNER}
+      `SELECT id,role,text FROM transcripts WHERE ${OWNER} AND cron_id IS NULL
        AND at>? AND id>? AND id<? ORDER BY at DESC,id DESC LIMIT ${MAX_ENTRIES}`,
     );
     for (const { id, role, text } of rows.iterate(
@@ -171,6 +194,30 @@ export class Transcript {
       .map(({ id, role, text }) => ({ id, role, text }));
   }
 
+  cronDeliveries(
+    scope: MemoryScope,
+    before: number,
+    through: number,
+    after: number,
+    since: number,
+  ) {
+    const key = owner(scope);
+    return this.db
+      .prepare(
+        `SELECT id,text,at,cron_id FROM transcripts WHERE ${OWNER}
+         AND cron_id IS NOT NULL AND at>? AND id<=? AND id>max(?,coalesce(
+           (SELECT max(id) FROM transcripts WHERE ${OWNER} AND role='user' AND id<?),0
+         ))
+         ORDER BY id DESC LIMIT 3`,
+      )
+      .all(...key, since, through, after, ...key, before)
+      .flatMap(({ id, text, at, cron_id }) =>
+        typeof text === "string" && safeMemoryText(text)
+          ? [{ id: Number(id), text, at: Number(at), cronId: Number(cron_id) }]
+          : [],
+      );
+  }
+
   /** Newest retained entries after `sinceMs` and before entry `beforeId`, newest first. */
   recent(
     scope: MemoryScope,
@@ -181,7 +228,7 @@ export class Transcript {
   ): Entry[] {
     const rows = this.db
       .prepare(
-        `SELECT id,role,text,at FROM transcripts WHERE ${OWNER} AND at>? AND at>? AND id<? ORDER BY at DESC,id DESC LIMIT ?`,
+        `SELECT id,role,text,at FROM transcripts WHERE ${OWNER} AND cron_id IS NULL AND at>? AND at>? AND id<? ORDER BY at DESC,id DESC LIMIT ?`,
       )
       .all(...owner(scope), sinceMs, nowMs - RETENTION, beforeId, limit);
     return rows.flatMap(({ id, role, text, at }) =>

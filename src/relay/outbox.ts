@@ -47,6 +47,7 @@ export async function flushOutbox(
   log: Logger,
   allowed?: (id: string) => boolean,
   deliveries = new Map<number, InteractiveDelivery>(),
+  cronDelivered?: (chatId: string, scheduleId: number, text: string) => void,
 ) {
   const rows = store.all<{
     id: number;
@@ -90,6 +91,7 @@ export async function flushOutbox(
     ).changes;
     if (!claimed) continue;
     let delivered = false;
+    let cronReport: string | undefined;
     try {
       // A group ID cannot identify the users who triggered a reply.
       // Legacy group rows have no sender evidence and must fail closed.
@@ -137,6 +139,7 @@ export async function flushOutbox(
         row.id,
       );
       delivered = true;
+      if (sent.messageId && row.agent_run_id !== null) cronReport = text;
     } catch (error) {
       if (error instanceof ChannelOffline) {
         store.run(
@@ -162,6 +165,8 @@ export async function flushOutbox(
         row.id,
       );
     }
+    if (cronReport !== undefined && row.schedule_id !== null)
+      cronDelivered?.(row.chat_id, row.schedule_id, cronReport);
     if (delivery) {
       deliveries.delete(row.id);
       if (delivery.active()) delivery.done(row.id, delivered);

@@ -90,6 +90,87 @@ test("lookup by id is scoped and expires with search", (t) => {
   assert.equal(history.read(scope, id!, 91 * day), undefined);
 });
 
+test("Smart Cron context is scoped to deliveries within the window after the previous user message", (t) => {
+  const { history } = fixture(t);
+  const now = 3 * day;
+  history.append(
+    scope,
+    "assistant",
+    "Before the prior user message",
+    now - 10,
+    1,
+  );
+  history.append(scope, "user", "Prior message", now - 9);
+  history.append(scope, "assistant", "Outside the time window", now - day, 2);
+  history.append(scope, "assistant", "Not a cron delivery", now - 7);
+  const delivery = history.append(
+    scope,
+    "assistant",
+    "Today's status",
+    now - 2,
+    3,
+  )!;
+  const before = history.append(scope, "user", "First in the batch", now - 1)!;
+  const between = history.append(scope, "assistant", "Latest status", now, 3)!;
+  const through = history.append(scope, "user", "Last in the batch", now)!;
+  history.append(scope, "assistant", "After the batch", now, 3);
+  assert.deepEqual(
+    history.cronDeliveries(scope, before, through, 0, now - day),
+    [
+      { id: between, text: "Latest status", at: now, cronId: 3 },
+      { id: delivery, text: "Today's status", at: now - 2, cronId: 3 },
+    ],
+  );
+  for (const key of Object.keys(scope))
+    assert.deepEqual(
+      history.cronDeliveries(
+        { ...scope, [key]: "other" },
+        before,
+        through,
+        0,
+        now - day,
+      ),
+      [],
+    );
+  assert.deepEqual(
+    history.cronDeliveries(scope, before, through, between, now - day),
+    [],
+  );
+  assert.deepEqual(
+    history.relevant(scope, "status", through, now, { id: 0, at: 0 }),
+    [],
+  );
+  assert.ok(
+    history
+      .recent(scope, 0, through, now, 12)
+      .every((row) => !row.text.includes("status")),
+  );
+});
+
+test("existing SQLite transcripts gain the Smart Cron marker without losing history", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE transcripts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      bot TEXT NOT NULL, channel TEXT NOT NULL, chat_id TEXT NOT NULL, sender_id TEXT NOT NULL,
+      role TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL
+    );
+    INSERT INTO transcripts(bot,channel,chat_id,sender_id,role,text,at)
+      VALUES ('alpha','telegram','42','42','user','Legacy note',1);
+  `);
+  const history = new Transcript(db);
+  const id = history.append(scope, "assistant", "Cron report", 2, 7)!;
+  assert.deepEqual(new Transcript(db).read(scope, id, 3), {
+    id,
+    role: "assistant",
+    text: "Cron report",
+    at: 2,
+    cronId: 7,
+  });
+  assert.equal(history.read(scope, 1, 3)?.text, "Legacy note");
+});
+
 test("relevant excerpts are scoped, bounded and match whole references before the current turn", (t) => {
   const { history } = fixture(t);
   const append = (text: string, at = 90 * day) =>
