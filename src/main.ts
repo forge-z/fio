@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
+import { prepareInbound } from "./a2a/inbound.js";
 import {
   prefixed,
   type Channel,
@@ -278,16 +279,41 @@ async function runPrepared(
     bots: RunnableBot[],
     meta: { yamlDigest?: string; reservedPaths?: string[] } = {},
   ) {
+    const serve = file ? config.a2a.serve : undefined;
+    const bot = serve && bots.find(({ bot }) => bot.name === serve.bot)?.bot;
+    if (serve && !bot)
+      throw new Error("The configured A2A bot is not runnable.");
+    const a2a =
+      serve && bot
+        ? prepareInbound(serve, bot, config.bots, config.dataDir)
+        : undefined;
     const web = bots.length
       ? await startWeb(config.dataDir, process.env)
       : undefined;
-    return { config, bots, web, ...meta };
+    return { config, bots, web, a2a, ...meta };
   }
   const relays: Relay[] = [];
+  let inbound:
+    | Awaited<ReturnType<ReturnType<typeof prepareInbound>["listen"]>>
+    | undefined;
   async function stop() {
-    await Promise.all(
-      relays.splice(0).map((relay) => relay.stop().catch(() => undefined)),
-    );
+    const closing = inbound?.close();
+    inbound = undefined;
+    await Promise.all([
+      closing,
+      ...relays.splice(0).map((relay) => relay.stop().catch(() => undefined)),
+    ]);
+  }
+  async function startInbound({ a2a }: Awaited<ReturnType<typeof prepare>>) {
+    if (!a2a) return;
+    try {
+      inbound = await a2a.listen();
+      stamp().info("Inbound A2A listener started.");
+    } catch (error) {
+      throw new Error("Could not bind the inbound A2A listener.", {
+        cause: error,
+      });
+    }
   }
   async function start({
     config,
@@ -350,15 +376,22 @@ async function runPrepared(
     }
     publishReadiness();
   }
-  let active: Awaited<ReturnType<typeof prepare>>;
+  const activeAtStartup = await prepare(
+    config,
+    bots,
+    file ? snapshot(file, config) : {},
+  ).catch((error) => {
+    store.close();
+    throw error;
+  });
+  let active = activeAtStartup;
   try {
-    active = await prepare(config, bots, file ? snapshot(file, config) : {});
     await start(active);
-    if (!relays.length) {
-      active.web?.close();
-      throw new Error("No bot started.");
-    }
+    if (!relays.length) throw new Error("No bot started.");
+    await startInbound(active);
   } catch (error) {
+    await stop();
+    active.web?.close();
     store.close();
     throw error;
   }
@@ -467,12 +500,17 @@ async function runPrepared(
       clearTimeout(timer);
     }
     await stop();
-    await start(candidate);
-    if (relays.length !== runnable.length) {
+    try {
+      await start(candidate);
+      if (relays.length !== runnable.length)
+        throw new Error("Could not start all bots.");
+      await startInbound(candidate);
+    } catch (error) {
       await stop();
       candidate.web?.close();
       await start(active);
-      throw new Error("Could not start all bots.");
+      await startInbound(active);
+      throw error;
     }
     active.web?.close();
     active = candidate;

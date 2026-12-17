@@ -26,8 +26,24 @@
 #       endpoint: https://researcher.example/a2a
 #       token_env: A2A_RESEARCHER_TOKEN
 #       # allow_private: true
+#
+#   # Optional inbound A2A 1.0 listener. Omit serve to disable it.
+#   serve:
+#     bot: a2a-responder # add the dedicated, gateway-less bot below
+#     bind: "127.0.0.1:9900" # default; put TLS in front for remote access
+#     public_url: https://responder.example/a2a
+#     skill_description: Answers questions about public documentation.
+#     allow:
+#       researcher:
+#         token_env: A2A_IN_RESEARCHER_TOKEN # required even on loopback
 
 bots:
+  # Dedicated inbound A2A bot (no channel, no MCP servers):
+  # - name: a2a-responder
+  #   agent:
+  #     command: npx
+  #     args: ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"]
+
   # Claude Code through its ACP adapter, on Telegram.
   - name: claude
     timezone: Europe/Lisbon

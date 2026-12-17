@@ -13,6 +13,7 @@
  * - FAKE_AUTH_REQUIRED=1: `session/new` fails with ACP auth_required (-32000).
  * - FAKE_AGENT_INFO=name@version: overrides the advertised agentInfo.
  * - FAKE_REJECT_MCP=1: `session/new` fails whenever MCP servers are passed.
+ * - FAKE_REJECT_ENV: comma-separated variables that must not reach the agent.
  * - FAKE_SCRIPT: JSON steps for every prompt: a string is one message chunk,
  *   `{tool}` a tool call and `{thought}` a thought chunk. `{waitFor}` marks
  *   a blocked tool and waits for the named file or cancellation. Later steps
@@ -176,6 +177,12 @@ const app = acp
       throw new acp.RequestError(-32000, "Authentication synthetic-secret");
     if (process.env.FAKE_REJECT_MCP === "1" && params.mcpServers.length)
       throw new acp.RequestError(-32602, "bad mcp synthetic-secret");
+    if (
+      process.env.FAKE_REJECT_ENV?.split(",").some((name) =>
+        Object.hasOwn(process.env, name),
+      )
+    )
+      throw new acp.RequestError(-32602, "unexpected environment variable");
     filesServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-files" && "command" in s,
     );
