@@ -169,21 +169,74 @@ test("revoked queued tasks never start the agent or send a result", () =>
     }
   }));
 
-for (const [name, env, choices, text] of [
-  ["crash", {}, {}, "CRASH"],
+for (const [name, env, choices, text, reason] of [
+  ["crash", {}, {}, "CRASH", "Agent exited before completing the task."],
   [
     "missing model",
     { FAKE_OPTIONS: "yes" },
     { model: "autopilot" },
     "bad choice",
+    "Agent failed during session setup: requested model or effort could not be applied.",
   ],
-  ["adapter error", { FAKE_ERROR: "1" }, {}, "credentials"],
+  [
+    "adapter error",
+    { FAKE_ERROR: "1" },
+    {},
+    "credentials",
+    "Agent failed during agent turn: invalid parameters.",
+  ],
+  [
+    "unauthenticated harness",
+    { FAKE_AUTH_REQUIRED: "1" },
+    {},
+    "credentials",
+    "Agent failed during session setup: authentication required.",
+  ],
+  [
+    "failed tool without final output",
+    {
+      FAKE_UPDATES: JSON.stringify([
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "exec",
+          title: "synthetic-secret",
+          kind: "execute",
+          status: "in_progress",
+        },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "exec",
+          status: "failed",
+          rawOutput: "synthetic-secret",
+        },
+      ]),
+    },
+    {},
+    "task",
+    "Agent returned no final response after a failed execute tool call.",
+  ],
 ] as const)
   test(
     "scheduled " + name + " fails safely without retry or partial output",
     () =>
       withDir("fio-fail-", async (dir) => {
-        const h = await harness(dir, fakeBot(dir, {}, env));
+        const h = await harness(
+          dir,
+          fakeBot(
+            dir,
+            {
+              mcpServers: [
+                {
+                  name: "test",
+                  command: "fake-local",
+                  args: [],
+                  env: { TEST: "synthetic-secret" },
+                },
+              ],
+            },
+            env,
+          ),
+        );
         try {
           createSchedule(h.store, scope, text, once, T0, choices);
           h.clock.now = due;
@@ -193,13 +246,17 @@ for (const [name, env, choices, text] of [
           assert.equal(history.length, 1);
           assert.equal(history[0].state, "failed");
           assert.ok(history[0].error);
+          assert.equal(history[0].error, reason);
           assert.equal(h.channel.sent.length, 1);
           assert.match(h.channel.texts()[0], /failed/i);
           assert.doesNotMatch(
             JSON.stringify([h.channel.sent, history, h.logs]),
             /synthetic-secret|partial |CRASH|bad choice/,
           );
-          assert.equal(prompts(dir).length, choices.model ? 0 : 1);
+          assert.equal(
+            prompts(dir).length,
+            choices.model || name === "unauthenticated harness" ? 0 : 1,
+          );
         } finally {
           await h.close();
         }

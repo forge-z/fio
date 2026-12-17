@@ -6,6 +6,15 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+function toolKind(kind: string | undefined | null) {
+  return kind &&
+    /^(?:read|edit|execute|delete|move|search|fetch|think|switch_mode|other)$/.test(
+      kind,
+    )
+    ? kind
+    : undefined;
+}
+
 export class ScheduledOutput {
   text = "";
   denied = false;
@@ -13,12 +22,17 @@ export class ScheduledOutput {
   private progressIds = new Set<string>();
   private pending = new Set<string>();
   private seen = new Set<string>();
+  private failedTool?: string;
   private lastTool?: {
     id: string;
     kind: string;
     startedAt?: number;
     endedAt?: number;
   };
+
+  get lastFailedTool() {
+    return this.failedTool;
+  }
 
   lastToolTiming() {
     const tool = this.lastTool;
@@ -68,13 +82,7 @@ export class ScheduledOutput {
       if (!terminal) this.pending.add(id);
       this.lastTool = {
         id,
-        kind:
-          update.kind &&
-          /^(?:read|edit|execute|delete|move|search|fetch|think|switch_mode|other)$/.test(
-            update.kind,
-          )
-            ? update.kind
-            : "other",
+        kind: toolKind(update.kind) ?? "other",
         startedAt: terminal ? undefined : performance.now(),
       };
     }
@@ -82,6 +90,10 @@ export class ScheduledOutput {
       this.pending.delete(id);
       if (this.lastTool?.id === id) this.lastTool.endedAt ??= performance.now();
     }
+    if (update.status === "failed")
+      this.failedTool =
+        toolKind(update.kind) ??
+        (this.lastTool?.id === id ? this.lastTool.kind : "other");
 
     const result = record(update.rawOutput);
     const wrapped = Object.hasOwn(result, "error") ? record(result.result) : {};

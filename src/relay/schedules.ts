@@ -1,7 +1,11 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited } from "../agents/acp.js";
 import { acpFailureReason, AgentTimeout } from "../agents/errors.js";
-import { SessionSetupError } from "../agents/options.js";
+import {
+  AgentSessionError,
+  ChoiceError,
+  SessionSetupError,
+} from "../agents/options.js";
 import type { Channel, InboundMessage, Logger } from "../channels/channel.js";
 import { cronMenu, pruneCronMenus } from "../channels/telegram-crons.js";
 import { DEFAULT_TASK_TIMEOUT_MINUTES, type BotConfig } from "../config.js";
@@ -343,6 +347,7 @@ export class ScheduleController {
     let sessionId: string | undefined;
     let agent: AcpAgent | undefined;
     let notice: string | undefined;
+    let phase = "harness initialization";
     const withNotice = (error: string) =>
       notice ? error + "\n\n" + notice : error;
     const output = new ScheduledOutput();
@@ -367,6 +372,7 @@ export class ScheduleController {
       // it on cancellation without cancelling the other callers' refresh.
       const { signal } = controller;
       signal.throwIfAborted();
+      phase = "MCP setup";
       const resolved = await Promise.race([
         this.host.mcpServers(agent, undefined, signal),
         new Promise<never>((_, reject) => {
@@ -378,9 +384,11 @@ export class ScheduleController {
       signal.throwIfAborted();
       if (!allowed()) return unavailable();
       notice = resolved.notice;
+      phase = "session setup";
       ({ sessionId } = await agent.newSession(
         this.host.bot.agent.cwd,
         resolved.servers,
+        signal,
       ));
       if (!allowed()) return unavailable();
       // Read-only: the cron prompt is never captured as the owner's words.
@@ -412,6 +420,7 @@ export class ScheduleController {
         "",
         run.text,
       ].join("\n");
+      phase = "agent turn";
       const response = await agent.prompt(
         sessionId,
         [{ type: "text", text }],
@@ -447,7 +456,16 @@ export class ScheduleController {
         };
       const raw = report ?? final;
       if (!raw)
-        return { ...metadata, error: withNotice("Empty agent response") };
+        return {
+          ...metadata,
+          error: withNotice(
+            output.lastFailedTool
+              ? output.lastFailedTool === "other"
+                ? "Agent returned no final response after a failed tool call."
+                : `Agent returned no final response after a failed ${output.lastFailedTool} tool call.`
+              : "Empty agent response",
+          ),
+        };
       if (raw === "NOTHING")
         return {
           ...metadata,
@@ -482,16 +500,29 @@ export class ScheduleController {
               }
             : unavailable()),
         };
+      const cause =
+        !agent && error instanceof Error && error.cause ? error.cause : error;
+      const reason =
+        cause instanceof AgentTimeout ||
+        (cause instanceof SessionSetupError &&
+          cause.message === "Agent session setup timed out.")
+          ? "request timed out"
+          : cause instanceof ChoiceError
+            ? "requested model or effort could not be applied"
+            : cause instanceof AgentSessionError
+              ? cause.reason
+              : cause instanceof SessionSetupError && phase === "MCP setup"
+                ? "could not prepare the configured MCP tools"
+                : cause instanceof Error &&
+                    cause.message === "Agent resource not found."
+                  ? "resource not found"
+                  : acpFailureReason(cause);
       return {
         sessionId,
         error: withNotice(
-          error instanceof AgentExited
+          cause instanceof AgentExited
             ? "Agent exited before completing the task."
-            : error instanceof AgentTimeout
-              ? "Agent request timed out."
-              : error instanceof SessionSetupError
-                ? "Agent session setup failed."
-                : `Could not run the task: ${acpFailureReason(error)}.`,
+            : `Agent failed during ${phase}: ${reason}.`,
         ),
       };
     } finally {

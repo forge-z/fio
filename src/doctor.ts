@@ -22,6 +22,8 @@ import { readSecret, secretKind } from "./secrets.js";
 const SAMPLE_SIZE = 10;
 const STUCK_MS = 5 * 60_000;
 const HIDDEN = "recorded detail withheld";
+const UNKNOWN_RUN_CAUSE =
+  "Cause unavailable: unclassified stored diagnostic (details omitted).";
 const configUsage = "Usage: fio doctor [--config fio.yaml] [--json]";
 
 const runErrors = new Set([
@@ -39,7 +41,6 @@ const runErrors = new Set([
   "Agent request timed out.",
   "Agent session setup failed.",
   "Agent exited before completing the task.",
-  "Could not run the task. Check the agent and its configuration.",
 ]);
 const readinessReasons = new Set([
   "waiting for first successful poll",
@@ -139,6 +140,34 @@ function runError(value: unknown) {
   if (typeof value !== "string" || !value) return null;
   const [diagnostic] = value.split("\n\n", 1);
   if (
+    diagnostic ===
+    "Could not run the task. Check the agent and its configuration."
+  )
+    return "Harness request failed (the original failure was not recorded).";
+  const failedTool =
+    /^Scheduled (?:(read|edit|execute|delete|move|search|fetch) )?tool: execution failed\.$/.exec(
+      diagnostic,
+    );
+  if (failedTool)
+    return failedTool[1]
+      ? "Harness reported a failed " +
+          failedTool[1] +
+          " tool call (no tool error detail was recorded)."
+      : "Harness reported a failed tool call (no tool error detail was recorded).";
+  if (
+    /^MCP credentials are unavailable for servers? \d+(?:, \d+)* in \/status\. Check this bot's MCP settings\.$/.test(
+      diagnostic,
+    )
+  )
+    return "Configured MCP credentials were unavailable.";
+  const timeout = /^Agent task timed out after \d{1,4} min\./.exec(diagnostic);
+  if (timeout)
+    return /^(?: Last tool: (?:read|edit|execute|delete|move|search|fetch|think|switch_mode|other) \(\d{1,9} ms(?:, still running)?\)\.)?$/.test(
+      diagnostic.slice(timeout[0].length),
+    )
+      ? diagnostic
+      : timeout[0];
+  if (
     runErrors.has(diagnostic) ||
     /^Agent stopped: (?:max_tokens|max_turn_requests|refusal|cancelled)$/.test(
       diagnostic,
@@ -146,26 +175,29 @@ function runError(value: unknown) {
     /^Agent stopped before completing the turn: (?:max_tokens|max_turn_requests|refusal|cancelled|unknown stop reason)\.$/.test(
       diagnostic,
     ) ||
-    /^Agent task timed out after \d{1,4} min\.(?: Last tool: (?:read|edit|execute|delete|move|search|fetch|think|switch_mode|other) \(\d{1,9} ms(?:, still running)?\)\.)?$/.test(
-      diagnostic,
-    ) ||
     /^Could not run the task: (?:authentication required|resource not found|method not supported|invalid parameters|internal agent error|agent returned an error|ACP request failed)\.$/.test(
       diagnostic,
     ) ||
-    /^Scheduled (?:(?:read|edit|execute|delete|move|search|fetch) )?tool: (?:permission denied|partial result|result rejected|execution unfinished|execution failed)\.$/.test(
+    /^Agent failed during (?:harness initialization|MCP setup|session setup|agent turn): (?:request timed out|requested model or effort could not be applied|could not prepare the configured MCP tools|agent exited or disconnected|authentication required|resource not found|method not supported|invalid parameters|internal agent error|agent returned an error|ACP request failed)\.$/.test(
+      diagnostic,
+    ) ||
+    /^Agent returned no final response after a failed (?:(?:read|edit|execute|delete|move|search|fetch|think|switch_mode) )?tool call\.$/.test(
+      diagnostic,
+    ) ||
+    /^Scheduled (?:(?:read|edit|execute|delete|move|search|fetch) )?tool: (?:permission denied|partial result|result rejected|execution unfinished)\.$/.test(
       diagnostic,
     )
   )
     return diagnostic;
-  return HIDDEN;
+  return UNKNOWN_RUN_CAUSE;
 }
 
 function readRunHistory(db: DatabaseSync, now: number) {
   try {
     const rows = db
       .prepare(
-        `SELECT id, state, updated_at, error FROM agent_runs
-       WHERE state IN ('failed', 'unverified', 'uncertain')
+        `SELECT id, schedule_id, state, updated_at, duration_ms, error FROM agent_runs
+       WHERE state IN ('failed', 'unverified', 'uncertain', 'silent')
        ORDER BY updated_at DESC, id DESC LIMIT ?`,
       )
       .all(SAMPLE_SIZE);
@@ -176,7 +208,7 @@ function readRunHistory(db: DatabaseSync, now: number) {
       .get();
     const overdue = db
       .prepare(
-        `SELECT id, updated_at FROM agent_runs WHERE state='running'
+        `SELECT id, schedule_id, updated_at FROM agent_runs WHERE state='running'
          AND updated_at <= ? - ${hasTimeout ? "coalesce(timeout_minutes, ?)" : "?"} * 60000
          ORDER BY updated_at ASC, id ASC LIMIT ?`,
       )
@@ -185,16 +217,29 @@ function readRunHistory(db: DatabaseSync, now: number) {
       status: "readable",
       overdue: overdue.map((row) => ({
         id: Number(row.id),
+        scheduleId: Number(row.schedule_id),
         startedAt: time(row.updated_at),
       })),
       recent: rows.map((row) => ({
         id: Number(row.id),
+        scheduleId: Number(row.schedule_id),
         state:
-          row.state === "failed" || row.state === "unverified"
+          row.state === "failed" ||
+          row.state === "unverified" ||
+          row.state === "silent"
             ? row.state
             : "uncertain",
         updatedAt: time(row.updated_at),
-        error: runError(row.error),
+        durationMs:
+          typeof row.duration_ms === "number" &&
+          Number.isSafeInteger(row.duration_ms) &&
+          row.duration_ms >= 0
+            ? row.duration_ms
+            : null,
+        error:
+          row.state === "silent"
+            ? "No completion report (legacy silent outcome; result unverified)."
+            : runError(row.error),
       })),
     } as const;
   } catch {
@@ -455,16 +500,16 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
   if (sqlite.status === "readable") {
     const { runs, outbox } = sqlite;
     lines.push(
-      `  Smart Cron runs: ${runs.status === "readable" ? `${runs.recent.length} recent failed, unverified or uncertain` : runs.status}`,
+      `  Smart Cron runs: ${runs.status === "readable" ? `${runs.recent.length} recent failed, unverified, uncertain or silent` : runs.status}`,
     );
     for (const run of runs.recent)
       lines.push(
-        `    #${run.id} ${run.state}${run.updatedAt ? ` at ${run.updatedAt}` : ""}: ${run.error ?? "no recorded error"}`,
+        `    #${run.id} (schedule #${run.scheduleId}) ${run.state}${run.durationMs !== null ? ` after ${run.durationMs / 1000}s` : ""}${run.updatedAt ? ` at ${run.updatedAt}` : ""}: ${run.error ?? "Cause was not recorded."}`,
       );
     if (runs.status === "readable")
       for (const run of runs.overdue)
         lines.push(
-          `    #${run.id} still running past its timeout${run.startedAt ? ` (started at ${run.startedAt})` : ""}`,
+          `    #${run.id} still running past its timeout (schedule #${run.scheduleId}${run.startedAt ? `, started at ${run.startedAt}` : ""})`,
         );
     lines.push(
       `  Outbox: ${outbox.status === "readable" ? `${outbox.pending} pending, ${outbox.sending} sending (${outbox.stuck} stuck for at least 5 min)` : outbox.status}`,

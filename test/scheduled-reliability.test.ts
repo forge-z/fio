@@ -80,7 +80,8 @@ const diagnostics: Record<string, string> = {
   denied: "Scheduled tool permission denied.",
   "terminal interruption":
     "Agent stopped before completing the turn: max_tokens.",
-  "no final after failure": "Empty agent response",
+  "no final after failure":
+    "Agent returned no final response after a failed tool call.",
   unfinished: "Empty agent response",
   "parallel unfinished": "Empty agent response",
   "pending update without initial call": "Empty agent response",
