@@ -1,8 +1,12 @@
 // Sectioned setup: sections stage drafts, and only root s applies them once.
 import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
 import {
+  DEFAULT_TASK_TIMEOUT_MINUTES,
   inspectConfig,
+  MAX_TASK_TIMEOUT_MINUTES,
   parseConfigDocument,
   removeLegacyA2a,
   type BotConfig,
@@ -61,6 +65,94 @@ export async function guidedSetup(
   let explicit = new Map<number, boolean>();
   let harnesses: HarnessDraft | undefined;
   let web: { initial: WebSettings; draft: WebSettings } | undefined;
+
+  async function cronSection() {
+    const database = join(before.dataDir, "fio.sqlite");
+    if (!existsSync(database)) {
+      console.log("No Smart Cron tasks found.");
+      return;
+    }
+    const db = new DatabaseSync(database, { readOnly: true });
+    const rows = (() => {
+      try {
+        return db
+          .prepare(
+            "SELECT id,bot FROM schedules WHERE kind='agent' ORDER BY id",
+          )
+          .all() as { id: number; bot: string }[];
+      } finally {
+        db.close();
+      }
+    })();
+    const names = preview(doc).bots.map((bot) => bot.name);
+    const tasks = rows.flatMap(({ id, bot }) => {
+      const name = bot.slice(bot.lastIndexOf(":") + 1);
+      const index = names.indexOf(name);
+      return index === -1 ? [] : [{ id, name, index }];
+    });
+    if (!tasks.length) {
+      console.log("No Smart Cron tasks found.");
+      return;
+    }
+    const work = doc.clone();
+    const path = (index: number) => [
+      "bots",
+      index,
+      "smart_cron_timeout_minutes",
+    ];
+    const overrides = (index: number): Record<number, number> => {
+      const node = work.getIn(path(index), true);
+      return isMap(node) ? node.toJSON() : {};
+    };
+    for (;;) {
+      console.log("\nSmart Cron timeouts");
+      for (const task of tasks) {
+        const minutes = overrides(task.index)[task.id];
+        console.log(
+          `#${task.id} · ${task.name} · ${minutes ?? DEFAULT_TASK_TIMEOUT_MINUTES} min${minutes == null ? " (default)" : ""}`,
+        );
+      }
+      console.log(SECTION_END);
+      const choice = (await io.ask("Schedule ID")).trim();
+      if (sectionAction(choice) === "back") return;
+      if (sectionAction(choice) === "save") {
+        doc = work;
+        return;
+      }
+      const task = tasks.find(
+        (task) => /^[1-9]\d*$/.test(choice) && task.id === Number(choice),
+      );
+      if (!task) {
+        if (choice) console.log("Invalid schedule ID.");
+        continue;
+      }
+      const answer = (
+        await io.ask(
+          `Timeout in minutes (1-${MAX_TASK_TIMEOUT_MINUTES}; default resets to ${DEFAULT_TASK_TIMEOUT_MINUTES}; Enter keeps current)`,
+        )
+      )
+        .trim()
+        .toLowerCase();
+      if (!answer) continue;
+      const minutes = answer === "default" ? null : Number(answer);
+      if (
+        minutes !== null &&
+        (!/^[1-9]\d*$/.test(answer) || minutes > MAX_TASK_TIMEOUT_MINUTES)
+      ) {
+        console.log("Invalid timeout.");
+        continue;
+      }
+      const values = overrides(task.index);
+      if (minutes === null) delete values[task.id];
+      else values[task.id] = minutes;
+      if (!Object.keys(values).length) work.deleteIn(path(task.index));
+      else {
+        const node = work.createNode(values);
+        if (isMap(node)) node.flow = true;
+        work.setIn(path(task.index), node);
+      }
+    }
+  }
 
   // Files already published this session that still need a restart.
   const written: string[] = [];
@@ -425,7 +517,8 @@ export async function guidedSetup(
           console.log,
         );
         if (next) web.draft = next;
-      } else if (choice) console.log("Invalid choice.");
+      } else if (choice === "4") await cronSection();
+      else if (choice) console.log("Invalid choice.");
     } catch (error) {
       io.signal?.throwIfAborted();
       console.log(message(error));

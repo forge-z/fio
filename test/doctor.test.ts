@@ -10,6 +10,8 @@ import { SECRET, STDIO_MCP } from "./fixtures/mcp-fakes.js";
 import { TSX, withDir } from "./helpers.js";
 
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+const unclassified =
+  "Cause unavailable: unclassified stored diagnostic (details omitted).";
 
 function doctor(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
   return spawnSync(
@@ -202,7 +204,7 @@ test("doctor is paste-safe in both formats and reads live and checkpointed SQLit
         [
           ["uncertain", "Interrupted while running"],
           ["unverified", "Scheduled read tool: partial result."],
-          ["failed", "recorded detail withheld"],
+          ["failed", unclassified],
         ],
       );
       assert.deepEqual(
@@ -261,7 +263,6 @@ test("doctor is paste-safe in both formats and reads live and checkpointed SQLit
 
 test("doctor reports fixed Smart Cron errors without dynamic notices or raw details", () =>
   withDir("fio-doctor-crons-", async (dir) => {
-    const withheld = "recorded detail withheld";
     const cases = [
       [
         "Scheduled chat is no longer authorized.",
@@ -282,8 +283,8 @@ test("doctor reports fixed Smart Cron errors without dynamic notices or raw deta
         `Could not run the task: authentication required.\n\n${SECRET}`,
         "Could not run the task: authentication required.",
       ],
-      [`Could not run the task: ${SECRET}.`, withheld],
-      [`Agent stopped before completing the turn: ${SECRET}.`, withheld],
+      [`Could not run the task: ${SECRET}.`, unclassified],
+      [`Agent stopped before completing the turn: ${SECRET}.`, unclassified],
       [null, null],
     ] as const;
     const store = new Store(join(dir, "fio.sqlite"));
@@ -311,6 +312,91 @@ test("doctor reports fixed Smart Cron errors without dynamic notices or raw deta
       cases.map(([, expected]) => expected).reverse(),
     );
     assert.ok(!report.stdout.includes(SECRET));
+  }));
+
+test("doctor exposes overdue runs and safe timeout metadata without exposing tool data", () =>
+  withDir("fio-doctor-cron-timeout-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const now = Date.now();
+    const timeout =
+      "Agent task timed out after 30 min. Last tool: execute (1234 ms, still running).";
+    try {
+      for (const [id, state, age, minutes, reason] of [
+        [1, "running", 16, null, null],
+        [2, "running", 16, 30, null],
+        [3, "running", 31, 30, null],
+        [4, "queued", 31, null, null],
+        [5, "failed", 1, 30, timeout + "\n\n" + SECRET],
+        [
+          6,
+          "failed",
+          1,
+          30,
+          "Agent task timed out after 30 min. Last tool: " +
+            SECRET +
+            " (500 ms).",
+        ],
+        [7, "silent", 2, null, null],
+        [8, "failed", 2, null, "Scheduled execute tool: execution failed."],
+        [
+          9,
+          "failed",
+          2,
+          null,
+          "Could not run the task. Check the agent and its configuration.",
+        ],
+        [
+          10,
+          "failed",
+          2,
+          null,
+          "Agent failed during agent turn: invalid parameters.",
+        ],
+      ] as const)
+        store.run(
+          `INSERT INTO agent_runs
+             (id,bot,chat_id,schedule_id,text,trigger,state,created_at,updated_at,timeout_minutes,error,duration_ms)
+           VALUES (?,'test','chat',?,'task','manual',?,?,?,?,?,?)`,
+          id,
+          id,
+          state,
+          now - age * 60_000,
+          now - age * 60_000,
+          minutes,
+          reason,
+          state === "silent" ? 60_000 : null,
+        );
+    } finally {
+      store.close();
+    }
+    const env = { FIO_DATA_DIR: dir };
+    const result = doctor(dir, ["--json"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const { recent, overdue } = JSON.parse(result.stdout).sqlite.runs;
+    assert.deepEqual(
+      overdue.map((run: { id: number }) => run.id),
+      [3, 1],
+    );
+    assert.deepEqual(
+      recent.map((run: { error: string }) => run.error),
+      [
+        "Agent task timed out after 30 min.",
+        timeout,
+        "Agent failed during agent turn: invalid parameters.",
+        "Harness request failed (the original failure was not recorded).",
+        "Harness reported a failed execute tool call (no tool error detail was recorded).",
+        "No completion report (legacy silent outcome; result unverified).",
+      ],
+    );
+    assert.ok(!result.stdout.includes(SECRET));
+    const rendered = doctor(dir, [], env);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    assert.match(rendered.stdout, /#3 still running past its timeout/);
+    assert.match(
+      rendered.stdout,
+      /#7 \(schedule #7\) silent after 60s.*No completion report/,
+    );
+    assert.ok(rendered.stdout.includes(timeout));
   }));
 
 test("doctor reports missing files without creating them, and sanitizes invalid config and arguments", () =>

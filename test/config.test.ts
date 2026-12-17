@@ -17,6 +17,27 @@ import { withDir } from "./helpers.js";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const options = { env: {}, baseDir: "/srv/fio" };
 
+test("Smart Cron timeout overrides map schedule IDs to whole minutes", () => {
+  const config = (setting: string) =>
+    parseConfig(
+      `bots: [{ name: Editor, agent: { command: node }, smart_cron_timeout_minutes: ${setting} }]`,
+      options,
+    );
+  assert.deepEqual(config("{7: 30, 11: 45}").bots[0].smartCronTimeoutMinutes, {
+    7: 30,
+    11: 45,
+  });
+  for (const invalid of [
+    "30",
+    "{0: 30}",
+    "{7: 0}",
+    "{7: 30.5}",
+    "{7: 1441}",
+    "{7: '30'}",
+  ])
+    assert.throws(() => config(invalid), /smart_cron_timeout_minutes/);
+});
+
 test("non-map config keeps the invalid-config diagnostic", () => {
   for (const text of ["", "invalid", "[]"])
     assert.throws(

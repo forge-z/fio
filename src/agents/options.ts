@@ -5,6 +5,17 @@ import { acpFailureReason } from "./errors.js";
 /** A local setup failure must never trigger the relay's missing-session fallback. */
 export class SessionSetupError extends Error {}
 
+export class AgentSessionError extends SessionSetupError {
+  readonly reason: string;
+
+  constructor(cause: unknown) {
+    super(
+      "Agent could not open the session. Check MCP configuration and agent authentication.",
+    );
+    this.reason = acpFailureReason(cause);
+  }
+}
+
 /** Only Fio's fixed choice diagnostics may be shown in guided setup. */
 export class ChoiceError extends SessionSetupError {}
 

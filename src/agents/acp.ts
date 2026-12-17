@@ -1,9 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { AgentExited, AgentTimeout } from "./errors.js";
+import { AgentExited, AgentPromptError, AgentTimeout } from "./errors.js";
 import { McpOauthProxy } from "./mcp-proxy.js";
-import { applyChoices, SessionSetupError, type Choices } from "./options.js";
+import {
+  AgentSessionError,
+  applyChoices,
+  SessionSetupError,
+  type Choices,
+} from "./options.js";
 import type { Logger } from "../channels/channel.js";
 
 export { AgentExited };
@@ -236,9 +241,7 @@ export class AcpAgent {
       if (error instanceof acp.RequestError && error.code === -32002)
         throw new Error("Agent resource not found.");
       if (this.hasMcpSecrets && !(error instanceof AgentExited))
-        throw new SessionSetupError(
-          "Agent could not open the session. Check MCP configuration and agent authentication.",
-        );
+        throw new AgentSessionError(error);
       throw error;
     }
   }
@@ -339,9 +342,7 @@ export class AcpAgent {
       };
     } catch (error) {
       if (this.hasMcpSecrets && !(error instanceof AgentExited))
-        throw new Error(
-          "Agent prompt failed. Details withheld to protect MCP credentials.",
-        );
+        throw new AgentPromptError(error);
       throw error;
     } finally {
       if (this.collectors.get(sessionId) === collector)

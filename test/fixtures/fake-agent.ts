@@ -561,6 +561,17 @@ const app = acp
         return { stopReason: "end_turn" };
       }
       if (text.includes("SLOW")) {
+        if (process.env.FAKE_SLOW_TOOL)
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "slow",
+              kind: "execute",
+              title: "synthetic-secret",
+              status: "in_progress",
+            },
+          });
         const stopped = await new Promise<boolean>((resolve) => {
           const timer = setTimeout(() => resolve(false), 5000);
           cancel.signal.addEventListener("abort", () => {

@@ -88,7 +88,7 @@ const firstClaude = ["1", "1", "2", "work"];
 const addClaude = firstClaude;
 for (const first of [true, false]) {
   test(
-    "English setup root has three sections and exits without writes, first=" +
+    "English setup root lists all sections and exits without writes, first=" +
       first,
     async () =>
       withDir("fio-root-", async (dir) => {
@@ -110,6 +110,7 @@ for (const first of [true, false]) {
             "1 - Harnesses",
             "2 - Bots",
             "3 - Search & extract",
+            "4 - Smart Cron timeouts",
             "s - Save and restart",
           ],
         );

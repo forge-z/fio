@@ -10,8 +10,18 @@ export class AgentExited extends Error {
 
 export class AgentTimeout extends Error {}
 
+export class AgentPromptError extends Error {
+  readonly reason: string;
+
+  constructor(cause: unknown) {
+    super("Agent prompt failed. Details withheld to protect MCP credentials.");
+    this.reason = acpFailureReason(cause);
+  }
+}
+
 /** Never include agent messages, error data or request arguments. */
 export function acpFailureReason(error: unknown) {
+  if (error instanceof AgentPromptError) return error.reason;
   if (error instanceof AgentExited) return "agent exited or disconnected";
   if (error instanceof AgentTimeout) return "request timed out";
   if (error instanceof RequestError) {

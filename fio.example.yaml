@@ -39,6 +39,8 @@ bots:
       max_context_tokens: 100000
     approvals:
       timeout_minutes: 10
+    # Optional overrides by Smart Cron schedule ID (default: 15 minutes).
+    # smart_cron_timeout_minutes: { 7: 30 }
     progress_messages: false
     # Optional operator persona read once at start from <data_dir>/souls/<name>.md
     # (regular file, at most 2048 bytes, not writable by group or others).
