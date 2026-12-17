@@ -10,11 +10,17 @@ Declare peers under top-level `a2a.peers` in `fio.yaml` and grant specific peers
 
 ```yaml
 a2a:
+  # Optional: exact DNS hostnames allowed to resolve to Tailscale (100.64.0.0/10)
+  # or private LAN/Docker IPs (10/8, 172.16/12, 192.168/16, fc00::/7).
+  private_hosts:
+    - peer.forgez.me
   peers:
     researcher:
       card_url: https://researcher.example/.well-known/agent-card.json
       endpoint: https://researcher.example/a2a
       token_env: A2A_RESEARCHER_TOKEN
+      # Optional per-peer equivalent (also permits http://127.0.0.1:<port> for local dev):
+      # allow_private: true
 
 bots:
   - name: desk
@@ -29,7 +35,8 @@ bots:
       - researcher
 ```
 
-- `card_url` and `endpoint` must be public HTTPS URLs on port 443 without user info, query strings, or fragments.
+- `card_url` and `endpoint` must be HTTPS URLs on port 443 without user info, query strings, or fragments (or `http://127.0.0.1:<port>` when `allow_private: true` is set for local development).
+- `a2a.private_hosts` (YAML list or comma-separated string of exact DNS hostnames) and per-peer `allow_private: true` opt a peer into Tailscale (`100.64.0.0/10`) and private LAN/Docker (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) resolution, following `mcp_private_hosts`. Link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), loopback DNS, and all HTTP 3xx redirects are always rejected.
 - `token_env` names the environment variable or saved Fio credential (`FIO_SAVED_A2A_...`) holding the peer's Bearer token.
 - `a2a_peers` must only reference peer names declared under `a2a.peers`.
 

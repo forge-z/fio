@@ -237,6 +237,70 @@ bots:
         ),
       /"fio-a2a" is reserved/i,
     );
+
+    const priv = parseConfig(
+      `
+a2a:
+  private_hosts: [agent.forgez.me, "peer.forgez.me"]
+  peers:
+    tailnet:
+      card_url: https://agent.forgez.me/.well-known/agent-card.json
+      endpoint: https://agent.forgez.me/a2a
+      token_env: A2A_TAILNET_TOKEN
+    localdev:
+      card_url: http://127.0.0.1:8787/.well-known/agent-card.json
+      endpoint: http://127.0.0.1:8787/a2a
+      token_env: A2A_LOCAL_TOKEN
+      allow_private: true
+bots:
+  - name: desk
+    agent: { command: node }
+    a2a_peers: [tailnet, localdev]
+`,
+      { baseDir: dir, dataDir: dir, env: {} },
+    );
+    assert.deepEqual(priv.a2a.privateHosts, [
+      "agent.forgez.me",
+      "peer.forgez.me",
+    ]);
+    assert.equal(priv.a2a.peers.localdev.allowPrivate, true);
+    assert.equal(priv.a2a.peers.tailnet.allowPrivate, undefined);
+
+    // Wildcards and raw IPs are rejected in a2a.private_hosts.
+    assert.throws(
+      () =>
+        parseConfig(
+          `
+a2a:
+  private_hosts: ["*.forgez.me"]
+bots:
+  - name: desk
+    agent: { command: node }
+`,
+          { baseDir: dir, dataDir: dir, env: {} },
+        ),
+      /exact DNS hostnames/i,
+    );
+
+    // http://127.0.0.1:<port> without allow_private is rejected in config.
+    assert.throws(
+      () =>
+        parseConfig(
+          `
+a2a:
+  peers:
+    localdev:
+      card_url: http://127.0.0.1:8787/.well-known/agent-card.json
+      endpoint: http://127.0.0.1:8787/a2a
+      token_env: A2A_LOCAL_TOKEN
+bots:
+  - name: desk
+    agent: { command: node }
+`,
+          { baseDir: dir, dataDir: dir, env: {} },
+        ),
+      /public HTTPS URL on port 443/i,
+    );
   });
 });
 

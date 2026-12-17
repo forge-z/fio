@@ -107,6 +107,7 @@ export class Relay {
     this.now = options.now ?? Date.now;
     this.a2aClient = new A2aClient({
       now: this.now,
+      privateHosts: options.a2a?.privateHosts,
       ...options.a2aClient,
     });
     this.a2aPeers = new Map(

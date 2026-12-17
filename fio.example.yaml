@@ -13,14 +13,19 @@
 # Leave agent.cwd unset for a separate workspace per bot:
 # FIO_DATA_DIR/bots/<name>/workspace (place CLAUDE.md or AGENTS.md there).
 
-# Optional outbound A2A 1.0 peers (JSON-RPC over public HTTPS, no redirects).
+# Optional outbound A2A 1.0 peers (JSON-RPC over HTTPS, no redirects).
 # Peer tokens stay in the relay process and are stripped from agent/MCP envs.
+# For Tailscale (100.64.0.0/10) or private LAN/Docker peers, list exact DNS
+# hostnames in a2a.private_hosts or set allow_private: true on the peer
+# (allow_private also enables http://127.0.0.1:<port> for local development).
 # a2a:
+#   private_hosts: [researcher.tailnet.example]
 #   peers:
 #     researcher:
 #       card_url: https://researcher.example/.well-known/agent-card.json
 #       endpoint: https://researcher.example/a2a
 #       token_env: A2A_RESEARCHER_TOKEN
+#       # allow_private: true
 
 bots:
   # Claude Code through its ACP adapter, on Telegram.

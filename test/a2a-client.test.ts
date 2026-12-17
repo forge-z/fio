@@ -136,6 +136,164 @@ test("strict egress rejects non-HTTPS, custom ports, private IPs, and metadata h
   assert.equal(ip, "93.184.216.34");
 });
 
+test("private/tailnet allowlisting permits 100.64.0.0/10 and LAN IPs while always blocking 169.254.0.0/16 metadata", async () => {
+  const tailnetUrl = new URL("https://agent.forgez.me/a2a");
+  const tailnetDns = async () => [{ address: "100.100.10.5", family: 4 }];
+  const lanDns = async () => [{ address: "10.0.1.25", family: 4 }];
+  const dockerDns = async () => [{ address: "172.18.0.4", family: 4 }];
+  const metadataDns = async () => [{ address: "169.254.169.254", family: 4 }];
+  const loopbackDns = async () => [{ address: "127.0.0.1", family: 4 }];
+  const mixedDns = async () => [
+    { address: "100.100.10.5", family: 4 },
+    { address: "169.254.169.254", family: 4 },
+  ];
+
+  // Blocked by default without privateHosts / allowPrivate.
+  await assert.rejects(
+    () => a2aEgressAddress(tailnetUrl, tailnetDns),
+    A2aError,
+  );
+
+  // Allowed via a2a.private_hosts for Tailscale CGNAT and private LAN/Docker IPs.
+  assert.equal(
+    await a2aEgressAddress(tailnetUrl, tailnetDns, undefined, {
+      privateHosts: ["agent.forgez.me"],
+    }),
+    "100.100.10.5",
+  );
+  assert.equal(
+    await a2aEgressAddress(tailnetUrl, lanDns, undefined, {
+      privateHosts: ["agent.forgez.me"],
+    }),
+    "10.0.1.25",
+  );
+  assert.equal(
+    await a2aEgressAddress(tailnetUrl, dockerDns, undefined, {
+      allowPrivate: true,
+    }),
+    "172.18.0.4",
+  );
+
+  // Non-matching private_hosts still reject tailnet IPs.
+  await assert.rejects(
+    () =>
+      a2aEgressAddress(tailnetUrl, tailnetDns, undefined, {
+        privateHosts: ["other.forgez.me"],
+      }),
+    A2aError,
+  );
+
+  // Link-local / cloud metadata (169.254.0.0/16) and loopback DNS are ALWAYS denied,
+  // even when privateHosts or allowPrivate is enabled.
+  for (const dns of [metadataDns, loopbackDns, mixedDns]) {
+    await assert.rejects(
+      () =>
+        a2aEgressAddress(tailnetUrl, dns, undefined, {
+          privateHosts: ["agent.forgez.me"],
+          allowPrivate: true,
+        }),
+      A2aError,
+    );
+  }
+  await assert.rejects(
+    () =>
+      a2aEgressAddress(
+        new URL("https://169.254.169.254/latest/meta-data"),
+        metadataDns,
+        undefined,
+        { allowPrivate: true },
+      ),
+    A2aError,
+  );
+});
+
+test("http://127.0.0.1:<port> works end-to-end with defaultA2aTransport when allow_private is true and still blocks redirects", async (t) => {
+  let redirect = false;
+  let baseUrl = "";
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      if (redirect) {
+        res.writeHead(302, { Location: `${baseUrl}/other` });
+        res.end();
+        return;
+      }
+      if (req.url === "/.well-known/agent-card.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(validCard(`${baseUrl}/a2a`)));
+        return;
+      }
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            message: {
+              role: "ROLE_AGENT",
+              parts: [{ text: "local-dev-ok" }],
+              contextId: "ctx-local",
+            },
+          },
+        }),
+      );
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  baseUrl = `http://127.0.0.1:${port}`;
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+
+  const client = new A2aClient();
+  const localPeer: A2aPeerConfig = {
+    name: "localdev",
+    cardUrl: `${baseUrl}/.well-known/agent-card.json`,
+    endpoint: `${baseUrl}/a2a`,
+    tokenEnv: "A2A_LOCAL_TOKEN",
+    allowPrivate: true,
+  };
+
+  // Without allowPrivate, http://127.0.0.1:<port> is rejected.
+  await assert.rejects(
+    () =>
+      client.call({
+        peer: { ...localPeer, allowPrivate: false },
+        token: "dev-tok",
+        message: "hi",
+      }),
+    A2aError,
+  );
+
+  // With allowPrivate: true, real defaultA2aTransport reaches http://127.0.0.1:<port>.
+  const ok = await client.call({
+    peer: localPeer,
+    token: "dev-tok",
+    message: "hi",
+  });
+  assert.equal(ok.text, "local-dev-ok");
+
+  // Redirects remain rejected even on allowPrivate local dev peers.
+  redirect = true;
+  await assert.rejects(
+    () =>
+      client.call({
+        peer: localPeer,
+        token: "dev-tok",
+        message: "hi again",
+      }),
+    /redirects are not allowed/i,
+  );
+});
+
 test("Agent Card validation requires matching JSONRPC 1.0 endpoint", () => {
   const endpoint = new URL(PEER.endpoint);
   validateAgentCard(validCard(), endpoint);

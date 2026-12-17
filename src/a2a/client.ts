@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { A2aPeerConfig } from "../config.js";
 import type { LookupHost } from "../web/local.js";
-import { A2aError, a2aHttpRequest, type A2aTransport } from "./egress.js";
+import {
+  A2aError,
+  a2aHttpRequest,
+  isLocalDevLoopbackUrl,
+  type A2aTransport,
+} from "./egress.js";
 
 const CARD_MAX_BYTES = 256 * 1024;
 const RPC_MAX_BYTES = 1024 * 1024;
@@ -16,6 +21,7 @@ const NON_TERMINAL_STATES = new Set([
 export interface A2aClientOptions {
   transport?: A2aTransport;
   lookupHost?: LookupHost;
+  privateHosts?: readonly string[];
   now?: () => number;
   cardTtlMs?: number;
   cardTimeoutMs?: number;
@@ -154,7 +160,11 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function validateAgentCard(card: unknown, endpointUrl: URL) {
+export function validateAgentCard(
+  card: unknown,
+  endpointUrl: URL,
+  allowPrivate = false,
+) {
   if (!isRecord(card))
     throw new A2aError("A2A Agent Card must be a JSON object.");
   if (typeof card.name !== "string" || !card.name.trim())
@@ -175,11 +185,13 @@ export function validateAgentCard(card: unknown, endpointUrl: URL) {
       return false;
     if (typeof iface.url !== "string" || !URL.canParse(iface.url)) return false;
     const parsed = new URL(iface.url);
+    const validScheme =
+      (parsed.protocol === "https:" && !parsed.port) ||
+      (allowPrivate && isLocalDevLoopbackUrl(parsed));
     return (
-      parsed.protocol === "https:" &&
+      validScheme &&
       !parsed.username &&
       !parsed.password &&
-      !parsed.port &&
       !parsed.search &&
       !parsed.hash &&
       parsed.href === expected
@@ -220,7 +232,7 @@ export class A2aClient {
     token: string,
     signal?: AbortSignal,
   ) {
-    const cacheKey = `${peer.name}\0${peer.cardUrl}\0${peer.endpoint}`;
+    const cacheKey = `${peer.name}\0${peer.cardUrl}\0${peer.endpoint}\0${Boolean(peer.allowPrivate)}`;
     const cachedUntil = this.validatedCards.get(cacheKey);
     if (cachedUntil !== undefined && this.now() < cachedUntil) return;
 
@@ -236,6 +248,8 @@ export class A2aClient {
       signal,
       transport: this.options.transport,
       lookupHost: this.options.lookupHost,
+      privateHosts: this.options.privateHosts,
+      allowPrivate: peer.allowPrivate,
     });
     // Only send the peer token to the Agent Card if the card is on the exact
     // same origin as the configured endpoint and explicitly challenges with 401.
@@ -249,6 +263,8 @@ export class A2aClient {
         signal,
         transport: this.options.transport,
         lookupHost: this.options.lookupHost,
+        privateHosts: this.options.privateHosts,
+        allowPrivate: peer.allowPrivate,
       });
     }
     if (response.status < 200 || response.status >= 300)
@@ -256,7 +272,7 @@ export class A2aClient {
         `A2A Agent Card request failed with HTTP ${response.status}.`,
       );
     const card = parseJson(response.text, "Agent Card");
-    validateAgentCard(card, endpointUrl);
+    validateAgentCard(card, endpointUrl, peer.allowPrivate);
     this.validatedCards.set(cacheKey, this.now() + this.cardTtlMs);
   }
 
@@ -266,6 +282,7 @@ export class A2aClient {
     method: "SendMessage" | "GetTask" | "CancelTask",
     params: Record<string, unknown>,
     timeoutMs: number,
+    allowPrivate: boolean | undefined,
     signal?: AbortSignal,
   ): Promise<unknown> {
     const id = randomUUID();
@@ -290,6 +307,8 @@ export class A2aClient {
       signal,
       transport: this.options.transport,
       lookupHost: this.options.lookupHost,
+      privateHosts: this.options.privateHosts,
+      allowPrivate,
     });
     if (response.status < 200 || response.status >= 300)
       throw new A2aError(`A2A ${method} failed with HTTP ${response.status}.`);
@@ -312,6 +331,7 @@ export class A2aClient {
     endpointUrl: URL,
     token: string,
     taskId: string,
+    allowPrivate: boolean | undefined,
   ) {
     try {
       await this.rpc(
@@ -320,6 +340,7 @@ export class A2aClient {
         "CancelTask",
         { id: taskId },
         this.cancelTimeoutMs,
+        allowPrivate,
       );
     } catch {
       // Best-effort cancellation on local abort.
@@ -342,6 +363,7 @@ export class A2aClient {
     };
     if (request.contextId) message.contextId = request.contextId;
 
+    const allowPrivate = request.peer.allowPrivate;
     const remainingSend = Math.max(1, deadline - this.now());
     const sendResult = await this.rpc(
       endpointUrl,
@@ -355,6 +377,7 @@ export class A2aClient {
         },
       },
       Math.min(this.sendTimeoutMs, remainingSend),
+      allowPrivate,
       signal,
     );
 
@@ -382,7 +405,7 @@ export class A2aClient {
 
     while (NON_TERMINAL_STATES.has(task.status?.state as string)) {
       if (signal?.aborted) {
-        await this.cancelRemoteTask(endpointUrl, token, taskId);
+        await this.cancelRemoteTask(endpointUrl, token, taskId, allowPrivate);
         throw new A2aError("A2A call cancelled.");
       }
       if (attempts >= this.maxPollAttempts || this.now() >= deadline) {
@@ -397,7 +420,7 @@ export class A2aClient {
       try {
         await sleep(waitMs, signal);
       } catch {
-        await this.cancelRemoteTask(endpointUrl, token, taskId);
+        await this.cancelRemoteTask(endpointUrl, token, taskId, allowPrivate);
         throw new A2aError("A2A call cancelled.");
       }
       attempts++;
@@ -409,6 +432,7 @@ export class A2aClient {
           "GetTask",
           { id: taskId },
           Math.min(this.pollTimeoutMs, remainingPoll),
+          allowPrivate,
           signal,
         );
         const nextTask = unwrapTask(pollResult);
@@ -417,7 +441,7 @@ export class A2aClient {
         task = nextTask;
       } catch (error) {
         if (signal?.aborted) {
-          await this.cancelRemoteTask(endpointUrl, token, taskId);
+          await this.cancelRemoteTask(endpointUrl, token, taskId, allowPrivate);
           throw new A2aError("A2A call cancelled.");
         }
         throw error;

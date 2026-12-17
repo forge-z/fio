@@ -94,10 +94,12 @@ export interface A2aPeerConfig {
   cardUrl: string;
   endpoint: string;
   tokenEnv: string;
+  allowPrivate?: boolean;
 }
 
 export interface A2aConfig {
   peers: Record<string, A2aPeerConfig>;
+  privateHosts?: string[];
 }
 
 export interface BotConfig {
@@ -454,36 +456,87 @@ export function validMcpUrl(url: string) {
   );
 }
 
-export function validA2aUrl(url: string) {
+export function validA2aUrl(url: string, allowPrivate = false) {
   if (
     !URL.canParse(url) ||
-    /\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{8,}/i.test(url) ||
-    !/^https:\/\/[a-z0-9.-]+(?::443)?(?:\/[a-z0-9._~/-]*)?$/i.test(url)
+    /\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{8,}/i.test(url)
   )
     return false;
   const parsed = new URL(url);
-  return (
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    return false;
+  if (
     parsed.protocol === "https:" &&
-    !parsed.username &&
-    !parsed.password &&
     !parsed.port &&
-    !parsed.search &&
-    !parsed.hash
-  );
+    /^https:\/\/[a-z0-9.-]+(?::443)?(?:\/[a-z0-9._~/-]*)?$/i.test(url)
+  )
+    return true;
+  if (
+    allowPrivate &&
+    parsed.protocol === "http:" &&
+    parsed.hostname === "127.0.0.1" &&
+    /^\d+$/.test(parsed.port) &&
+    Number(parsed.port) >= 1 &&
+    Number(parsed.port) <= 65535 &&
+    /^http:\/\/127\.0\.0\.1:\d+(?:\/[a-z0-9._~/-]*)?$/i.test(url)
+  )
+    return true;
+  return false;
+}
+
+function parseA2aPrivateHosts(value: unknown, problems: Problems): string[] {
+  if (value === undefined || value === null) return [];
+  let rawList: string[];
+  if (typeof value === "string") {
+    if (!value.trim()) return [];
+    rawList = value.split(",").map((h) => h.trim().toLowerCase());
+  } else if (
+    Array.isArray(value) &&
+    value.every((entry) => typeof entry === "string")
+  ) {
+    rawList = value.map((h) => h.trim().toLowerCase());
+  } else {
+    problems.push(
+      "a2a.private_hosts must be a list of DNS hostnames or a comma-separated string",
+    );
+    return [];
+  }
+  const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  if (
+    rawList.some(
+      (host) =>
+        !host ||
+        host.length > 253 ||
+        !host.includes(".") ||
+        /(^|\.)localhost$/.test(host) ||
+        !host.split(".").every((part) => label.test(part)) ||
+        !URL.canParse("https://" + host) ||
+        isIP(new URL("https://" + host).hostname),
+    )
+  ) {
+    problems.push(
+      "a2a.private_hosts must list exact DNS hostnames with a dot (no wildcards, IPs, ports, schemes or paths)",
+    );
+    return [];
+  }
+  return [...new Set(rawList)];
 }
 
 function a2aConfig(value: unknown, problems: Problems): A2aConfig {
-  if (value === undefined || value === null) return { peers: {} };
+  if (value === undefined || value === null)
+    return { peers: {}, privateHosts: [] };
   if (!isMap(value)) {
     problems.push("a2a must be a map");
-    return { peers: {} };
+    return { peers: {}, privateHosts: [] };
   }
-  checkKeys(value, "a2a", ["peers"], problems);
+  checkKeys(value, "a2a", ["peers", "private_hosts"], problems);
+  const privateHosts = parseA2aPrivateHosts(value.private_hosts, problems);
   const rawPeers = value.peers;
-  if (rawPeers === undefined || rawPeers === null) return { peers: {} };
+  if (rawPeers === undefined || rawPeers === null)
+    return { peers: {}, privateHosts };
   if (!isMap(rawPeers)) {
     problems.push("a2a.peers must be a map of peer names to peer settings");
-    return { peers: {} };
+    return { peers: {}, privateHosts };
   }
   const peers: Record<string, A2aPeerConfig> = {};
   const seen = new Set<string>();
@@ -505,16 +558,31 @@ function a2aConfig(value: unknown, problems: Problems): A2aConfig {
       problems.push(`${at} must be a map`);
       continue;
     }
-    checkKeys(entry, at, ["card_url", "endpoint", "token_env"], problems);
+    checkKeys(
+      entry,
+      at,
+      ["card_url", "endpoint", "token_env", "allow_private"],
+      problems,
+    );
+    let allowPrivate = false;
+    if (entry.allow_private !== undefined) {
+      if (typeof entry.allow_private === "boolean")
+        allowPrivate = entry.allow_private;
+      else problems.push(`${at}.allow_private must be a boolean`);
+    }
     const cardUrl = str(entry.card_url, `${at}.card_url`, problems);
-    if (cardUrl && !validA2aUrl(cardUrl))
+    if (cardUrl && !validA2aUrl(cardUrl, allowPrivate))
       problems.push(
-        `${at}.card_url requires a public HTTPS URL on port 443 without user info, query or fragment`,
+        allowPrivate
+          ? `${at}.card_url requires an HTTPS URL on port 443 or http://127.0.0.1:<port> without user info, query or fragment`
+          : `${at}.card_url requires a public HTTPS URL on port 443 without user info, query or fragment`,
       );
     const endpoint = str(entry.endpoint, `${at}.endpoint`, problems);
-    if (endpoint && !validA2aUrl(endpoint))
+    if (endpoint && !validA2aUrl(endpoint, allowPrivate))
       problems.push(
-        `${at}.endpoint requires a public HTTPS URL on port 443 without user info, query or fragment`,
+        allowPrivate
+          ? `${at}.endpoint requires an HTTPS URL on port 443 or http://127.0.0.1:<port> without user info, query or fragment`
+          : `${at}.endpoint requires a public HTTPS URL on port 443 without user info, query or fragment`,
       );
     const rawToken = entry.token_env;
     let tokenEnvName = "";
@@ -526,9 +594,10 @@ function a2aConfig(value: unknown, problems: Problems): A2aConfig {
       cardUrl,
       endpoint,
       tokenEnv: tokenEnvName,
+      ...(allowPrivate ? { allowPrivate: true } : {}),
     };
   }
-  return { peers };
+  return { peers, privateHosts };
 }
 
 function mcpServers(
