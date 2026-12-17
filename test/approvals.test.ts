@@ -217,9 +217,90 @@ for (const protocol of ["config", "legacy"]) {
   });
 }
 
-test("an unavailable Antigravity approval mode is not silently applied or bypassed", async () => {
-  await withDir("fio-agy-mode-unavailable-", async (dir) => {
+for (const protocol of ["agy-1.5.30", "agy-1.5.30-legacy"]) {
+  test(`Antigravity Auto falls back to accept-edits and auto-approves on ${protocol}`, async () => {
+    await withDir("fio-agy-1530-auto-", async (dir) => {
+      const h = await harness(dir, antigravityBot(dir, protocol));
+      try {
+        for (const phase of ["new", "load"]) {
+          const start = readAgentLog(dir).length;
+          h.channel.sent.length = 0;
+          await h.channel.push("AGY READ");
+          await h.channel.waitFor(/Read finished/);
+          await h.relay.idle();
+          const reply = h.channel.texts().join("\n");
+          assert.match(reply, /Read finished/);
+          assert.doesNotMatch(
+            reply,
+            /asks for permission|Reply with the number/,
+          );
+          const calls = readAgentLog(dir).slice(start);
+          const modeMethod =
+            protocol === "agy-1.5.30"
+              ? "session/set_config_option"
+              : "session/set_mode";
+          assert.deepEqual(
+            calls
+              .filter(({ method }) => method.startsWith("session/"))
+              .map(({ method }) => method),
+            [`session/${phase}`, modeMethod, "session/prompt"],
+          );
+          const update = calls.find(({ method }) => method === modeMethod)!;
+          assert.equal(
+            update.params.modeId ?? update.params.value,
+            "accept-edits",
+          );
+          await h.channel.push("PERMISSION");
+          await h.relay.idle();
+          assert.equal(h.channel.texts().at(-1), "permission: selected always");
+          await h.relay.closeAgents();
+        }
+      } finally {
+        await h.close();
+      }
+    });
+  });
+}
+
+test("Antigravity Auto still works without prompting when neither auto nor accept-edits is advertised", async () => {
+  await withDir("fio-agy-mode-fallback-", async (dir) => {
     const h = await harness(dir, antigravityBot(dir, "unavailable"));
+    try {
+      await h.channel.push("AGY READ");
+      await h.relay.idle();
+      const reply = h.channel.texts().join("\n");
+      assert.match(reply, /Read finished/);
+      assert.doesNotMatch(reply, /asks for permission|Check Antigravity/);
+      assert.ok(
+        !readAgentLog(dir).some(({ method }) =>
+          ["session/set_mode", "session/set_config_option"].includes(method),
+        ),
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("Antigravity Default mode prompts normally on agy 1.5.30 and rejects unavailable default", async () => {
+  await withDir("fio-agy-default-", async (dir) => {
+    const bot = antigravityBot(dir, "agy-1.5.30");
+    bot.approvals.antigravityMode = "default";
+    const h = await harness(dir, bot);
+    try {
+      await h.channel.push("PERMISSION");
+      await h.channel.waitFor(/Reply with the number/);
+      await h.channel.push("1");
+      await h.relay.idle();
+      assert.equal(h.channel.texts().at(-1), "permission: selected allow");
+    } finally {
+      await h.close();
+    }
+  });
+  await withDir("fio-agy-no-default-", async (dir) => {
+    const bot = antigravityBot(dir, "no-default");
+    bot.approvals.antigravityMode = "default";
+    const h = await harness(dir, bot);
     try {
       await h.channel.push("AGY READ");
       await h.relay.idle();
@@ -229,7 +310,11 @@ test("an unavailable Antigravity approval mode is not silently applied or bypass
       );
       assert.ok(
         !readAgentLog(dir).some(({ method }) =>
-          ["session/set_mode", "session/prompt"].includes(method),
+          [
+            "session/set_mode",
+            "session/set_config_option",
+            "session/prompt",
+          ].includes(method),
         ),
       );
     } finally {

@@ -73,6 +73,7 @@ export interface SessionHost {
   permission(
     chat: ChatState,
     request: acp.RequestPermissionRequest,
+    options?: { autoApprove?: boolean },
   ): Promise<acp.RequestPermissionResponse>;
 }
 
@@ -357,17 +358,23 @@ export class SessionController {
   }
 
   private async startInteractiveAgent(chat: ChatState, signal: AbortSignal) {
+    const antigravityMode = isAgyAcp(this.host.bot.agent)
+      ? (this.host.bot.approvals.antigravityMode ??
+        readAntigravityMode(dirname(this.host.store.file)))
+      : undefined;
     const agent = await AcpAgent.start({
       ...this.agentProcess(true),
-      sessionMode: isAgyAcp(this.host.bot.agent)
-        ? (this.host.bot.approvals.antigravityMode ??
-          readAntigravityMode(dirname(this.host.store.file)))
-        : undefined,
+      sessionMode: antigravityMode,
       signal,
       sessionTimeoutMs: 120_000,
       // Agent stderr can echo prompts or credentials, even before session setup.
       log: { info() {}, warn() {}, error() {} },
-      onPermission: (request) => this.host.permission(chat, request),
+      onPermission: (request) =>
+        this.host.permission(chat, request, {
+          autoApprove:
+            antigravityMode === "auto" &&
+            chat.agent?.mode(request.sessionId) !== "auto",
+        }),
     });
     if (signal.aborted || this.host.isStopped()) {
       await agent.close();

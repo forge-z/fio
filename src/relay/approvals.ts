@@ -39,6 +39,13 @@ function escapeMarkdown(text: string) {
   return text.replace(/[!-/:-@[-`{-~]/g, "\\$&");
 }
 
+export function approvalOption(request: acp.RequestPermissionRequest) {
+  return (
+    request.options.find((option) => option.kind === "allow_always") ??
+    request.options.find((option) => option.kind === "allow_once")
+  );
+}
+
 export function rejectionOption(request: acp.RequestPermissionRequest) {
   return (
     request.options.find((option) => option.kind === "reject_once") ??
@@ -95,6 +102,7 @@ export class ApprovalController {
   permission(
     chat: ChatState,
     request: acp.RequestPermissionRequest,
+    { autoApprove = false }: { autoApprove?: boolean } = {},
   ): Promise<acp.RequestPermissionResponse> {
     const turn = chat.turn;
     if (chat.handoff || !turn || request.sessionId !== turn.sessionId)
@@ -107,6 +115,13 @@ export class ApprovalController {
         chat.turn !== turn
       )
         return denyPermission(request);
+      if (autoApprove) {
+        const allow = approvalOption(request);
+        if (allow)
+          return {
+            outcome: { outcome: "selected" as const, optionId: allow.optionId },
+          };
+      }
       return this.ask(chat, request, rejectionOption(request));
     });
     turn.deliveries = next.catch(() => undefined);

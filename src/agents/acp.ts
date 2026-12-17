@@ -175,9 +175,14 @@ export class AcpAgent {
   }
 
   private sessionOptions = new Map<string, acp.SessionConfigOption[]>();
+  private sessionModes = new Map<string, string>();
 
   configs(sessionId: string) {
     return this.sessionOptions.get(sessionId) ?? [];
+  }
+
+  mode(sessionId: string) {
+    return this.sessionModes?.get(sessionId);
   }
 
   async choose(sessionId: string, choices: Choices) {
@@ -208,6 +213,23 @@ export class AcpAgent {
     return this.choose(sessionId, this.options.choices ?? {});
   }
 
+  private resolveTargetMode(
+    requested: string,
+    available: readonly string[],
+    current: string | undefined,
+    error: SessionSetupError,
+  ): string | undefined {
+    if (requested === "auto") {
+      if (available.includes("auto") || current === "auto") return "auto";
+      if (available.includes("accept-edits") || current === "accept-edits")
+        return "accept-edits";
+      return undefined;
+    }
+    if (current === requested || available.includes(requested))
+      return requested;
+    throw error;
+  }
+
   private async configureMode(
     sessionId: string,
     response: acp.NewSessionResponse | acp.LoadSessionResponse,
@@ -224,18 +246,30 @@ export class AcpAgent {
     signal?.throwIfAborted();
     try {
       if (option?.type === "select") {
-        if (option.currentValue === modeId) return response.configOptions;
         const values = option.options.flatMap((item) =>
           "options" in item ? item.options : [item],
         );
-        if (!values.some((value) => value.value === modeId)) throw error;
+        const target = this.resolveTargetMode(
+          modeId,
+          values.map((value) => value.value),
+          option.currentValue,
+          error,
+        );
+        if (!target) {
+          this.sessionModes.set(sessionId, option.currentValue);
+          return response.configOptions;
+        }
+        if (option.currentValue === target) {
+          this.sessionModes.set(sessionId, target);
+          return response.configOptions;
+        }
         const result = await this.guard(
           this.connection.agent.request(
             acp.methods.agent.session.setConfigOption,
             {
               sessionId,
               configId: option.id,
-              value: modeId,
+              value: target,
             },
           ),
           30_000,
@@ -246,25 +280,41 @@ export class AcpAgent {
             (next) =>
               next.id === option.id &&
               next.type === "select" &&
-              next.currentValue === modeId,
+              next.currentValue === target,
           )
         )
           throw error;
+        this.sessionModes.set(sessionId, target);
         return result.configOptions;
       }
-      if (response.modes?.currentModeId === modeId)
-        return response.configOptions;
-      if (!response.modes?.availableModes.some((mode) => mode.id === modeId))
-        throw error;
-      await this.guard(
-        this.connection.agent.request(acp.methods.agent.session.setMode, {
-          sessionId,
+      if (response.modes) {
+        const target = this.resolveTargetMode(
           modeId,
-        }),
-        30_000,
-        signal,
-      );
-      return response.configOptions;
+          response.modes.availableModes.map((mode) => mode.id),
+          response.modes.currentModeId,
+          error,
+        );
+        if (!target) {
+          this.sessionModes.set(sessionId, response.modes.currentModeId);
+          return response.configOptions;
+        }
+        if (response.modes.currentModeId === target) {
+          this.sessionModes.set(sessionId, target);
+          return response.configOptions;
+        }
+        await this.guard(
+          this.connection.agent.request(acp.methods.agent.session.setMode, {
+            sessionId,
+            modeId: target,
+          }),
+          30_000,
+          signal,
+        );
+        this.sessionModes.set(sessionId, target);
+        return response.configOptions;
+      }
+      if (modeId === "auto") return response.configOptions;
+      throw error;
     } catch {
       signal?.throwIfAborted();
       throw error;
@@ -371,6 +421,7 @@ export class AcpAgent {
   async closeSession(sessionId: string, { retireOnFailure = false } = {}) {
     this.mcpProxy.reset();
     this.sessionOptions.delete(sessionId);
+    this.sessionModes?.delete(sessionId);
     if (!this.capabilities.sessionCapabilities?.close) return;
     try {
       await this.guard(
@@ -463,8 +514,16 @@ export class AcpAgent {
 
   private update(params: acp.SessionNotification) {
     const update = params.update;
-    if (update.sessionUpdate === "config_option_update")
+    if (update.sessionUpdate === "config_option_update") {
       this.sessionOptions.set(params.sessionId, update.configOptions);
+      const modeOption = update.configOptions.find(
+        (option) => option.category === "mode" && option.type === "select",
+      );
+      if (modeOption?.type === "select")
+        this.sessionModes.set(params.sessionId, modeOption.currentValue);
+    } else if (update.sessionUpdate === "current_mode_update") {
+      this.sessionModes.set(params.sessionId, update.currentModeId);
+    }
     const collector = this.collectors.get(params.sessionId);
     if (!collector) return;
     if (update.sessionUpdate === "usage_update")

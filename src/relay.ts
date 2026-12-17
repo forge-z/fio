@@ -155,7 +155,8 @@ export class Relay {
       say: (chat, text) => this.say(chat, text),
       trimChats: (keep) => this.trimChats(keep),
       trackChat: (chat, pending) => this.trackChat(chat, pending),
-      permission: (chat, request) => this.approvals.permission(chat, request),
+      permission: (chat, request, options) =>
+        this.approvals.permission(chat, request, options),
     });
     const relay = this;
     this.automatic = new AutomaticMemory(
