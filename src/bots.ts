@@ -317,6 +317,7 @@ export async function administer(
           configFile: file,
           reservedPaths: [],
           mcpPrivateHosts: [],
+          a2a: { peers: {} },
           bots: [],
           errors: [],
           dataDir: resolve(options.baseDir, options.env.FIO_DATA_DIR ?? "data"),

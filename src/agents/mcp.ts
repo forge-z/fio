@@ -206,15 +206,37 @@ function oauthRoute(
   };
 }
 
+function blockedEnvMatcher(
+  env: NodeJS.ProcessEnv,
+  reserved?: readonly string[],
+) {
+  if (!reserved?.length) return () => false;
+  const names = new Set<string>();
+  const values = new Set<string>();
+  for (const name of reserved) {
+    if (!name) continue;
+    names.add(name);
+    names.add(`${name}_FILE`);
+    const value = Object.hasOwn(env, name) ? env[name]?.trim() : undefined;
+    if (value) values.add(value);
+  }
+  return (name: string) =>
+    names.has(name) || values.has(env[name]?.trim() ?? "");
+}
+
 export function sessionServers(
   servers: McpServerConfig[],
   capabilities: acp.AgentCapabilities,
   env: NodeJS.ProcessEnv,
+  reservedEnv?: readonly string[],
 ): acp.McpServer[] {
   const web = webVariables(env);
+  const reserved = blockedEnvMatcher(env, reservedEnv);
   function check(name: string) {
     if (web(name))
       throw new SessionSetupError("MCP cannot reference web credentials");
+    if (reserved(name))
+      throw new SessionSetupError("MCP cannot reference reserved credentials");
   }
   return servers.map((server): acp.McpServer => {
     if (server.type === "executor") return executorMcpSpec(server, env);
@@ -279,13 +301,15 @@ export async function runtimeServers(
     proxy?: McpOauthProxy;
     readOnly?: boolean;
     log?: Log;
+    reservedEnv?: readonly string[];
     /** Relay sessions may omit a server. Setup and health checks stay strict. */
     onUnavailable?: (index: number) => void;
   } = {},
 ) {
-  const { signal, log, onUnavailable, proxy, ...oauth } = options;
+  const { signal, log, onUnavailable, proxy, reservedEnv, ...oauth } = options;
   const result: acp.McpServer[] = [];
   const web = webVariables(env);
+  const reserved = blockedEnvMatcher(env, reservedEnv);
   serverLoop: for (const [index, server] of servers.entries()) {
     signal?.throwIfAborted();
     let spec = server;
@@ -300,6 +324,10 @@ export async function runtimeServers(
       for (const [header, ref] of refs) {
         if (web(ref))
           throw new SessionSetupError("MCP cannot reference web credentials");
+        if (reserved(ref))
+          throw new SessionSetupError(
+            "MCP cannot reference reserved credentials",
+          );
         if (!secretKind(ref)) checkHeader(env[ref]);
         else if (
           !allowsHeader(
@@ -360,7 +388,12 @@ export async function runtimeServers(
       }
     }
     try {
-      const [resolved] = sessionServers([spec], capabilities, scoped);
+      const [resolved] = sessionServers(
+        [spec],
+        capabilities,
+        scoped,
+        reservedEnv,
+      );
       result.push(
         proxy && route ? await proxy.register(resolved.name, route) : resolved,
       );

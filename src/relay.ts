@@ -1,6 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { A2aClient } from "./a2a/client.js";
+import { A2aError } from "./a2a/egress.js";
+import { a2aTurnAllowed, invokeA2aPeer } from "./a2a/tool.js";
 import { AcpAgent, AgentExited, type PromptResult } from "./agents/acp.js";
 import { startMcpOauthRefresh } from "./agents/mcp.js";
 import { SessionSetupError } from "./agents/options.js";
@@ -12,7 +15,7 @@ import type {
 } from "./channels/channel.js";
 import { isCronReply } from "./channels/telegram-crons.js";
 import { parseWhatsAppHarnessControl } from "./channels/whatsapp-selection.js";
-import type { AgentConfig, BotConfig } from "./config.js";
+import type { A2aPeerConfig, AgentConfig, BotConfig } from "./config.js";
 import { deliverFile } from "./files/delivery.js";
 import { fileTurnAllowed, topicKey } from "./files/tool.js";
 import { cleanupFiles } from "./files/workspace.js";
@@ -84,6 +87,8 @@ export class Relay {
   private readonly harnessControl: HarnessController;
   private readonly schedules: ScheduleController;
   private readonly sessions: SessionController;
+  private readonly a2aClient: A2aClient;
+  private readonly a2aPeers: Map<string, A2aPeerConfig>;
   private temporary?: TemporaryContext;
   private flushing?: Promise<void>;
   private flushAgain = false;
@@ -100,6 +105,17 @@ export class Relay {
     this.store = options.store;
     this.log = options.log ?? console;
     this.now = options.now ?? Date.now;
+    this.a2aClient = new A2aClient({
+      now: this.now,
+      privateHosts: options.a2a?.privateHosts,
+      ...options.a2aClient,
+    });
+    this.a2aPeers = new Map(
+      this.bot.a2aPeers.flatMap((name) => {
+        const peer = options.a2a?.peers[name];
+        return peer ? [[name, peer] as const] : [];
+      }),
+    );
     this.memory = new MemoryFiles(this.bot.memoryDir, {
       now: this.now,
       timezone: this.bot.timezone,
@@ -362,6 +378,7 @@ export class Relay {
       chat.agent?.mcpProxy.close();
       this.abortSetup(chat);
       chat.files?.tool.end();
+      chat.a2a?.tool.end();
       this.withdrawProgress(chat);
       chat.turn?.notice?.controller.abort();
       chat.stopTyping?.();
@@ -445,10 +462,12 @@ export class Relay {
       chat.idleTimer = undefined;
       try {
         chat.files?.close();
+        chat.a2a?.close();
       } catch {
         // Ignore bridge teardown errors after the swap has committed.
       }
       chat.files = undefined;
+      chat.a2a = undefined;
       chat.scheduleKey = undefined;
       if (chat.agent) detached.push(chat.agent);
       chat.agent = undefined;
@@ -516,6 +535,7 @@ export class Relay {
       [...this.chats.values()].map(async (chat) => {
         clearTimeout(chat.idleTimer);
         chat.files?.close();
+        chat.a2a?.close();
         const starting = this.abortSetup(chat);
         const agent = chat.agent;
         chat.agent = undefined;
@@ -1020,6 +1040,7 @@ export class Relay {
       this.selections.delete(key);
       clearTimeout(chat.idleTimer);
       chat.files?.close();
+      chat.a2a?.close();
     }
   }
 
@@ -1205,6 +1226,7 @@ export class Relay {
         this.abortSetup(chat);
         chat.forceRotate = false;
         chat.files?.tool.end();
+        chat.a2a?.tool.end();
         chat.queue.length = 0;
         chat.stopTyping?.();
         this.approvals.cancelApproval(chat);
@@ -1446,6 +1468,48 @@ export class Relay {
             text: "[fio send_file turn: " + marker + "]",
           });
       }
+      const a2a = chat.a2a;
+      if (
+        a2a &&
+        a2aTurnAllowed(
+          batch,
+          chat.chatId,
+          chat.threadId,
+          this.allowedTelegramUser,
+          this.allowedWhatsAppOwner,
+        )
+      ) {
+        const turn = chat.turn;
+        const dataDir =
+          this.options.dataDir ??
+          (this.store.file !== ":memory:" ? dirname(this.store.file) : "");
+        a2a.tool.begin((input, signal) => {
+          if (
+            this.stopped ||
+            chat.handoff ||
+            turn.stopped ||
+            chat.turn !== turn ||
+            chat.a2a !== a2a ||
+            chat.agent !== agent ||
+            !agent.alive
+          )
+            throw new A2aError(
+              "A2A calls are unavailable outside an active authorized human turn.",
+            );
+          return invokeA2aPeer({
+            client: this.a2aClient,
+            store: this.store,
+            botName: this.bot.name,
+            chatKey: chat.key,
+            dataDir,
+            env: this.options.env ?? process.env,
+            peers: this.a2aPeers,
+            now: this.now,
+            input,
+            signal,
+          });
+        });
+      }
       const active = chat.turn;
       result = await agent.prompt(sessionId, prompt, (update) => {
         if (
@@ -1513,6 +1577,7 @@ export class Relay {
     } finally {
       chat.turn?.notice?.controller.abort();
       chat.files?.tool.end();
+      chat.a2a?.tool.end();
       chat.stopTyping?.();
       this.schedules.revokeScheduleGrant(chat);
     }

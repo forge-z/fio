@@ -215,6 +215,7 @@ export class AcpAgent {
         server.name === "fio-schedule" ||
         server.name === "fio-web" ||
         server.name === "fio-files" ||
+        server.name === "fio-a2a" ||
         ("headers" in server
           ? server.headers.length > 0
           : "env" in server && server.env.length > 0),

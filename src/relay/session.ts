@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { startA2a } from "../a2a/server.js";
 import { AcpAgent, AgentExited, type PromptResult } from "../agents/acp.js";
 import { runtimeServers } from "../agents/mcp.js";
 import {
@@ -114,10 +115,12 @@ export class SessionController {
         ],
         env: [],
       });
-    // A scheduled session gets no interactive file or scheduling capability.
+    // A scheduled session gets no interactive file, A2A or scheduling capability.
     if (chat) {
       chat.files?.close();
       chat.files = undefined;
+      chat.a2a?.close();
+      chat.a2a = undefined;
       if (
         this.host.isTelegram() &&
         this.host.channel.telegramFiles &&
@@ -149,7 +152,33 @@ export class SessionController {
           );
         }
       }
-      // File setup may have outlived /stop. Never reset a paused proxy then.
+      const a2aPeers = this.host.bot.a2aPeers.filter((name) =>
+        Boolean(this.host.options.a2a?.peers[name]),
+      );
+      if (
+        a2aPeers.length > 0 &&
+        this.host.channel.id !== "none" &&
+        process.platform === "linux" &&
+        !this.host.isStopped()
+      ) {
+        try {
+          const a2a = await startA2a(
+            a2aPeers,
+            this.serverScript("a2a"),
+            this.host.now,
+          );
+          if (this.host.isStopped() || signal?.aborted || !agent.alive)
+            a2a.close();
+          else {
+            chat.a2a = a2a;
+            servers.push(a2a.spec);
+            void agent.exited.then(() => a2a.close());
+          }
+        } catch {
+          this.host.log.warn("A2A peer tool unavailable.");
+        }
+      }
+      // File or A2A setup may have outlived /stop. Never reset a paused proxy then.
       signal?.throwIfAborted();
       // The stdio child receives no agent environment or channel credentials.
       // Its opaque key only resolves during this session's ordinary turns.
@@ -189,6 +218,7 @@ export class SessionController {
         botName: this.host.bot.name,
         proxy: agent.mcpProxy,
         privateHosts: this.host.options.mcpPrivateHosts,
+        reservedEnv: this.host.bot.reservedTokenEnvs,
         log: (line) => this.host.log.warn(line),
         onUnavailable: (index) => unavailable.push(index + 1),
       },

@@ -1074,6 +1074,7 @@ function goFixture(t: TestContext) {
     errors: [],
     reservedPaths: [],
     mcpPrivateHosts: [],
+    a2a: { peers: {} },
   };
   const login = (read: Parameters<typeof openCodeGo>[3], current = () => {}) =>
     openCodeGo(status, "My work", id, read, current);

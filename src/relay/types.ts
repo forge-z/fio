@@ -1,4 +1,6 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
+import type { A2aClientOptions } from "../a2a/client.js";
+import type { startA2a } from "../a2a/server.js";
 import type { AcpAgent } from "../agents/acp.js";
 import type { Choices } from "../agents/options.js";
 import type {
@@ -11,7 +13,7 @@ import type {
   HarnessMenuAction,
   selectionMenu,
 } from "../channels/telegram-menu.js";
-import type { BotConfig } from "../config.js";
+import type { A2aConfig, BotConfig } from "../config.js";
 import type { startFiles } from "../files/server.js";
 import type { HarnessSwitchRequest } from "../restart.js";
 import type { Store } from "../store.js";
@@ -89,6 +91,7 @@ export interface ChatState {
   key: string;
   threadId?: number;
   files?: Awaited<ReturnType<typeof startFiles>>;
+  a2a?: Awaited<ReturnType<typeof startA2a>>;
   cancelled?: boolean;
   chatId: string;
   channel: InboundMessage["channel"];
@@ -150,4 +153,10 @@ export interface RelayOptions {
   mcpHealth?: { fetch?: typeof fetch; timeoutMs?: number };
   /** Operator persona snapshot from `loadSoul`, required when `bot.soul` is set. */
   soul?: string;
+  /** Outbound A2A peer definitions from `fio.yaml`. */
+  a2a?: A2aConfig;
+  /** Optional A2A client overrides (transport, DNS lookup, polling bounds) for tests. */
+  a2aClient?: A2aClientOptions;
+  /** Data directory for resolving private credentials (defaults to `dirname(store.file)`). */
+  dataDir?: string;
 }

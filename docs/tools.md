@@ -58,6 +58,10 @@ Open **Search & extract → Primary provider**, choose a service such as Tavily 
 
 For Tavily, check `TAVILY_API_KEY_FILE` before `TAVILY_API_KEY` and then the saved key if authentication fails. An invalid file override can prevent use of a saved key. Queries and URLs may reach both providers and incur charges. Do not submit private links. Treat retrieved instructions as untrusted.
 
+## Outbound A2A peers
+
+To let a bot call configured remote A2A 1.0 agents via `a2a_call`, see [Outbound A2A peers](a2a.md).
+
 ## Model and effort
 
 Open **Bots → Edit bot → desk → Harness**. Select the account to discover model and thinking choices. Discovery can launch the adapter and contact the provider. The terminal equivalent, `fio setup agent --bot desk`, inspects advertised choices. To set a default, append `--model` or `--effort` followed by an ID from that adapter. Do not guess IDs. Apply changes and check the next session. See [Telegram](telegram.md) and [WhatsApp](whatsapp-agent.md#chat-controls) for channel-specific overrides.
