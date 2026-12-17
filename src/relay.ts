@@ -229,7 +229,12 @@ export class Relay {
     path: readonly string[],
     caller: AbortSignal,
   ) {
-    if (this.stopped || this.teamTask || !this.bot.enabled)
+    if (
+      this.stopped ||
+      this.teamTask ||
+      this.harnessControl.isSwitching ||
+      !this.bot.enabled
+    )
       throw new Error("Teammate is unavailable.");
     const signal = AbortSignal.any([
       caller,

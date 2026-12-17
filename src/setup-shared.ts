@@ -78,7 +78,7 @@ export function validateEditedBotChannel(params: {
       "Cannot verify the same Telegram bot identity. Set both token variables or add a new bot.",
     );
   }
-  if (token && token !== oldToken) reserveTokens(doc, previous, token);
+  if (oldToken && token !== oldToken) reserveTokens(doc, previous, token);
   if (
     previous.channel?.type === "whatsapp_agent" &&
     bot.channel?.type === "whatsapp_agent"

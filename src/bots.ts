@@ -213,52 +213,49 @@ export async function restartFio(
   previousText?: string,
   candidateText?: string,
 ) {
-  {
-    try {
-      // Docker polls for the first YAML every two seconds. Retry only
-      // pre-connect failures; never replay a rejected or uncertain reload.
-      const firstSave =
-        previousText === undefined && candidateText !== undefined;
-      const deadline = performance.now() + 5000;
-      for (;;) {
-        try {
-          await requestRestart(file, dataDir);
-          break;
-        } catch (error) {
-          if (!firstSave || !noInstance(error) || performance.now() >= deadline)
-            throw error;
-          await delay(200, undefined, { signal });
-        }
+  try {
+    // Docker polls for the first YAML every two seconds. Retry only
+    // pre-connect failures; never replay a rejected or uncertain reload.
+    const firstSave = previousText === undefined && candidateText !== undefined;
+    const deadline = performance.now() + 5000;
+    for (;;) {
+      try {
+        await requestRestart(file, dataDir);
+        break;
+      } catch (error) {
+        if (!firstSave || !noInstance(error) || performance.now() >= deadline)
+          throw error;
+        await delay(200, undefined, { signal });
       }
-    } catch (error) {
-      if (
-        switchCommit &&
-        previousText !== undefined &&
-        candidateText !== undefined
-      ) {
-        if (!noInstance(error)) {
-          if (error instanceof RestartUnknown)
-            throw new HarnessSwitchError(
-              `Saved the switch to ${switchCommit.handle}, but the running Fio did not confirm the restart. Outcome unknown: check the Fio logs before retrying.`,
-            );
-          try {
-            publish(file, candidateText, previousText, undefined, false);
-          } catch {
-            throw new HarnessSwitchError(
-              "Harness switch failed to apply, and the configuration could not be restored automatically. Check fio.yaml and its latest backup.",
-            );
-          }
+    }
+  } catch (error) {
+    if (
+      switchCommit &&
+      previousText !== undefined &&
+      candidateText !== undefined
+    ) {
+      if (!noInstance(error)) {
+        if (error instanceof RestartUnknown)
           throw new HarnessSwitchError(
-            "Harness switch failed to apply. The previous configuration was restored and no message was replayed.",
+            `Saved the switch to ${switchCommit.handle}, but the running Fio did not confirm the restart. Outcome unknown: check the Fio logs before retrying.`,
+          );
+        try {
+          publish(file, candidateText, previousText, undefined, false);
+        } catch {
+          throw new HarnessSwitchError(
+            "Harness switch failed to apply, and the configuration could not be restored automatically. Check fio.yaml and its latest backup.",
           );
         }
+        throw new HarnessSwitchError(
+          "Harness switch failed to apply. The previous configuration was restored and no message was replayed.",
+        );
       }
-      throw new Error(
-        "Restart could not be confirmed. Saved changes remain on disk. Check the matching fio run and its logs.",
-      );
     }
-    console.log("Fio restarted.");
+    throw new Error(
+      "Restart could not be confirmed. Saved changes remain on disk. Check the matching fio run and its logs.",
+    );
   }
+  console.log("Fio restarted.");
 }
 
 /** Retire a saved bot in the draft: its data stays and its name stays reserved. */

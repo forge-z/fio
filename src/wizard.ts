@@ -566,8 +566,11 @@ ${SECTION_END}`);
         )
       ).trim();
       if (value === "-") bot.delete("teams");
-      else if (value)
-        bot.set("teams", doc.createNode(teamTags(value.split(","))));
+      else if (value) {
+        const next = teamTags(value.split(","));
+        if (next.length) bot.set("teams", doc.createNode(next));
+        else bot.delete("teams");
+      }
     } else if (action === "save") {
       if (
         !name() ||
