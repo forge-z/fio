@@ -31,6 +31,10 @@ To switch, wait until the bot is idle and send `/harness use <name>` with the li
 
 Images, stickers and audio depend on adapter support. Do not rely on video or document input.
 
+## Emoji reactions
+
+You can respond by reacting to a recent message from the bot. Fio passes the emoji and a short excerpt of the bot message to the agent if it sent that message during the current run. Removing a reaction does not start a turn. Meta's WhatsApp Agent Platform supports receiving reactions but not sending them, so replies from the bot use the existing message types.
+
 ## Replies during tool use
 
 When the agent starts a tool, Fio sends the user-facing text accumulated since the previous tool call. This lets you see progress while the tool runs, before any approval request. Only new text follows at the end of a successful turn. Each message counts toward the send budget. Leave `progress_messages` off to skip additional tool-title previews.

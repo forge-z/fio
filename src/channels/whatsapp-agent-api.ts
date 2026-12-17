@@ -88,8 +88,8 @@ export interface AgentInbound {
   /** Body or caption. */
   text: string;
   media?: AgentInboundMedia;
-  /** Reactions are receive-only and never start a turn. */
-  reaction?: boolean;
+  /** Reactions are receive-only on the Agent Platform. */
+  reaction?: { messageId?: string; emoji?: string };
   /** Message this one quotes, when present. */
   quotedId?: string;
   forwarded?: boolean;
@@ -222,7 +222,11 @@ function parseInbound(raw: unknown): AgentInbound | undefined {
       message.forwarded = true;
   }
   if (type === "reaction" || isRecord(raw.reaction)) {
-    message.reaction = true;
+    const reaction = isRecord(raw.reaction) ? raw.reaction : {};
+    message.reaction = {
+      messageId: str(reaction.message_id),
+      emoji: str(reaction.emoji),
+    };
     return message;
   }
   if (isRecord(raw.text)) message.text = str(raw.text.body) ?? "";

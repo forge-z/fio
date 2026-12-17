@@ -30,8 +30,10 @@ export interface InboundMessage {
   channel: ChannelId;
   chatId: string;
   senderId: string;
-  /** Platform id, unique within the chat. Used for dedupe and quoting. */
+  /** Platform message or synthetic event id, unique within the chat. */
   messageId: string;
+  /** A user's reaction to a bot message, not a new message to react to. */
+  reaction?: { emoji: string[]; snippet: string };
   /** Forwarded content has no reliable evidence of authorship. */
   forwarded?: boolean;
   /** The body or caption contains a blockquote entity. */
@@ -123,8 +125,14 @@ export interface Channel {
       waFormat?: WhatsAppFormat;
       scheduled?: boolean;
       active?: () => boolean;
+      trackReaction?: false;
     },
   ): Promise<ChannelSendResult>;
+  sendReaction?(
+    chatId: string,
+    messageId: string,
+    emoji: string,
+  ): Promise<void>;
   showCompaction?(
     chatId: string,
     signal: AbortSignal,

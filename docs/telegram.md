@@ -2,6 +2,12 @@
 
 Create a dedicated bot with Telegram's BotFather. In [setup](../README.md#get-your-first-reply), use the bot token and a comma-separated list of **user IDs**, not usernames or group IDs. Start with just your own ID. The wizard requires an ID for a new Telegram gateway. If you manage YAML directly, an empty `allowed_user_ids` refuses everyone. In that case, message the running bot privately and inspect the rejected sender in your private logs. Verify the ID before adding it.
 
+## Emoji reactions
+
+The agent can acknowledge your latest message with a native emoji reaction instead of a separate text message. It can also send both a reaction and text. No setup change is needed. Telegram and the chat determine which reactions are available; if Telegram refuses a reaction-only reply, Fio does not substitute an emoji message.
+
+Reacting to a recent message from the bot can also start an agent turn in the same chat or topic. Fio handles added standard emoji from allowed users on bot messages sent during the current run. Reaction removals, anonymous reactions and custom emoji are ignored. Telegram must deliver the [reaction update](https://core.telegram.org/bots/api#update); in groups, the bot must be an administrator.
+
 ## Replies during tool use
 
 When the agent starts a tool, Fio sends the user-facing text it has written so far as one formatted message in the same chat or topic. You can read it while the tool runs, before any approval request. The final message contains only the remaining text. If there is none, a successful turn ends quietly.

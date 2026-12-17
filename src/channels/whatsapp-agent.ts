@@ -1,4 +1,5 @@
 import { splitWhatsApp } from "./whatsapp-format.js";
+import { isEmoji, reactionText, ReactionTargets } from "./reactions.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -204,6 +205,7 @@ export class WhatsAppAgentGateway implements Channel {
   private readonly abort = new AbortController();
   private state?: AgentState;
   private seen = new Map<string, number>();
+  private readonly reactionTargets = new ReactionTargets();
   private closed = false;
   private onMessage: (message: InboundMessage) => Promise<void> =
     async () => {};
@@ -333,6 +335,8 @@ export class WhatsAppAgentGateway implements Channel {
           },
         );
         first ??= sent.id;
+        if (sent.id)
+          this.reactionTargets.remember(chatId, sent.id, parts[index]!);
       } catch (error) {
         if (index > 0 && context?.active && error instanceof ChannelNotSent)
           throw new Error("part of the reply was sent before cancellation");
@@ -398,6 +402,7 @@ export class WhatsAppAgentGateway implements Channel {
     } catch (error) {
       throw this.sendFailure(error, false);
     }
+    if (sent.id) this.reactionTargets.remember(chatId, sent.id, caption ?? "");
     const separate = plan.inlineCaption ? "" : (media.caption?.trim() ?? "");
     if (separate) {
       try {
@@ -525,7 +530,6 @@ export class WhatsAppAgentGateway implements Channel {
   private async handle(message: AgentInbound) {
     if (this.seen.has(message.id)) return;
     const done = () => this.remember(message.id);
-    if (message.reaction) return done();
     // Timestamps have one-second precision; compare at that precision.
     if (
       message.timestampMs === undefined ||
@@ -534,7 +538,11 @@ export class WhatsAppAgentGateway implements Channel {
       // History from before this key was first used, or no time to tell.
       return done();
     }
-    if (!this.admit(message.from)) {
+    if (
+      !(message.reaction
+        ? this.allowed(message.from)
+        : this.admit(message.from))
+    ) {
       this.log.info(
         `WhatsApp agent: dropped inbound from ${maskAgentUser(message.from)} (not allowed).`,
       );
@@ -542,7 +550,20 @@ export class WhatsAppAgentGateway implements Channel {
     }
     let inbound: InboundMessage;
     try {
-      inbound = await this.toInbound(message);
+      if (message.reaction) {
+        const { messageId, emoji } = message.reaction;
+        if (!messageId || !emoji || !isEmoji(emoji)) return done();
+        const target = this.reactionTargets.find(message.from, messageId);
+        if (!target) return done();
+        inbound = {
+          channel: "whatsapp",
+          chatId: message.from,
+          senderId: message.from,
+          messageId: message.id,
+          reaction: { emoji: [emoji], snippet: target.snippet },
+          text: reactionText([emoji]),
+        };
+      } else inbound = await this.toInbound(message);
     } catch (error) {
       // Stopped or closing mid-download: not handled, so not marked seen.
       if (this.stoppedReason || this.closed) return;
@@ -552,8 +573,13 @@ export class WhatsAppAgentGateway implements Channel {
       );
     }
     if (this.stoppedReason || this.closed) return;
-    if (!inbound.unsupported) this.lastInbound.set(message.from, message.id);
-    if (this.options.config.readReceipts && !inbound.unsupported) {
+    if (!inbound.unsupported && !inbound.reaction)
+      this.lastInbound.set(message.from, message.id);
+    if (
+      this.options.config.readReceipts &&
+      !inbound.unsupported &&
+      !inbound.reaction
+    ) {
       this.lastTyping = this.now();
       this.receipt(message.id);
     }

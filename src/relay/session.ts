@@ -16,6 +16,7 @@ import {
 } from "../agents/options.js";
 import { configureChat } from "../agents/preferences.js";
 import type { Channel, InboundMessage, Logger } from "../channels/channel.js";
+import { reactionText } from "../channels/reactions.js";
 import { agentEnv, type BotConfig } from "../config.js";
 import { startFiles } from "../files/server.js";
 import { telegramBody } from "../files/tool.js";
@@ -31,6 +32,7 @@ import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
 import { startTeam, TeamTool } from "../team.js";
 import { denyPermission } from "./approvals.js";
+import { REACTION_INSTRUCTION } from "./reaction.js";
 import {
   HANDOFF_CAP,
   HANDOFF_INTRO,
@@ -669,6 +671,8 @@ export class SessionController {
     const caps = agent.capabilities.promptCapabilities ?? {};
     const media: acp.ContentBlock[] = [];
     const bodies = batch.map((message) => {
+      if (message.reaction)
+        return reactionText(message.reaction.emoji, message.reaction.snippet);
       if (message.channel === "telegram")
         return telegramBody(message, this.host.channel.telegramBotId);
       const notes: string[] = [];
@@ -703,7 +707,11 @@ export class SessionController {
     });
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
     const identity = `Your bot name is ${JSON.stringify(this.host.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
-    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}\n${bodies.join("\n\n")}`;
+    const reaction =
+      this.host.channel.sendReaction && !batch.at(-1)!.reaction
+        ? "\n" + REACTION_INSTRUCTION
+        : "";
+    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${reaction}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }
 

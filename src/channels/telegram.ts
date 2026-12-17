@@ -15,6 +15,7 @@ import {
   type OutboundMedia,
 } from "./channel.js";
 import { formatMarkdown, splitFormatted } from "./telegram-format.js";
+import { isEmoji, reactionText, ReactionTargets } from "./reactions.js";
 import { fileScope, saveDownload } from "../files/workspace.js";
 import { telegramMenuCommands } from "../relay/commands.js";
 import type { Store } from "../store.js";
@@ -406,6 +407,7 @@ export class TelegramChannel implements Channel {
     { items: Incoming[]; timer: ReturnType<typeof setTimeout> }
   >();
   private refused = new Set<number>();
+  private readonly reactionTargets = new ReactionTargets();
   private life?: ReturnType<typeof setInterval>;
 
   readonly telegramFiles = true;
@@ -538,7 +540,7 @@ export class TelegramChannel implements Channel {
         {
           offset: stored,
           timeout,
-          allowed_updates: ["message", "callback_query"],
+          allowed_updates: ["message", "callback_query", "message_reaction"],
         },
         (timeout + 15) * 1000,
         this.abort.signal,
@@ -634,6 +636,14 @@ export class TelegramChannel implements Channel {
   }
 
   private async handle(update: unknown) {
+    if (isRecord(update) && update.message_reaction !== undefined) {
+      const message = this.parseReaction(
+        update.update_id,
+        update.message_reaction,
+      );
+      if (message) return this.deliver([{ kind: "message", message }]);
+      return;
+    }
     const query = isRecord(update) && update.callback_query;
     if (isRecord(query) && typeof query.id === "string")
       void this.call(
@@ -698,6 +708,63 @@ export class TelegramChannel implements Channel {
       return;
     }
     return this.deliver([parsed]);
+  }
+
+  private parseReaction(
+    updateId: unknown,
+    value: unknown,
+  ): InboundMessage | undefined {
+    if (
+      !positiveId(updateId) ||
+      !isRecord(value) ||
+      !positiveId(value.message_id)
+    )
+      return;
+    const { user, chat, old_reaction, new_reaction } = value;
+    if (
+      !isRecord(user) ||
+      value.actor_chat !== undefined ||
+      !positiveId(user.id) ||
+      user.is_bot === true ||
+      !this.options.allowedUserIds.includes(user.id) ||
+      !isRecord(chat) ||
+      !(
+        (chat.type === "private" && chat.id === user.id) ||
+        ((chat.type === "group" || chat.type === "supergroup") &&
+          typeof chat.id === "number" &&
+          Number.isSafeInteger(chat.id) &&
+          chat.id < 0)
+      ) ||
+      !Array.isArray(old_reaction) ||
+      !Array.isArray(new_reaction)
+    )
+      return;
+    const chatId = String(chat.id);
+    const target = this.reactionTargets.find(chatId, String(value.message_id));
+    if (!target) return;
+    const emoji = (items: unknown[]) =>
+      items.flatMap((item) =>
+        isRecord(item) &&
+        item.type === "emoji" &&
+        typeof item.emoji === "string" &&
+        isEmoji(item.emoji)
+          ? [item.emoji]
+          : [],
+      );
+    const previous = new Set(emoji(old_reaction));
+    const added = [...new Set(emoji(new_reaction))].filter(
+      (item) => !previous.has(item),
+    );
+    if (!added.length) return;
+    return {
+      channel: "telegram",
+      chatId,
+      senderId: String(user.id),
+      messageId: `reaction:${updateId}`,
+      threadId: target.threadId,
+      reaction: { emoji: added, snippet: target.snippet },
+      text: reactionText(added),
+    };
   }
 
   private async attach({ message, file }: Incoming): Promise<InboundMessage> {
@@ -854,7 +921,12 @@ export class TelegramChannel implements Channel {
   async sendText(
     chatId: string,
     text: string,
-    context?: { replyTo?: string; threadId?: number; literal?: boolean },
+    context?: {
+      replyTo?: string;
+      threadId?: number;
+      literal?: boolean;
+      trackReaction?: false;
+    },
   ): Promise<ChannelSendResult> {
     this.ready();
     const body = text.trimEnd();
@@ -912,12 +984,38 @@ export class TelegramChannel implements Channel {
         // The first ID is a receipt for the whole report only if every
         // part was acknowledged. A later ID cannot replace a missing one.
         if (!positiveId(sent?.message_id)) first = undefined;
-        else if (index === 0) first = String(sent.message_id);
+        else {
+          const id = String(sent.message_id);
+          if (index === 0) first = id;
+          if (context?.trackReaction !== false)
+            this.reactionTargets.remember(chatId, id, part, context?.threadId);
+        }
       } catch (error) {
         throw this.sendFailure(error, index > 0);
       }
     }
     return { messageId: first };
+  }
+
+  async sendReaction(chatId: string, messageId: string, emoji: string) {
+    this.ready();
+    const id = Number(messageId);
+    if (!/^\d+$/.test(messageId) || !positiveId(id))
+      throw new ChannelNotSent("Invalid Telegram message id.");
+    try {
+      await this.call(
+        "setMessageReaction",
+        {
+          chat_id: chatId,
+          message_id: id,
+          reaction: [{ type: "emoji", emoji }],
+        },
+        5000,
+        this.abort.signal,
+      );
+    } catch (error) {
+      throw this.sendFailure(error, false);
+    }
   }
 
   async showMenu(
@@ -998,7 +1096,14 @@ export class TelegramChannel implements Channel {
         sent.message_thread_id !== context?.threadId
       )
         throw new Error("missing Telegram acknowledgment");
-      return { messageId: String(sent.message_id) };
+      const messageId = String(sent.message_id);
+      this.reactionTargets.remember(
+        chatId,
+        messageId,
+        caption ?? "",
+        context?.threadId,
+      );
+      return { messageId };
     } catch (error) {
       throw this.sendFailure(error, false);
     }

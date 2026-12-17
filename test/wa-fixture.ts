@@ -120,6 +120,17 @@ export function fixture(
     return {
       poll,
       say,
+      async react(target: string, emoji: string, from = owner) {
+        inbox.push({
+          from,
+          id: "wamid." + ++id,
+          type: "reaction",
+          timestamp: String(Math.floor(now / 1000) + 1),
+          reaction: { message_id: target, emoji },
+        });
+        await channel.pollOnce();
+        await relay.idle();
+      },
       store,
       relay,
       async close() {
