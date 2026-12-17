@@ -135,8 +135,9 @@ export class SessionController {
       choices: { model: bot.agent.model, effort: bot.agent.effort },
       onPermission: async (request) => denyPermission(request),
     });
+    let team: Awaited<ReturnType<typeof this.teamServer>>;
     try {
-      const team = await this.teamServer(agent, signal);
+      team = await this.teamServer(agent, signal);
       const servers = [this.memoryServer(), ...(team ? [team.spec] : [])];
       const { sessionId } = await agent.newSession(
         bot.agent.cwd,
@@ -152,6 +153,7 @@ export class SessionController {
         task,
       ].join("\n");
       let reply = "";
+      let toolGap = false;
       const result = await agent.prompt(
         sessionId,
         [{ type: "text", text: prompt }],
@@ -160,8 +162,15 @@ export class SessionController {
             update.sessionUpdate === "agent_message_chunk" &&
             update.content.type === "text" &&
             (update.content.annotations?.audience?.includes("user") ?? true)
-          )
-            reply += update.content.text;
+          ) {
+            const chunk = update.content.text;
+            if (toolGap && /\S$/.test(reply) && /^\S/.test(chunk))
+              reply += "\n\n";
+            if (chunk) toolGap = false;
+            reply += chunk;
+          } else if (update.sessionUpdate === "tool_call" && reply) {
+            toolGap = true;
+          }
         },
       );
       signal.throwIfAborted();
@@ -169,6 +178,7 @@ export class SessionController {
         throw new Error("No completed team reply.");
       return reply.trim();
     } finally {
+      team?.close();
       await agent.close();
     }
   }

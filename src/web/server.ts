@@ -58,6 +58,7 @@ export async function startWeb(
   const clients = new Set<Socket>();
   const listener = createServer((socket) => {
     clients.add(socket);
+    socket.on("error", () => socket.destroy());
     const server = createWebServer(settings, requests);
     const transport = new StdioServerTransport(socket, socket, {
       maxBufferSize: 64 * 1024,

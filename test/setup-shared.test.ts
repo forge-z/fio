@@ -3,10 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parseDocument } from "yaml";
+import { parseConfig } from "../src/config.js";
 import {
   parseAcpArgs,
   parseTelegramUserIds,
   resolveSecretValue,
+  validateEditedBotChannel,
 } from "../src/setup-shared.js";
 
 test("parseTelegramUserIds accepts positive safe integers and rejects invalid inputs", () => {
@@ -40,6 +43,39 @@ test("resolveSecretValue prefers pending over env", () => {
     );
     assert.equal(resolveSecretValue(dir, "TOKEN_B", pending, env), "env-b");
     assert.equal(resolveSecretValue(dir, "MISSING", pending, env), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateEditedBotChannel reserves the previous token when removing a gateway", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fio-setup-shared-"));
+  try {
+    const yaml = [
+      "bots:",
+      "  - name: alpha",
+      "    channel:",
+      "      type: telegram",
+      "      token_env: OLD_TG_TOKEN",
+      "      allowed_user_ids: [123]",
+      "    agent:",
+      "      command: node",
+    ].join("\n");
+    const previous = parseConfig(yaml, {
+      baseDir: dir,
+      env: { OLD_TG_TOKEN: "123:abc" },
+    }).bots[0]!;
+    const doc = parseDocument(yaml);
+    const next = { ...previous, channel: undefined };
+    validateEditedBotChannel({
+      doc,
+      previous,
+      bot: next,
+      previousUsers: undefined,
+      dataDir: dir,
+      value: (ref) => (ref === "OLD_TG_TOKEN" ? "123:abc" : undefined),
+    });
+    assert.deepEqual(doc.toJS().reserved_token_envs, ["OLD_TG_TOKEN"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

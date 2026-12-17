@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdtempSync, rmdirSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -142,11 +142,16 @@ export class TeamTool {
 }
 
 export async function startTeam(toolHandler: TeamTool, script: string[]) {
-  const dir = mkdtempSync(join(tmpdir(), "fio-team-"));
-  const endpoint =
+  const dir =
     process.platform === "win32"
-      ? "\\\\.\\pipe\\fio-team-" + globalThis.crypto.randomUUID()
-      : join(dir, "mcp");
+      ? undefined
+      : mkdtempSync(join(tmpdir(), "fio-team-"));
+  const endpoint = dir
+    ? join(dir, "mcp")
+    : "\\\\.\\pipe\\fio-team-" + globalThis.crypto.randomUUID();
+  const cleanupDir = () => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  };
   let client: Socket | undefined;
   const listener = createServer((socket) => {
     if (client) return socket.destroy();
@@ -156,6 +161,7 @@ export async function startTeam(toolHandler: TeamTool, script: string[]) {
       { name: TEAM_SERVER, version: "0.1.0" },
       { capabilities: { tools: {} } },
     );
+    server.onerror = () => socket.destroy();
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [tool],
     }));
@@ -179,17 +185,11 @@ export async function startTeam(toolHandler: TeamTool, script: string[]) {
     listener.listen(endpoint);
     await once(listener, "listening");
   } catch (error) {
-    rmdirSync(dir);
+    cleanupDir();
     throw error;
   }
   listener.on("error", () => client?.destroy());
-  listener.once("close", () => {
-    try {
-      rmdirSync(dir);
-    } catch {
-      // An external cleanup may have already removed the directory.
-    }
-  });
+  listener.once("close", cleanupDir);
   const spec: acp.McpServerStdio = {
     name: TEAM_SERVER,
     command: process.execPath,

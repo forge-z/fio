@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { HeadlessChannel } from "../src/channels/headless.js";
 import { parseConfig } from "../src/config.js";
 import { Relay } from "../src/relay.js";
 import { Store } from "../src/store.js";
+import { startTeam, TeamTool } from "../src/team.js";
 import {
   FakeChannel,
   fakeBot,
@@ -121,3 +122,49 @@ test("team tool discovers matching running bots and delegates in their own sessi
       store.close();
     }
   }));
+
+test("teamTask separates text emitted before and after a tool call", async () =>
+  withDir("fio-team-gap-", async (dir) => {
+    const store = new Store(":memory:");
+    const bot = fakeBot(
+      dir,
+      { name: "worker", teams: ["ops"], channel: undefined },
+      {
+        FAKE_SCRIPT: JSON.stringify([
+          "Checking...",
+          { tool: "memory_read" },
+          "Done.",
+        ]),
+      },
+    );
+    const relay = new Relay({
+      bot,
+      store,
+      channel: new HeadlessChannel(),
+      log: { info() {}, warn() {}, error() {} },
+    });
+    try {
+      await relay.start();
+      const reply = await relay.runTeamTask(
+        "check status",
+        ["lead", "worker"],
+        new AbortController().signal,
+      );
+      assert.equal(reply, "Checking...\n\nDone.");
+    } finally {
+      await relay.stop();
+      store.close();
+    }
+  }));
+
+test("startTeam removes its temporary directory on close", async () => {
+  const bot = fakeBot(process.cwd(), { name: "alpha", teams: ["ops"] });
+  const bridge = await startTeam(new TeamTool(bot, () => []), ["noop.js"]);
+  const endpoint = bridge.spec.args.at(-1)!;
+  const socketDir =
+    process.platform === "win32" ? undefined : dirname(endpoint);
+  if (socketDir) assert.equal(existsSync(socketDir), true);
+  bridge.close();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  if (socketDir) assert.equal(existsSync(socketDir), false);
+});
