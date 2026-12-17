@@ -483,6 +483,7 @@ export class AutomaticMemory {
             .slice(0, 8000);
       return this.curator.context(owner.id, before, query, {
         procedures: selected !== 0,
+        abstain: withTranscript,
         selected,
         used: (source) => this.exposed.set(batch[0], source),
         transcript:
@@ -492,7 +493,13 @@ export class AutomaticMemory {
               message.hasBlockquote || message.threadId !== undefined,
           )
             ? (hasFacts) =>
-                this.transcriptContext(current.scope, query, before, hasFacts)
+                this.transcriptContext(
+                  current.scope,
+                  owner.id,
+                  query,
+                  before,
+                  hasFacts,
+                )
             : undefined,
       });
     } catch {
@@ -552,6 +559,7 @@ export class AutomaticMemory {
 
   private transcriptContext(
     scope: MemoryScope,
+    owner: number,
     query: string,
     before: number,
     hasFacts: boolean,
@@ -564,6 +572,7 @@ export class AutomaticMemory {
         this.now(),
         this.store.transcriptReset(scope.bot, scope.chatId),
         hasFacts,
+        (source) => !this.curator.closedSource(owner, source),
       );
       const selected: typeof entries = [];
       const render = (items: typeof entries) =>

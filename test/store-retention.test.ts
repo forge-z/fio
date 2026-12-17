@@ -39,7 +39,7 @@ test("handoff and /status query plans use indexes without temporary sorting", ()
     store.bindHarness("bot", "profile");
     store.activeSession("bot", "42");
     store.preferences("bot", "42");
-    store.latestHandoff("bot", "42");
+    store.latestHandoff("bot", "42", 0);
     store.lastTurn("bot", "42", "session");
     memory.status({ channel: "telegram", chatId: "42", senderId: "42" });
     assert.equal(plans.length, 8);

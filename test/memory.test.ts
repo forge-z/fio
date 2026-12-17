@@ -19,7 +19,15 @@ import {
   READ_LIMIT,
   SEARCH_OUTPUT_CAP,
 } from "../src/memory/files.js";
-import { TSX, fakeBot, harness, readAgentLog, withDir } from "./helpers.js";
+import {
+  TSX,
+  fakeBot,
+  harness,
+  promptText,
+  prompts,
+  readAgentLog,
+  withDir,
+} from "./helpers.js";
 
 const NOON = Date.UTC(2026, 11, 12, 12, 0, 0);
 
@@ -56,7 +64,11 @@ function seedHistory(dir: string) {
 test("memory_search ranks lines matching more query terms first", async () => {
   await withDir("fio-mem-search-", async (dir) => {
     seed(dir);
-    const files = new MemoryFiles(dir, { now: () => NOON, timezone: "UTC" });
+    const files = new MemoryFiles(dir, {
+      now: () => NOON,
+      timezone: "UTC",
+      handoffTtlHours: 48,
+    });
     const hits = files.searchHits("Ana coffee tea", 10);
     assert.deepEqual(
       hits.map((hit) => `${hit.path}:${hit.line}`),
@@ -284,14 +296,15 @@ test("the fio-memory MCP server works over stdio", async () => {
 test("/forget removes only the requesting chat's matching handoffs from SQLite and live MCP", async () => {
   await withDir("fio-mem-forget-handoff-", async (dir) => {
     const bot = fakeBot(dir);
-    const h = await harness(dir, bot);
+    const now = Date.now();
+    const h = await harness(dir, bot, { clock: { now } });
     const files = (handoffScope?: string) =>
-      new MemoryFiles(bot.memoryDir, { handoffScope, now: () => NOON });
+      new MemoryFiles(bot.memoryDir, { handoffScope, now: () => now });
     const owner = files("42");
     const other = files("100");
     function save(chat: string, memory: MemoryFiles, text: string) {
       const path = memory.saveHandoff(text);
-      h.store.saveHandoff(bot.name, chat, "old", path, text, NOON);
+      h.store.saveHandoff(bot.name, chat, "old", path, text, now);
       return path;
     }
     const clients: Client[] = [];
@@ -300,7 +313,7 @@ test("/forget removes only the requesting chat's matching handoffs from SQLite a
       await h.relay.idle();
       await h.channel.push("/new");
       await h.relay.idle();
-      const rotated = h.store.latestHandoff(bot.name, "42")!;
+      const rotated = h.store.latestHandoff(bot.name, "42", 0)!;
       assert.match(owner.read(rotated.path), /user likes tests/);
       const matched = save("42", owner, "Projeto: migração Metalpar");
       const legacy = save("42", files(), "Metalpar legacy migração");
@@ -354,7 +367,7 @@ test("/forget removes only the requesting chat's matching handoffs from SQLite a
       await h.channel.push("/forget metalpar MIGRACAO");
       await h.relay.idle();
       assert.match(h.channel.texts().at(-1)!, /Removed 3 handoff summaries/);
-      assert.equal(h.store.latestHandoff(bot.name, "42")?.path, kept);
+      assert.equal(h.store.latestHandoff(bot.name, "42", 0)?.path, kept);
       assert.deepEqual(
         h.store
           .all<{ path: string }>(
@@ -375,7 +388,7 @@ test("/forget removes only the requesting chat's matching handoffs from SQLite a
       await h.relay.idle();
       await h.channel.push("/forget all");
       await h.relay.idle();
-      assert.equal(h.store.latestHandoff(bot.name, "42"), undefined);
+      assert.equal(h.store.latestHandoff(bot.name, "42", 0), undefined);
       assert.match(h.channel.texts().at(-1)!, /Removed 2 handoff summaries/);
       assert.equal(owner.search("tests Metalpar"), "");
       assert.equal(await search(mine!, "tests Metalpar"), "No matches.");
@@ -383,14 +396,57 @@ test("/forget removes only the requesting chat's matching handoffs from SQLite a
         assert.equal(existsSync(join(bot.memoryDir, path)), false);
         assert.equal((await read(mine!, path)).isError, true);
       }
-      assert.equal(h.store.latestHandoff(bot.name, "100")?.path, foreign);
+      assert.equal(h.store.latestHandoff(bot.name, "100", 0)?.path, foreign);
       assert.ok((await search(theirs!, "migração")).includes(foreign));
       assert.equal(
-        h.store.latestHandoff(bot.name, "-100:topic:3")?.path,
+        h.store.latestHandoff(bot.name, "-100:topic:3", 0)?.path,
         topic,
       );
     } finally {
       await Promise.all(clients.map((client) => client.close()));
+      await h.close();
+    }
+  });
+});
+
+test("handoff vencido não entra na sessão nem na busca e /forget apaga a cópia", async () => {
+  await withDir("fio-mem-validade-", async (dir) => {
+    const bot = fakeBot(dir, { handoffTtlHours: 1 });
+    const h = await harness(dir, bot);
+    try {
+      const summary = "A migração do catálogo ainda precisa de revisão.";
+      const files = new MemoryFiles(bot.memoryDir, {
+        now: () => h.clock.now,
+        handoffScope: "42",
+        handoffTtlHours: bot.handoffTtlHours,
+      });
+      const path = files.saveHandoff(summary);
+      h.store.saveHandoff(
+        bot.name,
+        "42",
+        "anterior",
+        path,
+        summary,
+        h.clock.now,
+      );
+      h.clock.now += 3_599_999;
+      assert.match(files.read(path), /migração/);
+      assert.match(await files.searchAsync("migração"), /catálogo/);
+      h.clock.now++;
+      assert.throws(() => files.read(path), /No such memory file/);
+      assert.equal(files.search("migração"), "");
+      assert.equal(await files.searchAsync("migração"), "");
+      await h.channel.push("Vamos continuar?", "42");
+      await h.relay.idle();
+      assert.doesNotMatch(promptText(prompts(dir).at(-1)!), /migração/);
+      assert.equal(h.store.latestHandoff(bot.name, "42", 0)?.path, path);
+      assert.ok(existsSync(join(bot.memoryDir, path)));
+      await h.channel.push("/forget migração", "42");
+      await h.relay.idle();
+      assert.match(h.channel.texts().at(-1)!, /Removed 1 handoff summaries/);
+      assert.equal(h.store.latestHandoff(bot.name, "42", 0), undefined);
+      assert.ok(!existsSync(join(bot.memoryDir, path)));
+    } finally {
       await h.close();
     }
   });

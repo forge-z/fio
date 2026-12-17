@@ -4,6 +4,7 @@ import { test, type TestContext } from "node:test";
 import type { InboundMessage } from "../src/channels/channel.js";
 import { parseUpdate } from "../src/channels/telegram.js";
 import { AutomaticMemory } from "../src/memory/automatic.js";
+import { Curator } from "../src/memory/curator.js";
 import { Store } from "../src/store.js";
 import { withDir } from "./helpers.js";
 
@@ -41,6 +42,111 @@ function ask(memory: AutomaticMemory, text: string, who = "42") {
   memory.capture(input);
   return memory.context([input]);
 }
+
+test("ignora pedidos avulsos, grava decisões e substitui apenas a revisão indicada", (t) => {
+  const { open, store } = fixture(t);
+  const memory = open();
+  const curator = new Curator(store, "test", "UTC");
+  const owner = curator.owner({
+    bot: "test",
+    channel: "telegram",
+    chatId: "42",
+    senderId: "42",
+  }).id;
+  memory.capture(message("Faça um resumo do catálogo."));
+  memory.tick();
+  assert.deepEqual(store.all("SELECT text FROM memory_facts"), []);
+  const review = (id: number, text: string) =>
+    curator.prepare(owner, [{ id, text }]);
+  const selection = (id: number, replaces?: number) =>
+    JSON.stringify([{ id, kind: "decision", replaces }]);
+  const original = "Depois do debate, fechamos com o trem no projeto Lago.";
+  const revisada = "Em vez do trem, fechamos com o navio no projeto Lago.";
+  const atrasada = "Ficamos com o ônibus no projeto Lago.";
+  review(10, original).apply(selection(10));
+  const stale = review(12, atrasada);
+  review(11, revisada).apply(selection(11, 10));
+  stale.apply(selection(12, 10));
+  assert.deepEqual(
+    store
+      .all<{ active: number; text: string }>(
+        "SELECT active,text FROM memory_facts ORDER BY source",
+      )
+      .map(({ active, text }) => [active, text]),
+    [
+      [0, original],
+      [1, revisada],
+    ],
+  );
+  assert.match(
+    curator.context(owner, 13, "O que foi decidido no projeto Lago?"),
+    /navio/,
+  );
+  assert.doesNotMatch(
+    curator.context(owner, 13, "O que foi decidido no projeto Sol?"),
+    /navio/,
+  );
+});
+
+test("encerra a pendência, abstém-se de lembrá-la e /forget apaga também a revisão inativa", async (t) => {
+  const { open, store } = fixture(t);
+  const memory = open();
+  memory.capture(message("Ainda falta revisar o catálogo do projeto Lago."));
+  memory.tick();
+  assert.match(ask(memory, "O que falta no projeto Lago?"), /catálogo/);
+  memory.capture(message("Já terminei de revisar o catálogo do projeto Lago."));
+  memory.tick();
+  const question = message("O que falta revisar no projeto Lago?");
+  memory.capture(question);
+  const prompt = await memory.recall([question]);
+  assert.match(prompt, /Fio memory abstained/);
+  assert.doesNotMatch(prompt, /Ainda falta revisar/);
+  assert.equal(
+    store.get<{ active: number }>(
+      "SELECT active FROM memory_facts WHERE kind='pending'",
+    )?.active,
+    0,
+  );
+  assert.match(
+    memory.command(message("/recall user catálogo"))!,
+    /Ainda falta revisar/,
+  );
+  assert.match(
+    memory.command(message("/forget catálogo"))!,
+    /Removed 2 automatic facts/,
+  );
+  assert.deepEqual(store.all("SELECT text FROM memory_facts"), []);
+});
+
+test("migra fatos já gravados sem perder a fonte nem o estado do digest", (t) => {
+  const { open, store } = fixture(t);
+  const scope = {
+    bot: "test",
+    channel: "telegram",
+    chatId: "42",
+    senderId: "42",
+  };
+  const owner = new Curator(store, "test", "UTC").owner(scope).id;
+  store.db.exec(`
+    DROP TABLE memory_facts;
+    CREATE TABLE memory_facts(
+      owner INTEGER NOT NULL REFERENCES memory_owners(id),
+      source INTEGER NOT NULL, kind TEXT NOT NULL, topic TEXT NOT NULL, text TEXT NOT NULL,
+      consolidated INTEGER NOT NULL DEFAULT 0, digest INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(owner,kind,topic)
+    );
+  `);
+  store.run(
+    "INSERT INTO memory_facts VALUES(?,1,'profile','cafe','Prefiro café forte.',1,1)",
+    owner,
+  );
+  const memory = open();
+  assert.match(memory.command(message("/memory digest"))!, /café forte.*#1/);
+  assert.equal(
+    store.get<{ active: number }>("SELECT active FROM memory_facts")?.active,
+    1,
+  );
+});
 
 test("topic prompts do not reuse unthreaded transcript excerpts", async (t) => {
   const { open } = fixture(t);
@@ -354,7 +460,7 @@ test("nightly limits are measured in UTF-8 bytes and the digest stays bounded", 
   memory.tick();
   assert.ok(
     store.get<{ n: number }>(
-      "SELECT sum(length(CAST(text AS BLOB))) as n FROM memory_facts",
+      "SELECT sum(length(CAST(text AS BLOB))) as n FROM memory_facts WHERE active=1",
     )!.n <= 4000,
   );
   assert.ok(
@@ -508,7 +614,7 @@ test("restating a standing rule with other spacing, case or final punctuation ke
       store
         .all<{ source: number; text: string }>(
           `SELECT f.source,f.text FROM memory_facts f JOIN memory_owners o ON o.id=f.owner
-          WHERE o.bot='test' AND o.chat_id=? AND f.kind='instruction' ORDER BY f.source`,
+          WHERE o.bot='test' AND o.chat_id=? AND f.kind='instruction' AND f.active=1 ORDER BY f.source`,
           owner,
         )
         .map(({ text }) => text);

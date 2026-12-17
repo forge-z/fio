@@ -114,6 +114,7 @@ export class Relay {
     this.memory = new MemoryFiles(this.bot.memoryDir, {
       now: this.now,
       timezone: this.bot.timezone,
+      handoffTtlHours: this.bot.handoffTtlHours,
     });
     this.approvals = new ApprovalController({
       bot: this.bot,

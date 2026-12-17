@@ -19,6 +19,8 @@ bots:
     # Set in fio setup → Bots → Edit bot → Team. One matching tag is enough.
     teams: [research, support]
     timezone: Europe/Lisbon
+    # Continuity summaries can be recalled for this many hours (default: 24).
+    handoff_ttl_hours: 24
     channel:
       type: telegram
       token_env: TELEGRAM_BOT_TOKEN

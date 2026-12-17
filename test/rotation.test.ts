@@ -111,7 +111,7 @@ test("/forget all prevents an in-flight rotation from saving a stale handoff", a
       await h.channel.push("/forget all");
       writeFileSync(gate, "");
       await h.relay.idle();
-      assert.equal(h.store.latestHandoff(bot.name, "42"), undefined);
+      assert.equal(h.store.latestHandoff(bot.name, "42", 0), undefined);
       assert.deepEqual(handoffFiles(bot.memoryDir), []);
     } finally {
       writeFileSync(gate, "");

@@ -19,6 +19,10 @@ import {
 } from "./harness-selector.js";
 import { harnessChanged, savedDefaults } from "./harness-switch.js";
 import { AgentAuthError, checkCommand } from "./manage.js";
+import {
+  DEFAULT_HANDOFF_TTL_HOURS,
+  validHandoffTtl,
+} from "./memory/handoff.js";
 import { listProfiles, managedDefaults } from "./profiles.js";
 import { mcpMenu, warnPiHttp } from "./mcp-wizard.js";
 import { newRef, readSecret } from "./secrets.js";
@@ -547,9 +551,9 @@ export async function editBot(
       return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Changing its gateway would mix that history, so this bot keeps its gateway. Create a new bot for ${GATEWAY_LABELS[type]} instead.`;
     }
   }
-  const [harnessChoice, gatewayKey, mcpKey, teamKey] = creating
-    ? ["2", "3", "4", "5"]
-    : ["1", "2", "3", "4"];
+  const [harnessChoice, gatewayKey, mcpKey, teamKey, handoffKey] = creating
+    ? ["2", "3", "4", "5", "6"]
+    : ["1", "2", "3", "4", "5"];
   for (;;) {
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
@@ -563,6 +567,7 @@ ${harnessChoice} - Harness    ${accountLabel(bot, catalog)}
 ${gatewayKey} - Gateway    ${gatewayLabel()}
 ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
 ${teamKey} - Team       ${tags || "None"}
+${handoffKey} - Handoff TTL ${bot.get("handoff_ttl_hours") ?? DEFAULT_HANDOFF_TTL_HOURS} h
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
@@ -619,6 +624,16 @@ ${SECTION_END}`);
         if (next.length) bot.set("teams", doc.createNode(next));
         else bot.delete("teams");
       }
+    } else if (key === handoffKey) {
+      const value = (
+        await io.ask(
+          `Handoff TTL in hours (positive whole number; default resets to ${DEFAULT_HANDOFF_TTL_HOURS}; Enter keeps current)`,
+        )
+      ).trim();
+      if (value.toLowerCase() === "default") bot.delete("handoff_ttl_hours");
+      else if (/^\d+$/.test(value) && validHandoffTtl(Number(value)))
+        bot.set("handoff_ttl_hours", Number(value));
+      else if (value) console.log("Invalid handoff TTL.");
     } else if (action === "save") {
       const hasChannel = !!bot.getIn(["channel", "type"]);
       const rawTeams = bot.get("teams");

@@ -18,6 +18,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, normalize, relative, sep } from "node:path";
 import { inDirectory } from "../files/workspace.js";
 import { containsEntry, storable } from "./entries.js";
+import { DEFAULT_HANDOFF_TTL_HOURS, handoffMinTime } from "./handoff.js";
 
 /**
  * A bot's Markdown memory: `PROFILE.md`, `MEMORY.md` (durable facts, capped), `daily/`
@@ -40,6 +41,8 @@ const SEARCH_MAX_TERMS = 32;
 const HIT_TEXT_CAP = 300;
 const DAILY = /^\d{4}-\d{2}-\d{2}\.md$/;
 const HANDOFF_SCOPE = /^[0-9a-f]{64}-/;
+const HANDOFF_STAMP =
+  /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})Z(?:-\d+)?\.md$/;
 
 export interface SearchHit {
   path: string;
@@ -254,6 +257,7 @@ export class MemoryFiles {
   private readonly now: () => number;
   private readonly timezone?: string;
   private readonly handoffPrefix: string | null;
+  private readonly handoffTtlHours: number;
 
   constructor(
     readonly dir: string,
@@ -261,10 +265,12 @@ export class MemoryFiles {
       now?: () => number;
       timezone?: string;
       handoffScope?: string | null;
+      handoffTtlHours?: number;
     } = {},
   ) {
     this.now = options.now ?? Date.now;
     this.timezone = options.timezone;
+    this.handoffTtlHours = options.handoffTtlHours ?? DEFAULT_HANDOFF_TTL_HOURS;
     this.handoffPrefix =
       options.handoffScope === null
         ? null
@@ -276,6 +282,16 @@ export class MemoryFiles {
 
   private ownsHandoff(name: string) {
     return (HANDOFF_SCOPE.exec(name)?.[0] ?? "") === this.handoffPrefix;
+  }
+
+  private activeHandoff(name: string) {
+    if (!this.ownsHandoff(name)) return false;
+    const stamp = HANDOFF_STAMP.exec(name.replace(HANDOFF_SCOPE, ""));
+    return (
+      !!stamp &&
+      Date.parse(`${stamp[1]}:${stamp[2]}:${stamp[3]}Z`) >=
+        handoffMinTime(this.now(), this.handoffTtlHours)
+    );
   }
 
   /** `YYYY-MM-DD` and `HH:MM` in the bot's zone. */
@@ -306,7 +322,7 @@ export class MemoryFiles {
       this.handoffPrefix === null
         ? []
         : listMarkdown(join(this.dir, "handoff"))
-            .filter((name) => this.ownsHandoff(name))
+            .filter((name) => this.activeHandoff(name))
             .reverse()
             .map((name) => `handoff/${name}`);
     const daily = listMarkdown(join(this.dir, "daily"))
@@ -369,7 +385,7 @@ export class MemoryFiles {
             await withRecallDirectory(join(root, folder), async (dir) => {
               const names = await newestMarkdown(dir, (name) =>
                 folder === "handoff"
-                  ? this.ownsHandoff(name)
+                  ? this.activeHandoff(name)
                   : DAILY.test(name),
               );
               for (const name of names.slice(0, remaining)) {
@@ -417,7 +433,7 @@ export class MemoryFiles {
     const [folder, name, nested] = relative(this.dir, file).split(sep);
     if (
       folder?.toLowerCase() === "handoff" &&
-      (!name || nested || !this.ownsHandoff(name))
+      (!name || nested || !this.activeHandoff(name))
     )
       throw new Error("No such memory file.");
     return readFile(

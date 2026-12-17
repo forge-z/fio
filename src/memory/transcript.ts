@@ -137,6 +137,7 @@ export class Transcript {
     nowMs: number,
     reset: { at: number; id: number },
     numberedOnly = false,
+    includeSource?: (id: number) => boolean,
   ) {
     const terms = memoryTerms(query, true).slice(0, 32);
     if (!terms.length) return [];
@@ -169,6 +170,7 @@ export class Transcript {
         !safeMemoryText(text)
       )
         continue;
+      if (includeSource && !includeSource(Number(id))) continue;
       const anchors = requiredNumbers.length ? requiredNumbers : matches;
       let start = 0;
       for (const match of text.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu)) {

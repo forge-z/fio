@@ -958,10 +958,10 @@ for (const phase of [
           [],
         );
         assert.equal(
-          h.store.latestHandoff("test", "42")?.text,
+          h.store.latestHandoff("test", "42", 0)?.text,
           phase.endsWith("closeSession") ? "answer" : undefined,
         );
-        assert.equal(h.store.latestHandoff("test", "100")?.text, "answer");
+        assert.equal(h.store.latestHandoff("test", "100", 0)?.text, "answer");
         assert.deepEqual(
           h.channel.sent.filter((m) => m.chatId === "42").map((m) => m.text),
           ["Stopped."],
@@ -1237,7 +1237,7 @@ function stoppedClose(t: TestContext, canLoad: boolean) {
       h.store.saveHandoff("test", "42", "old", "old.md", "stale", h.clock.now);
       await h.channel.push("/new");
       await entered;
-      const ready = h.store.latestHandoff("test", "42")?.text;
+      const ready = h.store.latestHandoff("test", "42", 0)?.text;
       await h.channel.push("/stop");
       release();
       await h.relay.idle();

@@ -425,8 +425,20 @@ export function recallQuery(query: string) {
   const terms = new Set(memoryTerms(text, true));
   // Acknowledgments such as "Combinado!" have no subject to match.
   if (kinds.size && !terms.size && !recall)
-    return { kinds: new Set<string>(), projects: [], terms, completed: false };
-  return { kinds, projects, terms, completed };
+    return {
+      kinds: new Set<string>(),
+      projects: [],
+      terms,
+      completed: false,
+      memoryRequest: false,
+    };
+  const memoryRequest =
+    (recall &&
+      (kinds.size > 0 ||
+        projects.length > 0 ||
+        /\b(?:remember|recall)\b/u.test(text))) ||
+    /\b(?:lembra(?:r|mos)?|recorda(?:r)?|recall)\b/u.test(text);
+  return { kinds, projects, terms, completed, memoryRequest };
 }
 
 export function extractMemory(input: string) {

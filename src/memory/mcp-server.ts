@@ -16,6 +16,7 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { MEMORY_LIMIT, MemoryFiles } from "./files.js";
+import { validHandoffTtl } from "./handoff.js";
 
 const TOOLS = [
   {
@@ -128,7 +129,7 @@ async function main(argv: string[]) {
   const dir = at >= 0 ? argv[at + 1] : undefined;
   if (!dir) {
     process.stderr.write(
-      "usage: mcp-server --dir <memory dir> [--timezone <IANA zone>] [--handoff-scope <chat key>]\n",
+      "usage: mcp-server --dir <memory dir> [--timezone <IANA zone>] [--handoff-scope <chat key>] [--handoff-ttl-hours <hours>]\n",
     );
     process.exit(2);
   }
@@ -136,8 +137,16 @@ async function main(argv: string[]) {
   const timezone = zone >= 0 ? argv[zone + 1] : undefined;
   const scope = argv.indexOf("--handoff-scope");
   const handoffScope = scope >= 0 ? (argv[scope + 1] ?? null) : null;
+  const ttl = argv.indexOf("--handoff-ttl-hours");
+  const handoffTtlHours = ttl >= 0 ? Number(argv[ttl + 1]) : undefined;
+  if (handoffTtlHours !== undefined && !validHandoffTtl(handoffTtlHours)) {
+    process.stderr.write(
+      "Invalid handoff TTL. Use a positive whole number of hours.\n",
+    );
+    process.exit(2);
+  }
   const server = createMemoryServer(
-    new MemoryFiles(dir, { timezone, handoffScope }),
+    new MemoryFiles(dir, { timezone, handoffScope, handoffTtlHours }),
   );
   await server.connect(new StdioServerTransport());
 }

@@ -105,7 +105,15 @@ test("Total Recall is local to the private sender; deletion and opt-out bypass A
       await send("/memory on");
       assert.doesNotMatch(await send("/recall cafe"), /aromático/);
       await send(question);
-      assert.deepEqual(prompts(dir).at(-1)!.params.prompt, expected(question));
+      const prompt = prompts(dir).at(-1)!.params.prompt!;
+      assert.match(prompt[0].text!, /Fio memory abstained/);
+      assert.deepEqual(
+        prompt.map((block) => ({
+          ...block,
+          text: block.text?.replace(/^Fio memory abstained:[^\n]+\n\n/m, ""),
+        })),
+        expected(question),
+      );
     } finally {
       await h.close();
     }
