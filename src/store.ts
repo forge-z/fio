@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   duration_ms INTEGER,
+  timeout_minutes INTEGER,
   result TEXT,
   error TEXT,
   usage TEXT,
@@ -255,6 +256,12 @@ export class Store {
       this.db.exec(
         "ALTER TABLE agent_runs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0",
       );
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='timeout_minutes'",
+      )
+    )
+      this.db.exec("ALTER TABLE agent_runs ADD COLUMN timeout_minutes INTEGER");
     for (const [column, type] of Object.entries({
       kind: "TEXT NOT NULL DEFAULT 'reminder' CHECK(kind IN ('agent','reminder'))",
       model: "TEXT",

@@ -13,6 +13,19 @@ export class ScheduledOutput {
   private progressIds = new Set<string>();
   private pending = new Set<string>();
   private seen = new Set<string>();
+  private lastTool?: {
+    id: string;
+    kind: string;
+    startedAt?: number;
+    endedAt?: number;
+  };
+
+  lastToolTiming() {
+    const tool = this.lastTool;
+    if (tool?.startedAt === undefined) return "";
+    const ms = Math.round((tool.endedAt ?? performance.now()) - tool.startedAt);
+    return ` Last tool: ${tool.kind} (${ms} ms${tool.endedAt === undefined ? ", still running" : ""}).`;
+  }
 
   private boundary() {
     if (this.messageId !== undefined) this.progressIds.add(this.messageId);
@@ -53,8 +66,22 @@ export class ScheduledOutput {
       this.seen.add(id);
       this.boundary();
       if (!terminal) this.pending.add(id);
+      this.lastTool = {
+        id,
+        kind:
+          update.kind &&
+          /^(?:read|edit|execute|delete|move|search|fetch|think|switch_mode|other)$/.test(
+            update.kind,
+          )
+            ? update.kind
+            : "other",
+        startedAt: terminal ? undefined : performance.now(),
+      };
     }
-    if (terminal) this.pending.delete(id);
+    if (terminal) {
+      this.pending.delete(id);
+      if (this.lastTool?.id === id) this.lastTool.endedAt ??= performance.now();
+    }
 
     const result = record(update.rawOutput);
     const wrapped = Object.hasOwn(result, "error") ? record(result.result) : {};

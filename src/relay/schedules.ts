@@ -4,7 +4,7 @@ import { acpFailureReason, AgentTimeout } from "../agents/errors.js";
 import { SessionSetupError } from "../agents/options.js";
 import type { Channel, InboundMessage, Logger } from "../channels/channel.js";
 import { cronMenu, pruneCronMenus } from "../channels/telegram-crons.js";
-import type { BotConfig } from "../config.js";
+import { DEFAULT_TASK_TIMEOUT_MINUTES, type BotConfig } from "../config.js";
 import type { AutomaticMemory } from "../memory/automatic.js";
 import { containsCredential } from "../memory/entries.js";
 import { ScheduledOutput } from "../schedule/agent-output.js";
@@ -249,12 +249,12 @@ export class ScheduleController {
             const outcome = await this.executeTask({
               ...preview,
               schedule_id: preview.id,
+              timeout_minutes:
+                this.host.bot.smartCronTimeoutMinutes?.[preview.id] ?? null,
             });
             const report = outcome.error
               ? "Failed: " + outcome.error
-              : outcome.result === "NOTHING"
-                ? "Silent (NOTHING)"
-                : outcome.result || "Failed: Empty agent response";
+              : outcome.result || "Failed: Empty agent response";
             const snippet = report
               .slice(0, 3900)
               .replace(/[\uD800-\uDBFF]$/, "");
@@ -288,6 +288,7 @@ export class ScheduleController {
               this.host.store,
               this.scheduleBot,
               this.host.now(),
+              this.host.bot.smartCronTimeoutMinutes,
             );
             if (!run) break;
             const outcome = await this.executeTask(run);
@@ -334,7 +335,11 @@ export class ScheduleController {
     if (!allowed()) return unavailable();
     const controller = new AbortController();
     this.taskAbort = controller;
-    const deadline = setTimeout(() => controller.abort(), 15 * 60_000);
+    const timeoutMinutes = run.timeout_minutes ?? DEFAULT_TASK_TIMEOUT_MINUTES;
+    const deadline = setTimeout(
+      () => controller.abort(new AgentTimeout()),
+      timeoutMinutes * 60_000,
+    );
     let sessionId: string | undefined;
     let agent: AcpAgent | undefined;
     let notice: string | undefined;
@@ -390,7 +395,7 @@ export class ScheduleController {
         "Report any part of the task you could not complete.";
       const instruction = notice
         ? notice + " " + reportMissing
-        : "If there is nothing to report, reply with exactly NOTHING.";
+        : "If there is nothing to report, briefly confirm what you checked.";
       const monitor =
         this.host.isTelegram() && run.text.startsWith("[monitor]\n");
       const text = [
@@ -440,10 +445,15 @@ export class ScheduleController {
             }.`,
           ),
         };
-      const raw = report && report !== "NOTHING" ? report : final;
+      const raw = report ?? final;
       if (!raw)
         return { ...metadata, error: withNotice("Empty agent response") };
-      if (raw !== "NOTHING" && (raw === text.trim() || raw === run.text.trim()))
+      if (raw === "NOTHING")
+        return {
+          ...metadata,
+          error: withNotice("Agent returned no completion report."),
+        };
+      if (raw === text.trim() || raw === run.text.trim())
         return {
           ...metadata,
           error: withNotice(
@@ -457,16 +467,20 @@ export class ScheduleController {
         };
       return {
         ...metadata,
-        routine: !!report && report !== "NOTHING" && !notice,
+        routine: !!report && !notice,
         result: raw,
       };
     } catch (error) {
       if (controller.signal.aborted)
         return {
           sessionId,
-          ...(this.host.isStopped()
-            ? unavailable()
-            : { error: withNotice("Agent task timed out.") }),
+          ...(controller.signal.reason instanceof AgentTimeout
+            ? {
+                error: withNotice(
+                  `Agent task timed out after ${timeoutMinutes} min.${output.lastToolTiming()}`,
+                ),
+              }
+            : unavailable()),
         };
       return {
         sessionId,

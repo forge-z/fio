@@ -313,6 +313,63 @@ test("doctor reports fixed Smart Cron errors without dynamic notices or raw deta
     assert.ok(!report.stdout.includes(SECRET));
   }));
 
+test("doctor exposes overdue runs and safe timeout metadata without exposing tool data", () =>
+  withDir("fio-doctor-cron-timeout-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const now = Date.now();
+    const timeout =
+      "Agent task timed out after 30 min. Last tool: execute (1234 ms, still running).";
+    try {
+      for (const [id, state, age, minutes, reason] of [
+        [1, "running", 16, null, null],
+        [2, "running", 16, 30, null],
+        [3, "running", 31, 30, null],
+        [4, "queued", 31, null, null],
+        [5, "failed", 1, 30, timeout + "\n\n" + SECRET],
+        [
+          6,
+          "failed",
+          1,
+          30,
+          "Agent task timed out after 30 min. Last tool: " +
+            SECRET +
+            " (500 ms).",
+        ],
+      ] as const)
+        store.run(
+          `INSERT INTO agent_runs
+             (id,bot,chat_id,schedule_id,text,trigger,state,created_at,updated_at,timeout_minutes,error)
+           VALUES (?,'test','chat',?,'task','manual',?,?,?,?,?)`,
+          id,
+          id,
+          state,
+          now - age * 60_000,
+          now - age * 60_000,
+          minutes,
+          reason,
+        );
+    } finally {
+      store.close();
+    }
+    const env = { FIO_DATA_DIR: dir };
+    const result = doctor(dir, ["--json"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const { recent, overdue } = JSON.parse(result.stdout).sqlite.runs;
+    assert.deepEqual(
+      overdue.map((run: { id: number }) => run.id),
+      [3, 1],
+    );
+    assert.deepEqual(
+      recent.map((run: { error: string }) => run.error),
+      ["recorded detail withheld", timeout],
+    );
+    assert.ok(!result.stdout.includes(SECRET));
+    const rendered = doctor(dir, [], env);
+    assert.equal(rendered.status, 0, rendered.stderr);
+    assert.match(rendered.stdout, /#3 still running past its timeout/);
+    assert.ok(rendered.stdout.includes(timeout));
+  }));
+
 test("doctor reports missing files without creating them, and sanitizes invalid config and arguments", () =>
   withDir("fio-doctor-missing-", async (dir) => {
     const missing = doctor(dir, ["--json"]);

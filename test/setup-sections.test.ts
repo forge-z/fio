@@ -15,9 +15,11 @@ import { administer } from "../src/bots.js";
 import { loadConfig } from "../src/config.js";
 import { listenRestart } from "../src/restart.js";
 import { readSecret } from "../src/secrets.js";
+import { createSchedule } from "../src/schedule/schedules.js";
+import { Store } from "../src/store.js";
 
 const ROOT =
-  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\ns - Save and restart";
+  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\n4 - Smart Cron timeouts\ns - Save and restart";
 const SECTION = "b - Back without saving\ns - Save and back";
 
 async function isolated(prefix: string, fn: (dir: string) => Promise<void>) {
@@ -131,6 +133,48 @@ test("Team edits multiple tags, keeps or clears them, and replaces old HTTP sett
       assert.equal(server.calls, 2);
     } finally {
       server.close();
+    }
+  }));
+
+test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =>
+  isolated("fio-sections-cron-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const original = "bots:\n  - name: Editor\n    agent: {command: node}\n";
+    writeFileSync(file, original);
+    const store = new Store(join(dir, "data/fio.sqlite"));
+    const server = await restarts(file);
+    try {
+      const scope = { bot: "Editor", chat_id: "42", timezone: "UTC" };
+      createSchedule(store, scope, "private task", { afterMinutes: 1 }, 0, {});
+      createSchedule(store, scope, "reminder", { afterMinutes: 1 }, 0);
+      const minutes = () =>
+        loadConfig(file, {}).bots[0].smartCronTimeoutMinutes?.[1];
+
+      await drive(file, ["4", "2", "1", "1441", "1", "30", "b", "s"]);
+      assert.equal(minutes(), undefined);
+      assert.equal(readFileSync(file, "utf8"), original);
+      assert.equal(server.calls, 0);
+      await drive(file, ["4", "1", "30", "s", "s"], () => {
+        assert.equal(minutes(), undefined);
+      });
+      assert.equal(minutes(), 30);
+      assert.match(
+        readFileSync(file, "utf8"),
+        /smart_cron_timeout_minutes: \{ "?1"?: 30 \}/,
+      );
+      assert.equal(server.calls, 1);
+      assert.match(output.join("\n"), /#1 · Editor · 30 min/);
+      assert.match(output.join("\n"), /Invalid schedule ID/);
+      assert.match(output.join("\n"), /Invalid timeout/);
+      assert.doesNotMatch(output.join("\n"), /private task|#2 ·/);
+
+      await drive(file, ["4", "1", "default", "s", "s"]);
+      assert.equal(minutes(), undefined);
+      assert.equal(server.calls, 2);
+    } finally {
+      server.close();
+      store.close();
     }
   }));
 

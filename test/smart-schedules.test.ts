@@ -119,7 +119,7 @@ test("manual runs snapshot choices and coalesce recurring ticks until completion
   assert.equal(store.get("SELECT 1 FROM outbox"), undefined);
   assert.equal(s.scheduleHistory(store, scope, id)[0].state, "queued");
   assert.equal(s.claimAgentRun(store, "b", 4), undefined);
-  const run = s.claimAgentRun(store, "a", 5)!;
+  const run = s.claimAgentRun(store, "a", 5, { [id]: 30 })!;
   assert.deepEqual(
     { ...run },
     {
@@ -129,6 +129,7 @@ test("manual runs snapshot choices and coalesce recurring ticks until completion
       text: "old",
       model: "m",
       effort: "low",
+      timeout_minutes: 30,
     },
   );
   due(store, minute * 10);
@@ -227,7 +228,7 @@ test("completion commits delivery and run history once, preserving pre-conversio
   assert.throws(() => s.runScheduleNow(store, scope, id, 12), s.ScheduleError);
 });
 for (const [result, error, state] of [
-  [" NOTHING\n", undefined, "silent"],
+  [" NOTHING\n", undefined, "failed"],
   ["nothing", undefined, "succeeded"],
   ["   ", undefined, "failed"],
   ["NOTHING", "private error", "failed"],
@@ -240,8 +241,7 @@ for (const [result, error, state] of [
     const [row] = s.recentAgentHistory(store, scope);
     assert.equal(row.state, state);
     const delivery = store.get<{ text: string }>("SELECT text FROM outbox");
-    if (state === "silent") assert.equal(delivery, undefined);
-    else if (state === "failed") {
+    if (state === "failed") {
       assert.match(delivery!.text, /failed/i);
       assert.doesNotMatch(delivery!.text, /private|secret|NOTHING/);
       assert.ok(row.error);

@@ -10,7 +10,13 @@ import {
   MCP_HEALTH_TIMEOUT_MS,
   packageRunner,
 } from "./agents/mcp-health.js";
-import { agentEnv, configPath, inspectConfig, resolveRefs } from "./config.js";
+import {
+  agentEnv,
+  configPath,
+  DEFAULT_TASK_TIMEOUT_MINUTES,
+  inspectConfig,
+  resolveRefs,
+} from "./config.js";
 import { readSecret, secretKind } from "./secrets.js";
 
 const SAMPLE_SIZE = 10;
@@ -25,6 +31,7 @@ const runErrors = new Set([
   "Scheduled chat is no longer authorized.",
   "Scheduled tool permission denied.",
   "Empty agent response",
+  "Agent returned no completion report.",
   "Agent task failed",
   "Agent repeated the task instead of providing a result.",
   "Task interrupted during shutdown.",
@@ -139,6 +146,9 @@ function runError(value: unknown) {
     /^Agent stopped before completing the turn: (?:max_tokens|max_turn_requests|refusal|cancelled|unknown stop reason)\.$/.test(
       diagnostic,
     ) ||
+    /^Agent task timed out after \d{1,4} min\.(?: Last tool: (?:read|edit|execute|delete|move|search|fetch|think|switch_mode|other) \(\d{1,9} ms(?:, still running)?\)\.)?$/.test(
+      diagnostic,
+    ) ||
     /^Could not run the task: (?:authentication required|resource not found|method not supported|invalid parameters|internal agent error|agent returned an error|ACP request failed)\.$/.test(
       diagnostic,
     ) ||
@@ -150,7 +160,7 @@ function runError(value: unknown) {
   return HIDDEN;
 }
 
-function readRunHistory(db: DatabaseSync) {
+function readRunHistory(db: DatabaseSync, now: number) {
   try {
     const rows = db
       .prepare(
@@ -159,8 +169,24 @@ function readRunHistory(db: DatabaseSync) {
        ORDER BY updated_at DESC, id DESC LIMIT ?`,
       )
       .all(SAMPLE_SIZE);
+    const hasTimeout = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='timeout_minutes'",
+      )
+      .get();
+    const overdue = db
+      .prepare(
+        `SELECT id, updated_at FROM agent_runs WHERE state='running'
+         AND updated_at <= ? - ${hasTimeout ? "coalesce(timeout_minutes, ?)" : "?"} * 60000
+         ORDER BY updated_at ASC, id ASC LIMIT ?`,
+      )
+      .all(now, DEFAULT_TASK_TIMEOUT_MINUTES, SAMPLE_SIZE);
     return {
       status: "readable",
+      overdue: overdue.map((row) => ({
+        id: Number(row.id),
+        startedAt: time(row.updated_at),
+      })),
       recent: rows.map((row) => ({
         id: Number(row.id),
         state:
@@ -228,7 +254,7 @@ function readDatabase(dataDir: string, now: number) {
     });
     try {
       db.prepare("SELECT count(*) FROM sqlite_schema").get();
-      const runs = readRunHistory(db);
+      const runs = readRunHistory(db, now);
       const outbox = readOutbox(db, now);
       if (
         immutable &&
@@ -435,6 +461,11 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
       lines.push(
         `    #${run.id} ${run.state}${run.updatedAt ? ` at ${run.updatedAt}` : ""}: ${run.error ?? "no recorded error"}`,
       );
+    if (runs.status === "readable")
+      for (const run of runs.overdue)
+        lines.push(
+          `    #${run.id} still running past its timeout${run.startedAt ? ` (started at ${run.startedAt})` : ""}`,
+        );
     lines.push(
       `  Outbox: ${outbox.status === "readable" ? `${outbox.pending} pending, ${outbox.sending} sending (${outbox.stuck} stuck for at least 5 min)` : outbox.status}`,
     );

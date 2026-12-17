@@ -101,7 +101,7 @@ test("scheduled ACP runs use bot defaults, scoped tools and independent sessions
       );
       for (const p of prompts(dir)) {
         assert.doesNotMatch(promptText(p), /private handoff/);
-        assert.match(promptText(p), /NOTHING/);
+        assert.match(promptText(p), /briefly confirm what you checked/);
       }
       assert.deepEqual(store.activeSession("test", "42"), session);
       assert.deepEqual(store.preferences("test", "42"), {
@@ -207,7 +207,7 @@ for (const [name, env, choices, text] of [
   );
 
 for (const [response, incomplete, state] of [
-  ["  NOTHING \n", false, "silent"],
+  ["  NOTHING \n", false, "failed"],
   ["NOTHING.", false, "succeeded"],
   ["nothing", false, "succeeded"],
   ["NOTHING", true, "failed"],
@@ -236,11 +236,7 @@ for (const [response, incomplete, state] of [
             assert.equal(h.channel.sent.length, 1);
             assert.match(h.channel.texts()[0], /failed/i);
             assert.ok(row.error);
-          } else
-            assert.deepEqual(
-              h.channel.texts(),
-              state === "silent" ? [] : [response.trim()],
-            );
+          } else assert.deepEqual(h.channel.texts(), [response.trim()]);
         } finally {
           await h.close();
         }
@@ -318,7 +314,14 @@ test("non-Telegram offline retry leaves queued Telegram work alone", (t) =>
 
 test("a hung task times out and releases the worker for another schedule", (t) =>
   withDir("fio-hung-", async (dir) => {
-    const h = await harness(dir, fakeBot(dir));
+    const h = await harness(
+      dir,
+      fakeBot(
+        dir,
+        { smartCronTimeoutMinutes: { 1: 30 } },
+        { FAKE_SLOW_TOOL: "1" },
+      ),
+    );
     try {
       const wait = (ms: number) =>
         new Promise((resolve) => realTimer(resolve, ms));
@@ -332,10 +335,24 @@ test("a hung task times out and releases the worker for another schedule", (t) =
       for (let i = 0; i < 200 && !prompts(dir).length; i++) await wait(15);
       assert.equal(prompts(dir).length, 1);
       t.mock.timers.tick(15 * 60_000);
+      assert.equal(scheduleHistory(h.store, scope, 1)[0].state, "running");
+      await wait(50);
+      t.mock.timers.tick(15 * 60_000);
       await tick;
       assert.equal(scheduleHistory(h.store, scope, 1)[0].state, "failed");
-      assert.match(scheduleHistory(h.store, scope, 1)[0].error!, /timed out/i);
+      assert.match(
+        scheduleHistory(h.store, scope, 1)[0].error!,
+        /^Agent task timed out after 30 min\. Last tool: execute \(\d+ ms, still running\)\.$/,
+      );
       assert.equal(scheduleHistory(h.store, scope, 2)[0].state, "succeeded");
+      assert.deepEqual(
+        h.store
+          .all<{ timeout_minutes: number | null }>(
+            "SELECT timeout_minutes FROM agent_runs ORDER BY id",
+          )
+          .map((run) => run.timeout_minutes),
+        [30, null],
+      );
       assert.equal(prompts(dir).length, 2);
     } finally {
       await h.close();

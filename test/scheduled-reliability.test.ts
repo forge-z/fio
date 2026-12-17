@@ -351,9 +351,15 @@ for (const [name, updates, final = true] of [
         if (name === "read retry silent") {
           assert.deepEqual(
             { ...run },
-            { state: "silent", result: null, error: null },
+            {
+              state: "failed",
+              result: null,
+              error: "Agent returned no completion report.",
+            },
           );
-          assert.deepEqual(texts, []);
+          assert.deepEqual(texts, [
+            "Agent task #1 failed. Check /crons history.",
+          ]);
         } else if (diagnostic) {
           assert.deepEqual(
             { ...run },

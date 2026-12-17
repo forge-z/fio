@@ -353,7 +353,7 @@ function queueOccurrence(
 export type AgentRun = Pick<
   Schedule,
   "chat_id" | "text" | "model" | "effort"
-> & { id: number; schedule_id: number };
+> & { id: number; schedule_id: number; timeout_minutes: number | null };
 
 export class SchedulerBusy extends Error {}
 
@@ -394,12 +394,19 @@ export function openScheduler(store: Store, bot: string) {
   return () => lock.close();
 }
 
-export function claimAgentRun(store: Store, bot: string, now: number) {
+export function claimAgentRun(
+  store: Store,
+  bot: string,
+  now: number,
+  timeoutMinutes?: Readonly<Record<number, number>>,
+) {
   return store.get<AgentRun>(
-    `UPDATE agent_runs SET state='running',updated_at=?
+    `UPDATE agent_runs SET state='running',updated_at=?,
+       timeout_minutes=json_extract(?, '$."' || schedule_id || '"')
      WHERE id=(SELECT id FROM agent_runs WHERE bot=? AND state='queued' ORDER BY id LIMIT 1)
-     RETURNING id,schedule_id,chat_id,text,model,effort`,
+     RETURNING id,schedule_id,chat_id,text,model,effort,timeout_minutes`,
     now,
+    JSON.stringify(timeoutMinutes ?? {}),
     bot,
   );
 }
@@ -440,16 +447,16 @@ export function finishAgentRun(
   const error =
     outcome.error !== undefined
       ? outcome.error || "Agent task failed"
-      : result
-        ? null
-        : "Empty agent response";
+      : result === "NOTHING"
+        ? "Agent returned no completion report."
+        : result
+          ? null
+          : "Empty agent response";
   const state = outcome.interrupted
     ? "uncertain"
     : error
       ? "failed"
-      : result === "NOTHING"
-        ? "silent"
-        : "succeeded";
+      : "succeeded";
   return transaction(store.db, () => {
     // Compare only the last non-duplicate run. Alerts, failed deliveries,
     // manual runs and changed task definitions all break the chain.
@@ -492,7 +499,7 @@ export function finishAgentRun(
       run.schedule_id,
     );
     if (!finished.changes) return false;
-    if (!duplicate && state !== "silent" && state !== "uncertain") {
+    if (!duplicate && state !== "uncertain") {
       const text =
         state === "failed"
           ? `Agent task #${run.schedule_id} failed. Check /crons history.`
