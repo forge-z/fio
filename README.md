@@ -32,6 +32,8 @@ You need Docker with Compose v2.24 or later, outbound internet access, a support
 
 3. **Connect a bot.** Open **Bots → New bot**, choose **Name** and enter `desk`. Open **Gateway**, select the channel and paste its token at the hidden prompt. For Telegram enter your [numeric user ID](docs/telegram.md) (required). Then select your account under **Harness** and follow any model and thinking prompts. **Press `s` at each of three levels:** the bot editor, then **Bots**, then **Fio setup → Save and restart**. Choosing `b` in Bots discards the new bot. The container starts the relay automatically. Do not start another `fio run`.
 
+   If Antigravity CLI repeatedly asks for permission, open the bot in **fio setup → Bots** and choose **Antigravity approvals → Auto**. This opts that bot's chat sessions into [Antigravity Auto mode](https://antigravity.google/docs/cli/modes/), which can approve workspace edits and sandboxed commands without asking; it is not a read-only setting. Only enable it for a workspace you trust. Antigravity still prompts for actions it escalates. Select **Default** to switch back to Antigravity's Default mode or **Agent-managed** to stop overriding its current mode. Auto must be available for the signed-in account.
+
 4. **Check both paths.** For WhatsApp, read the [live compatibility warning](docs/whatsapp-agent.md#chat-controls) first. In the authorized private chat, send `/status`. A status reply confirms routing, not model access. Now send “Reply with the word violet without using tools.” A model reply in that same chat verifies the round trip. If either step fails, [diagnose the missing reply](docs/operations.md).
 
 ## Next steps

@@ -90,6 +90,30 @@ function textOf(prompt: acp.ContentBlock[]) {
 }
 
 const optionMode = process.env.FAKE_OPTIONS;
+const modeProtocol = process.env.FAKE_AGY_MODE;
+let mode = "default";
+const modeIds =
+  modeProtocol === "unavailable" ? ["default"] : ["default", "auto"];
+function modeOptions() {
+  const modes =
+    modeProtocol && modeProtocol !== "config"
+      ? {
+          currentModeId: mode,
+          availableModes: modeIds.map((id) => ({ id, name: id })),
+        }
+      : undefined;
+  const config = configOptions();
+  if (modeProtocol === "config")
+    config.push({
+      id: "mode",
+      category: "mode",
+      type: "select",
+      name: "Mode",
+      currentValue: mode,
+      options: modeIds.map((value) => ({ value, name: value })),
+    });
+  return { modes, configOptions: config };
+}
 let model = "tiny";
 let effort = "low";
 function configOptions(): acp.SessionConfigOption[] {
@@ -204,7 +228,7 @@ const app = acp
     if (process.env.FAKE_PROBE_MCP) probes.set(id, params.mcpServers);
     sessions.set(id, session);
     save(session);
-    return { sessionId: id, configOptions: configOptions() };
+    return { sessionId: id, ...modeOptions() };
   })
   .onRequest(acp.methods.agent.session.load, async ({ params, client }) => {
     record("session/load", params);
@@ -233,7 +257,18 @@ const app = acp
         content: { type: "text", text: "REPLAYED HISTORY" },
       },
     });
-    return { configOptions: configOptions() };
+    return modeOptions();
+  })
+  .onRequest(acp.methods.agent.session.setMode, ({ params }) => {
+    record("session/set_mode", params);
+    if (
+      !modeProtocol ||
+      !modeIds.includes(params.modeId) ||
+      !sessions.has(params.sessionId)
+    )
+      throw new acp.RequestError(-32602, "bad mode");
+    mode = params.modeId;
+    return {};
   })
   .onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
     record("session/set_config_option", params);
@@ -244,12 +279,16 @@ const app = acp
       !sessions.has(params.sessionId)
     )
       throw new acp.RequestError(-32602, "bad option");
-    if (optionMode !== "ignore") {
+    if (modeProtocol === "config" && params.configId === "mode") {
+      if (!modeIds.includes(params.value))
+        throw new acp.RequestError(-32602, "bad mode");
+      mode = params.value;
+    } else if (optionMode !== "ignore") {
       if (params.configId === "engine") model = params.value;
       else if (params.configId === "reasoning") effort = params.value;
       else throw new acp.RequestError(-32602, "bad id");
     }
-    return { configOptions: configOptions() };
+    return { configOptions: modeOptions().configOptions };
   })
   .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
     record("session/cancel", params);
@@ -530,6 +569,32 @@ const app = acp
         await say("partial ");
         setTimeout(() => process.exit(3), 20);
         await new Promise(() => {});
+      }
+      if (text.includes("AGY READ")) {
+        for (let i = 0; i < (mode === "auto" ? 1 : 11); i++) {
+          const response = await client.request(
+            acp.methods.client.session.requestPermission,
+            {
+              sessionId,
+              toolCall: {
+                toolCallId: `read-${i}`,
+                title:
+                  i === 0
+                    ? "Read a protected file"
+                    : `Run read-only command ${i}`,
+                kind: i === 0 ? "read" : "execute",
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          );
+          if (response.outcome.outcome === "cancelled")
+            return { stopReason: "cancelled" };
+        }
+        await say("Read finished");
+        return { stopReason: "end_turn" };
       }
       if (text.includes("PERMISSION") || process.env.FAKE_WAIT_PERMISSION) {
         const response = await client.request(

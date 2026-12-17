@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { fakeBot, harness, withDir } from "./helpers.js";
+import { fakeBot, harness, readAgentLog, withDir } from "./helpers.js";
 
 const LIST = [
   "The agent asks for permission:",
@@ -100,6 +102,86 @@ test("/stop during a pending approval answers cancelled", async () => {
       await h.channel.push("1");
       await h.relay.idle();
       assert.match(h.channel.texts().at(-1)!, /^reply \d+ to: 1$/);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+function antigravityBot(dir: string, protocol: string) {
+  const bot = fakeBot(
+    dir,
+    { approvals: { timeoutMinutes: 10, antigravityMode: "auto" } },
+    { FAKE_AGY_MODE: protocol },
+  );
+  const command = join(dir, "agy");
+  const [node, ...args] = [bot.agent.command, ...bot.agent.args];
+  writeFileSync(
+    command,
+    `#!/bin/sh\n[ "$1" = acp ] || exit 1\nexec ${[node, ...args]
+      .map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'")
+      .join(" ")}\n`,
+    { mode: 0o700 },
+  );
+  bot.agent.command = command;
+  bot.agent.args = ["acp"];
+  return bot;
+}
+
+for (const protocol of ["config", "legacy"]) {
+  test(`Antigravity Auto uses advertised ${protocol} mode before new and loaded chat prompts`, async () => {
+    await withDir("fio-agy-approvals-", async (dir) => {
+      const h = await harness(dir, antigravityBot(dir, protocol));
+      try {
+        for (const phase of ["new", "load"]) {
+          const start = readAgentLog(dir).length;
+          h.channel.sent.length = 0;
+          await h.channel.push("AGY READ");
+          await h.channel.waitFor(/Read a protected file/);
+          await h.channel.push("2");
+          await h.channel.waitFor(/Read finished/);
+          await h.relay.idle();
+          const reply = h.channel.texts().join("\n");
+          assert.match(reply, /1\. Allow\n2\. Deny/);
+          assert.match(reply, /Read finished/);
+          assert.doesNotMatch(reply, /Always allow|Run read-only command/);
+          const calls = readAgentLog(dir).slice(start);
+          const modeMethod =
+            protocol === "config"
+              ? "session/set_config_option"
+              : "session/set_mode";
+          assert.deepEqual(
+            calls
+              .filter(({ method }) => method.startsWith("session/"))
+              .map(({ method }) => method),
+            [`session/${phase}`, modeMethod, "session/prompt"],
+          );
+          const update = calls.find(({ method }) => method === modeMethod)!;
+          assert.equal(update.params.modeId ?? update.params.value, "auto");
+          await h.relay.closeAgents();
+        }
+      } finally {
+        await h.close();
+      }
+    });
+  });
+}
+
+test("an unavailable Antigravity approval mode is not silently applied or bypassed", async () => {
+  await withDir("fio-agy-mode-unavailable-", async (dir) => {
+    const h = await harness(dir, antigravityBot(dir, "unavailable"));
+    try {
+      await h.channel.push("AGY READ");
+      await h.relay.idle();
+      assert.match(
+        h.channel.texts().join("\n"),
+        /Check Antigravity approvals in fio setup/,
+      );
+      assert.ok(
+        !readAgentLog(dir).some(({ method }) =>
+          ["session/set_mode", "session/prompt"].includes(method),
+        ),
+      );
     } finally {
       await h.close();
     }

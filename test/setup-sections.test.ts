@@ -186,6 +186,50 @@ test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =
     }
   }));
 
+test("setup stages Antigravity approvals for a bot and can switch back to Default", async (t) =>
+  isolated("fio-sections-agy-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const command = join(dir, "agy");
+    writeFileSync(command, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "researcher",
+            teams: ["research"],
+            agent: { command, args: ["acp"] },
+            approvals: { timeout_minutes: 15 },
+          },
+        ],
+      }),
+    );
+    const open = ["2", "2", "1", "5"];
+    const read = () => loadConfig(file, {}).bots[0].approvals;
+    const server = await restarts(file);
+    try {
+      await drive(file, [...open, "2", "s", "b", "s"]);
+      assert.deepEqual(read(), { timeoutMinutes: 15 });
+      await drive(file, [...open, "2", "s", "s", "s"]);
+      assert.deepEqual(read(), { timeoutMinutes: 15, antigravityMode: "auto" });
+      await drive(file, [...open, "1", "s", "s", "s"]);
+      assert.deepEqual(read(), {
+        timeoutMinutes: 15,
+        antigravityMode: "default",
+      });
+      await drive(file, [...open, "3", "s", "s", "s"]);
+      assert.deepEqual(read(), { timeoutMinutes: 15 });
+      assert.match(
+        output.join("\n"),
+        /Auto \(allows workspace edits and sandboxed commands without asking\)/,
+      );
+      assert.equal(server.calls, 3);
+    } finally {
+      server.close();
+    }
+  }));
+
 test("root and sections offer only the save contract, never q", async (t) =>
   isolated("fio-sections-", async (dir) => {
     const output = capture(t);

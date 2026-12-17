@@ -2,6 +2,7 @@ import { hash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import type { AntigravityMode } from "./agy.js";
 import { isolateProfileEnv } from "./profiles.js";
 import { verifiedExecutorOauth, verifiedCustomOauth } from "./mcp-oauth.js";
 import {
@@ -115,7 +116,7 @@ export interface BotConfig {
     /** Only used when the agent reports context usage. 0 turns it off. */
     maxContextTokens: number;
   };
-  approvals: { timeoutMinutes: number };
+  approvals: { timeoutMinutes: number; antigravityMode?: AntigravityMode };
   smartCronTimeoutMinutes?: Readonly<Record<number, number>>;
   /** Send a short line per tool call. Off by default (WhatsApp budgets are small). */
   progressMessages: boolean;
@@ -827,7 +828,21 @@ export function inspectConfig(
       problems,
     );
     const approvals = isMap(value.approvals) ? value.approvals : {};
-    checkKeys(approvals, `${path}.approvals`, ["timeout_minutes"], problems);
+    checkKeys(
+      approvals,
+      `${path}.approvals`,
+      ["timeout_minutes", "antigravity_mode"],
+      problems,
+    );
+    const antigravityMode = approvals.antigravity_mode;
+    if (
+      antigravityMode !== undefined &&
+      antigravityMode !== "default" &&
+      antigravityMode !== "auto"
+    )
+      problems.push(
+        `${path}.approvals.antigravity_mode must be default or auto`,
+      );
     const timeouts = value.smart_cron_timeout_minutes;
     const smartCronTimeoutMinutes: Record<number, number> = {};
     if (timeouts !== undefined) {
@@ -931,6 +946,9 @@ export function inspectConfig(
         ),
       },
       approvals: {
+        ...(antigravityMode === "default" || antigravityMode === "auto"
+          ? { antigravityMode }
+          : {}),
         timeoutMinutes: num(
           approvals.timeout_minutes,
           `${path}.approvals.timeout_minutes`,
