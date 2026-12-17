@@ -287,19 +287,20 @@ export class SessionController {
     return { servers: [...servers, ...configured], notice };
   }
 
-  agentEnv(bot: BotConfig = this.host.bot) {
+  agentEnv(bot: BotConfig = this.host.bot, interactive = false) {
     return agentEnv(
       bot,
       this.host.options.allBots ?? [bot],
       this.host.options.env ?? process.env,
+      { interactive },
     );
   }
 
-  agentProcess() {
+  agentProcess(interactive = false) {
     return {
       command: this.host.bot.agent.command,
       args: this.host.bot.agent.args,
-      env: this.agentEnv(),
+      env: this.agentEnv(this.host.bot, interactive),
       cwd: this.host.bot.agent.cwd,
     };
   }
@@ -328,7 +329,7 @@ export class SessionController {
 
   private async startInteractiveAgent(chat: ChatState, signal: AbortSignal) {
     const agent = await AcpAgent.start({
-      ...this.agentProcess(),
+      ...this.agentProcess(true),
       signal,
       sessionTimeoutMs: 120_000,
       // Agent stderr can echo prompts or credentials, even before session setup.

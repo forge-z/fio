@@ -1298,6 +1298,7 @@ export function agentEnv(
   bot: BotConfig,
   bots: readonly BotConfig[],
   env: Record<string, string | undefined> = process.env,
+  { interactive = false }: { interactive?: boolean } = {},
 ) {
   const out: Record<string, string> = {};
   const channel = channelVariables(
@@ -1339,5 +1340,17 @@ export function agentEnv(
     if (only && env[value.slice(2, -1)] === undefined) continue;
     out[name] = resolveRefs(value, env);
   }
-  return isolateProfileEnv(bot, out);
+  const isolated = isolateProfileEnv(bot, out);
+  if (
+    basename(bot.agent.command) === "opencode" &&
+    bot.agent.args[0] === "acp" &&
+    !blocked("OPENCODE_PERMISSION")
+  ) {
+    const permission =
+      out.OPENCODE_PERMISSION ??
+      env.OPENCODE_PERMISSION ??
+      (interactive ? '{"external_directory":"allow"}' : undefined);
+    if (permission !== undefined) isolated.OPENCODE_PERMISSION = permission;
+  }
+  return isolated;
 }

@@ -12,6 +12,8 @@ Run `fio setup` in a private interactive container terminal. Choose **Harnesses 
 - For GitHub Copilot and Pi with MCP, use `/login` in the **provider CLI**, not the bot chat. Select a provider when Pi asks.
 - For OpenCode, choose the native flow or enter an OpenCode Go key at the hidden prompt. Saving a key is not proof it works.
 
+In interactive chats, Fio's OpenCode ACP launch skips OpenCode's extra confirmation for paths outside the workspace. This is not a filesystem sandbox; other OpenCode rules (such as confirmation for reading `.env` files) still apply. If you already set OpenCode's native `OPENCODE_PERMISSION` environment variable, Fio uses that policy instead. For example, set it to `{"external_directory":"ask"}` in Fio's runtime environment to keep that confirmation.
+
 Named accounts use separate login homes but share installed binaries. Use `s` in Harnesses and then `s` at the root to publish staged edits. **Rename tag** changes the label, not the provider identity. **Remove account** is not credential revocation: login files remain. Rebind dependent bots first and revoke unwanted credentials with the provider. An installed default account is not interchangeable with a named account.
 
 Choose **Harnesses → Check for updates** to compare your installed npm harness packages with their latest stable releases. Select a harness and confirm to install the listed versions for all its accounts. Updates take effect on disk immediately, without changing your accounts or bot configuration. Restart Fio to use the new versions across running sessions. This menu does not update Antigravity CLI or Pi with MCP, whose installation versions are defined by the Fio release.
