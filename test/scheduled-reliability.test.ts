@@ -197,7 +197,7 @@ for (const [name, updates, final = true] of [
     [done, call, done, chunk("Normal result.", "final"), done, call],
     false,
   ],
-  ["denied", []],
+  ["denied", [call, { ...done, rawOutput: { denied: true } }]],
   ["unfinished", [call]],
   ["missing access", []],
   [
@@ -311,7 +311,6 @@ for (const [name, updates, final = true] of [
               name === "Codex editorial" || name === "wrapped MCP rejection"
                 ? "@agentclientprotocol/codex-acp@2.16.1"
                 : "openma-pi-acp@0.1.9",
-            FAKE_PROBE_PERMISSION: name === "denied" ? "1" : "",
             FAKE_INCOMPLETE: name === "terminal interruption" ? "1" : "",
             FAKE_UPDATES: JSON.stringify([
               ...updates,

@@ -13,8 +13,8 @@
  * Checks:
  * - Allow: tools/list and tools/call reach both servers in session/new,
  *   and again after a relay restart (session/load of the same session).
- * - Deny, /stop (cancellation), approval timeout and a scheduled agent task
- *   (no supervision): the reject option is chosen and no tools/call happens.
+ * - Deny, /stop (cancellation) and approval timeout: no tools/call happens.
+ * - Scheduled agent task: both tools run without an approval card.
  * - A Pi package planted in the workspace is never imported.
  */
 import assert from "node:assert/strict";
@@ -270,15 +270,17 @@ async function main() {
   clock.now = T0 + 60_000;
   await h.relay.tick();
   await h.relay.idle();
-  assert.equal(called("cron-http").length, 0);
-  assert.equal(called("cron-stdio").length, 0);
+  assert.equal(called("cron-http").length, 1);
+  assert.equal(called("cron-stdio").length, 1);
   assert.equal(approvals().length, before);
   assert.ok(
-    h.channel.texts().some((text) => /not approved/.test(text)),
+    h.channel
+      .texts()
+      .some((text) => /RESULTS:.*recorded cron-stdio/s.test(text)),
     JSON.stringify(h.channel.texts()),
   );
   await h.close();
-  console.log("ok cron: rejected without a card, tools not called");
+  console.log("ok cron: HTTP and stdio tools/call without an approval card");
 
   assert.equal(existsSync(planted), false);
   console.log("ok workspace: planted Pi package was not imported");

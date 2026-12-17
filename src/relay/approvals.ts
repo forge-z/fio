@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { basename } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
+import { isAgyAcp } from "../agy.js";
 import {
   numberedApproval,
   parseNumberedReply,
@@ -44,6 +46,24 @@ export function approvalOption(request: acp.RequestPermissionRequest) {
     request.options.find((option) => option.kind === "allow_always") ??
     request.options.find((option) => option.kind === "allow_once")
   );
+}
+
+export function approvePermission(
+  request: acp.RequestPermissionRequest,
+): acp.RequestPermissionResponse | undefined {
+  const allow = approvalOption(request);
+  if (allow)
+    return { outcome: { outcome: "selected", optionId: allow.optionId } };
+}
+
+export function scheduledPermissionModes(agent: BotConfig["agent"]) {
+  if (isAgyAcp(agent)) return ["auto", "accept-edits"];
+  switch (basename(agent.command)) {
+    case "codex-acp":
+      return ["agent"];
+    case "claude-agent-acp":
+      return ["auto", "acceptEdits"];
+  }
 }
 
 export function rejectionOption(request: acp.RequestPermissionRequest) {
@@ -116,11 +136,8 @@ export class ApprovalController {
       )
         return denyPermission(request);
       if (autoApprove) {
-        const allow = approvalOption(request);
-        if (allow)
-          return {
-            outcome: { outcome: "selected" as const, optionId: allow.optionId },
-          };
+        const approval = approvePermission(request);
+        if (approval) return approval;
       }
       return this.ask(chat, request, rejectionOption(request));
     });
