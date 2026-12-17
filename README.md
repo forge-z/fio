@@ -35,7 +35,8 @@ You need Docker with Compose v2.24 or later, outbound internet access, a support
 ## Next steps
 
 - [Telegram commands and approvals](docs/telegram.md) · [WhatsApp commands and limits](docs/whatsapp-agent.md)
-- [Accounts, tags and switching](docs/harness-switching.md) · [MCP servers and web tools](docs/tools.md) · [Outbound A2A peers](docs/a2a.md)
+- [Accounts, tags and switching](docs/harness-switching.md) · [MCP servers and web tools](docs/tools.md)
+- [Bot teams](docs/tools.md#bot-teams) · Set shared tags in **fio setup → Bots → Edit bot → Team**.
 - [Memory, deletion and continuity](docs/memory.md) · [Reminders and scheduled tasks](docs/crons.md)
 - [Backups, updates and troubleshooting](docs/operations.md) · [Usage reports](docs/telemetry.md)
 - [Configuration example](fio.example.yaml) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)

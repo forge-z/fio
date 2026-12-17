@@ -2,7 +2,12 @@
 import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
 import { selectOption } from "./agent-wizard.js";
 import { ChoiceError } from "./agents/options.js";
-import { inspectConfig, type BotConfig, type ParseOptions } from "./config.js";
+import {
+  inspectConfig,
+  teamTags,
+  type BotConfig,
+  type ParseOptions,
+} from "./config.js";
 import {
   buildHarnessCatalog,
   currentHarnessChoice,
@@ -507,12 +512,14 @@ export async function editBot(
       return `${saved.name} already has history or data on ${GATEWAY_LABELS[saved.channel.type] ?? saved.channel.type}. Changing its gateway would mix that history, so this bot keeps its gateway. Create a new bot for ${GATEWAY_LABELS[type]} instead.`;
     }
   }
-  const [harnessChoice, gatewayKey, mcpKey] = creating
-    ? ["2", "3", "4"]
-    : ["1", "2", "3"];
+  const [harnessChoice, gatewayKey, mcpKey, teamKey] = creating
+    ? ["2", "3", "4", "5"]
+    : ["1", "2", "3", "4"];
   for (;;) {
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
+    const teams = bot.get("teams");
+    const tags = isSeq(teams) ? teams.toJSON().join(", ") : "";
     const heading = creating
       ? `New bot\n1 - Name       ${name() ?? "Required"}`
       : `Bot · ${name()}`;
@@ -520,6 +527,7 @@ export async function editBot(
 ${harnessChoice} - Harness    ${accountLabel(bot, catalog)}
 ${gatewayKey} - Gateway    ${gatewayLabel()}
 ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
+${teamKey} - Team       ${tags || "None"}
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
@@ -551,7 +559,16 @@ ${SECTION_END}`);
         { dataDir: status.dataDir, privateHosts: status.mcpPrivateHosts },
         name(),
       );
-    else if (action === "save") {
+    else if (key === teamKey) {
+      const value = (
+        await io.ask(
+          "Team tags, comma-separated (e.g. research, support; - clears; Enter keeps current)",
+        )
+      ).trim();
+      if (value === "-") bot.delete("teams");
+      else if (value)
+        bot.set("teams", doc.createNode(teamTags(value.split(","))));
+    } else if (action === "save") {
       if (
         !name() ||
         !bot.getIn(["agent", "command"]) ||

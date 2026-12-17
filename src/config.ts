@@ -10,7 +10,13 @@ import {
   readSecret,
   secretKind,
 } from "./secrets.js";
-import { isScalar, parseDocument } from "yaml";
+import {
+  isMap as isYamlMap,
+  isScalar,
+  isSeq,
+  parseDocument,
+  type Document,
+} from "yaml";
 import { webVariables } from "./web/config.js";
 import { ATTACHMENT_URL_DEFAULTS } from "./channels/channel.js";
 import {
@@ -89,31 +95,10 @@ export interface AgentConfig {
   idleExitMinutes: number;
 }
 
-export interface A2aPeerConfig {
-  name: string;
-  cardUrl: string;
-  endpoint: string;
-  tokenEnv: string;
-  allowPrivate?: boolean;
-}
-
-export interface A2aConfig {
-  peers: Record<string, A2aPeerConfig>;
-  privateHosts?: string[];
-  serve?: A2aServeConfig;
-}
-
-export interface A2aServeConfig {
-  bot: string;
-  bind: { host: string; port: number };
-  publicUrl: string;
-  skillDescription: string;
-  allow: { name: string; tokenEnv: string }[];
-}
-
 export interface BotConfig {
   enabled: boolean;
   name: string;
+  teams: string[];
   /** IANA zone for the prompt header and daily notes. Default: the process zone. */
   timezone?: string;
   channel?: ChannelConfig;
@@ -123,8 +108,6 @@ export interface BotConfig {
   readonly reservedTokenEnvs?: readonly string[];
   agent: AgentConfig;
   mcpServers: McpServerConfig[];
-  /** Configured A2A peer names this bot is allowed to call on authorized human chats. */
-  a2aPeers: string[];
   memoryDir: string;
   session: {
     idleRotateHours: number;
@@ -143,13 +126,13 @@ export interface FioConfig {
   dataDir: string;
   bots: BotConfig[];
   mcpPrivateHosts: string[];
-  a2a: A2aConfig;
 }
 
 export function botDefaults(name: string, dataDir: string): BotConfig {
   return {
     name,
     enabled: true,
+    teams: [],
     channel: { type: "console" },
     agent: {
       command: "",
@@ -159,7 +142,6 @@ export function botDefaults(name: string, dataDir: string): BotConfig {
       idleExitMinutes: 15,
     },
     mcpServers: [],
-    a2aPeers: [],
     memoryDir: join(dataDir, "bots", name, "memory"),
     session: { idleRotateHours: 6, maxTurns: 40, maxContextTokens: 100_000 },
     approvals: { timeoutMinutes: 10 },
@@ -247,6 +229,10 @@ function strings(value: unknown, path: string, problems: Problems) {
     return value as string[];
   problems.push(`${path} must be a list of strings`);
   return [];
+}
+
+export function teamTags(values: readonly string[]) {
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
 function envMap(value: unknown, path: string, problems: Problems) {
@@ -454,7 +440,7 @@ export const RESERVED_MCP_NAMES = [
   "fio-schedule",
   "fio-web",
   "fio-files",
-  "fio-a2a",
+  "fio-team",
 ];
 
 export function validMcpUrl(url: string) {
@@ -463,230 +449,6 @@ export function validMcpUrl(url: string) {
     !/\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{8,}/i.test(url) &&
     /^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9._~/-]*)?$/i.test(url)
   );
-}
-
-export function validA2aUrl(url: string, allowPrivate = false) {
-  if (
-    !URL.canParse(url) ||
-    /\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{8,}/i.test(url)
-  )
-    return false;
-  const parsed = new URL(url);
-  if (parsed.username || parsed.password || parsed.search || parsed.hash)
-    return false;
-  if (
-    parsed.protocol === "https:" &&
-    !parsed.port &&
-    /^https:\/\/[a-z0-9.-]+(?::443)?(?:\/[a-z0-9._~/-]*)?$/i.test(url)
-  )
-    return true;
-  if (
-    allowPrivate &&
-    parsed.protocol === "http:" &&
-    parsed.hostname === "127.0.0.1" &&
-    /^\d+$/.test(parsed.port) &&
-    Number(parsed.port) >= 1 &&
-    Number(parsed.port) <= 65535 &&
-    /^http:\/\/127\.0\.0\.1:\d+(?:\/[a-z0-9._~/-]*)?$/i.test(url)
-  )
-    return true;
-  return false;
-}
-
-function parseA2aPrivateHosts(value: unknown, problems: Problems): string[] {
-  if (value === undefined || value === null) return [];
-  let rawList: string[];
-  if (typeof value === "string") {
-    if (!value.trim()) return [];
-    rawList = value.split(",").map((h) => h.trim().toLowerCase());
-  } else if (
-    Array.isArray(value) &&
-    value.every((entry) => typeof entry === "string")
-  ) {
-    rawList = value.map((h) => h.trim().toLowerCase());
-  } else {
-    problems.push(
-      "a2a.private_hosts must be a list of DNS hostnames or a comma-separated string",
-    );
-    return [];
-  }
-  const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-  if (
-    rawList.some(
-      (host) =>
-        !host ||
-        host.length > 253 ||
-        !host.includes(".") ||
-        /(^|\.)localhost$/.test(host) ||
-        !host.split(".").every((part) => label.test(part)) ||
-        !URL.canParse("https://" + host) ||
-        isIP(new URL("https://" + host).hostname),
-    )
-  ) {
-    problems.push(
-      "a2a.private_hosts must list exact DNS hostnames with a dot (no wildcards, IPs, ports, schemes or paths)",
-    );
-    return [];
-  }
-  return [...new Set(rawList)];
-}
-
-function a2aServeConfig(
-  value: unknown,
-  problems: Problems,
-): A2aServeConfig | undefined {
-  if (value === undefined) return;
-  const at = "a2a.serve";
-  if (!isMap(value)) {
-    problems.push(`${at} must be a map`);
-    return;
-  }
-  checkKeys(
-    value,
-    at,
-    ["bot", "bind", "public_url", "skill_description", "allow"],
-    problems,
-  );
-  const bot = str(value.bot, `${at}.bot`, problems);
-  const publicUrl = str(value.public_url, `${at}.public_url`, problems);
-  try {
-    const url = new URL(publicUrl);
-    if (
-      !/^https?:\/\//i.test(publicUrl) ||
-      url.username ||
-      url.password ||
-      /[?#]/.test(publicUrl)
-    )
-      throw new Error();
-  } catch {
-    problems.push(
-      `${at}.public_url must be an HTTP(S) endpoint URL without credentials, query or fragment`,
-    );
-  }
-  const skillDescription = str(
-    value.skill_description,
-    `${at}.skill_description`,
-    problems,
-  );
-  const address = str(value.bind, `${at}.bind`, problems, "127.0.0.1:9900");
-  const match = /^(?:\[([\da-f:.]+)\]|([a-z\d.-]+)):(\d+)$/i.exec(address);
-  const port = Number(match?.[3]);
-  if (!match || port < 1 || port > 65535 || (match[1] && isIP(match[1]) !== 6))
-    problems.push(`${at}.bind must be host:port or [IPv6]:port`);
-  const bind = { host: match?.[1] ?? match?.[2] ?? "", port };
-  const allow: A2aServeConfig["allow"] = [];
-  const names = new Set<string>();
-  const refs = new Set<string>();
-  if (!isMap(value.allow) || !Object.keys(value.allow).length)
-    problems.push(`${at}.allow must be a non-empty map of peers`);
-  else
-    for (const [name, entry] of Object.entries(value.allow)) {
-      const path = `${at}.allow.${name}`;
-      if (!MCP_NAME.test(name) || names.has(name.toLowerCase())) {
-        problems.push(`${path}: invalid or duplicate peer name`);
-        continue;
-      }
-      names.add(name.toLowerCase());
-      if (!isMap(entry)) {
-        problems.push(`${path} must be a map`);
-        continue;
-      }
-      checkKeys(entry, path, ["token_env"], problems);
-      const tokenEnv =
-        typeof entry.token_env === "string" ? entry.token_env.trim() : "";
-      if (!ENV_NAME.test(tokenEnv))
-        problems.push(`${path}.token_env must be an environment variable name`);
-      else if (refs.has(tokenEnv))
-        problems.push(`${path}.token_env must be unique among inbound peers`);
-      else {
-        refs.add(tokenEnv);
-        allow.push({ name, tokenEnv });
-      }
-    }
-  return { bot, bind, publicUrl, skillDescription, allow };
-}
-
-function a2aConfig(value: unknown, problems: Problems): A2aConfig {
-  if (value === undefined || value === null)
-    return { peers: {}, privateHosts: [] };
-  if (!isMap(value)) {
-    problems.push("a2a must be a map");
-    return { peers: {}, privateHosts: [] };
-  }
-  checkKeys(value, "a2a", ["peers", "private_hosts", "serve"], problems);
-  const privateHosts = parseA2aPrivateHosts(value.private_hosts, problems);
-  const serve = a2aServeConfig(value.serve, problems);
-  const config: A2aConfig = {
-    peers: {},
-    privateHosts,
-    ...(serve ? { serve } : {}),
-  };
-  const rawPeers = value.peers;
-  if (rawPeers === undefined || rawPeers === null) return config;
-  if (!isMap(rawPeers)) {
-    problems.push("a2a.peers must be a map of peer names to peer settings");
-    return config;
-  }
-  const { peers } = config;
-  const seen = new Set<string>();
-  for (const [name, entry] of Object.entries(rawPeers)) {
-    const at = `a2a.peers.${name}`;
-    if (!MCP_NAME.test(name)) {
-      problems.push(
-        `${at}: peer name must start with a letter or digit, up to 64 letters, digits, dots, underscores or hyphens`,
-      );
-      continue;
-    }
-    const lower = name.toLowerCase();
-    if (seen.has(lower)) {
-      problems.push(`${at}: duplicate peer name`);
-      continue;
-    }
-    seen.add(lower);
-    if (!isMap(entry)) {
-      problems.push(`${at} must be a map`);
-      continue;
-    }
-    checkKeys(
-      entry,
-      at,
-      ["card_url", "endpoint", "token_env", "allow_private"],
-      problems,
-    );
-    let allowPrivate = false;
-    if (entry.allow_private !== undefined) {
-      if (typeof entry.allow_private === "boolean")
-        allowPrivate = entry.allow_private;
-      else problems.push(`${at}.allow_private must be a boolean`);
-    }
-    const cardUrl = str(entry.card_url, `${at}.card_url`, problems);
-    if (cardUrl && !validA2aUrl(cardUrl, allowPrivate))
-      problems.push(
-        allowPrivate
-          ? `${at}.card_url requires an HTTPS URL on port 443 or http://127.0.0.1:<port> without user info, query or fragment`
-          : `${at}.card_url requires a public HTTPS URL on port 443 without user info, query or fragment`,
-      );
-    const endpoint = str(entry.endpoint, `${at}.endpoint`, problems);
-    if (endpoint && !validA2aUrl(endpoint, allowPrivate))
-      problems.push(
-        allowPrivate
-          ? `${at}.endpoint requires an HTTPS URL on port 443 or http://127.0.0.1:<port> without user info, query or fragment`
-          : `${at}.endpoint requires a public HTTPS URL on port 443 without user info, query or fragment`,
-      );
-    const rawToken = entry.token_env;
-    let tokenEnvName = "";
-    if (typeof rawToken === "string" && ENV_NAME.test(rawToken.trim()))
-      tokenEnvName = rawToken.trim();
-    else problems.push(`${at}.token_env must be an environment variable name`);
-    peers[name] = {
-      name,
-      cardUrl,
-      endpoint,
-      tokenEnv: tokenEnvName,
-      ...(allowPrivate ? { allowPrivate: true } : {}),
-    };
-  }
-  return config;
 }
 
 function mcpServers(
@@ -879,6 +641,16 @@ export function parseConfigDocument(text: string) {
   return doc;
 }
 
+export function removeLegacyA2a(doc: Document) {
+  if (!isYamlMap(doc.contents)) return false;
+  let removed = doc.delete("a2a");
+  const bots = doc.get("bots", true);
+  if (isSeq(bots))
+    for (const bot of bots.items)
+      if (isYamlMap(bot) && bot.delete("a2a_peers")) removed = true;
+  return removed;
+}
+
 function privateMcpHosts(
   doc: ReturnType<typeof parseDocument>,
   text: string,
@@ -931,6 +703,7 @@ export function inspectConfig(
   const doc = parseConfigDocument(text);
   if (doc.errors.length)
     throw new Error("Invalid config: could not parse YAML");
+  removeLegacyA2a(doc);
   const mcpPrivateHosts = privateMcpHosts(doc, text, problems);
   if (problems.length) throw invalidConfig(problems);
   try {
@@ -945,10 +718,9 @@ export function inspectConfig(
   checkKeys(
     raw,
     "config",
-    ["bots", "retired_bots", "reserved_token_envs", "mcp_private_hosts", "a2a"],
+    ["bots", "retired_bots", "reserved_token_envs", "mcp_private_hosts"],
     problems,
   );
-  const a2a = a2aConfig(raw.a2a, problems);
   const reservedTokenEnvs = strings(
     raw.reserved_token_envs,
     "reserved_token_envs",
@@ -1002,6 +774,7 @@ export function inspectConfig(
       [
         "name",
         "enabled",
+        "teams",
         "timezone",
         "channel",
         "agent",
@@ -1011,7 +784,6 @@ export function inspectConfig(
         "approvals",
         "progress_messages",
         "soul",
-        "a2a_peers",
       ],
       problems,
     );
@@ -1060,6 +832,7 @@ export function inspectConfig(
     return {
       name,
       enabled: value.enabled === undefined || value.enabled === true,
+      teams: teamTags(strings(value.teams, `${path}.teams`, problems)),
       ...(timezone ? { timezone } : {}),
       channel: channelConfig(value.channel, `${path}.channel`, problems),
       ...(token != null && !ENV_NAME.test(declared)
@@ -1094,33 +867,6 @@ export function inspectConfig(
         name,
         dataDir,
       ),
-      a2aPeers: (() => {
-        const rawPeers = strings(
-          value.a2a_peers,
-          `${path}.a2a_peers`,
-          problems,
-        );
-        const seenPeers = new Set<string>();
-        const out: string[] = [];
-        for (const peer of rawPeers) {
-          const trimmed = peer.trim();
-          if (!trimmed || !Object.hasOwn(a2a.peers, trimmed)) {
-            problems.push(
-              `${path}.a2a_peers references unknown peer "${peer}"`,
-            );
-            continue;
-          }
-          if (seenPeers.has(trimmed)) {
-            problems.push(
-              `${path}.a2a_peers lists "${trimmed}" more than once`,
-            );
-            continue;
-          }
-          seenPeers.add(trimmed);
-          out.push(trimmed);
-        }
-        return out;
-      })(),
       memoryDir: directory("memory_dir", value.memory_dir, defaults.memoryDir),
       session: {
         idleRotateHours: num(
@@ -1233,52 +979,12 @@ export function inspectConfig(
       }
     }
   }
-  if (
-    a2a.serve &&
-    !bots.some((bot) => bot.name === a2a.serve!.bot && bot.enabled)
-  )
-    throw invalidConfig(["a2a.serve.bot must name an enabled bot"]);
-  const a2aTokenEnvs: string[] = [];
-  const a2aCredentials = [
-    ...Object.values(a2a.peers).map((peer) => ({
-      ...peer,
-      path: `a2a.peers.${peer.name}`,
-    })),
-    ...(a2a.serve?.allow ?? []).map((peer) => ({
-      ...peer,
-      path: `a2a.serve.allow.${peer.name}`,
-    })),
-  ];
-  for (const peer of a2aCredentials) {
-    if (!peer.tokenEnv) continue;
-    a2aTokenEnvs.push(peer.tokenEnv);
-    if (secretKind(peer.tokenEnv)) {
-      try {
-        if (secretKind(peer.tokenEnv) !== "a2a") throw new Error();
-        const value = credential(peer.tokenEnv)!;
-        channelEnv[peer.tokenEnv] = value;
-        privateValues.add(value);
-      } catch {
-        throw invalidConfig([`${peer.path} has an unavailable credential`]);
-      }
-    }
-  }
   const web = webVariables(channelEnv, dataDir);
-  for (const peer of a2aCredentials) {
-    if (peer.tokenEnv && web(peer.tokenEnv))
-      throw invalidConfig([
-        `${peer.path}.token_env conflicts with a web credential`,
-      ]);
-  }
   const reservedNames = [
-    ...new Set([
-      ...reservedTokenEnvs,
-      ...a2aTokenEnvs,
-      ...Object.keys(options.env).filter(
-        (name) =>
-          web(name) || privateValues.has(options.env[name]?.trim() ?? ""),
-      ),
-    ]),
+    ...reservedTokenEnvs,
+    ...Object.keys(options.env).filter(
+      (name) => web(name) || privateValues.has(options.env[name]?.trim() ?? ""),
+    ),
   ];
   // Keep config-wide policy out of each bot's enumerable settings.
   if (reservedNames.length)
@@ -1286,10 +992,7 @@ export function inspectConfig(
       Object.defineProperty(bot, "reservedTokenEnvs", {
         value: reservedNames,
       });
-  const blocked = channelVariables(bots, channelEnv, [
-    ...reservedTokenEnvs,
-    ...a2aTokenEnvs,
-  ]);
+  const blocked = channelVariables(bots, channelEnv, reservedTokenEnvs);
   for (const [index, bot] of bots.entries()) {
     if (bot.agent.env.FIO_PROFILE !== undefined) {
       try {
@@ -1506,7 +1209,6 @@ export function inspectConfig(
     dataDir,
     bots,
     mcpPrivateHosts,
-    a2a,
     errors,
     reservedPaths,
     configFile,
@@ -1523,13 +1225,13 @@ function invalidConfig(problems: string[]) {
 }
 
 export function parseConfig(text: string, options: ParseOptions): FioConfig {
-  const { dataDir, bots, errors, mcpPrivateHosts, a2a } = inspectConfig(
+  const { dataDir, bots, errors, mcpPrivateHosts } = inspectConfig(
     text,
     options,
   );
   const problems = errors.flat();
   if (problems.length) throw invalidConfig(problems);
-  return { dataDir, bots, mcpPrivateHosts, a2a };
+  return { dataDir, bots, mcpPrivateHosts };
 }
 
 /** `--config <path>`, then FIO_CONFIG, then ./fio.yaml. */

@@ -1,6 +1,4 @@
 import type * as acp from "@agentclientprotocol/sdk/unstable";
-import type { A2aClientOptions } from "../a2a/client.js";
-import type { startA2a } from "../a2a/server.js";
 import type { AcpAgent } from "../agents/acp.js";
 import type { Choices } from "../agents/options.js";
 import type {
@@ -13,10 +11,11 @@ import type {
   HarnessMenuAction,
   selectionMenu,
 } from "../channels/telegram-menu.js";
-import type { A2aConfig, BotConfig } from "../config.js";
+import type { BotConfig } from "../config.js";
 import type { startFiles } from "../files/server.js";
 import type { HarnessSwitchRequest } from "../restart.js";
 import type { Store } from "../store.js";
+import type { startTeam, TeamPeer } from "../team.js";
 
 /** Sent to the old session before rotating. Fixed text, no header. */
 export const HANDOFF_PROMPT = [
@@ -91,7 +90,7 @@ export interface ChatState {
   key: string;
   threadId?: number;
   files?: Awaited<ReturnType<typeof startFiles>>;
-  a2a?: Awaited<ReturnType<typeof startA2a>>;
+  team?: Awaited<ReturnType<typeof startTeam>>;
   cancelled?: boolean;
   chatId: string;
   channel: InboundMessage["channel"];
@@ -141,6 +140,7 @@ export interface RelayOptions {
   now?: () => number;
   /** Every bot in the process, so no channel token leaks into an agent's env. */
   allBots?: readonly BotConfig[];
+  teamPeers?: () => readonly TeamPeer[];
   webSocket?: string;
   env?: Record<string, string | undefined>;
   /** Enables Telegram /harness changes. Applies a targeted switch for this bot. */
@@ -153,10 +153,4 @@ export interface RelayOptions {
   mcpHealth?: { fetch?: typeof fetch; timeoutMs?: number };
   /** Operator persona snapshot from `loadSoul`, required when `bot.soul` is set. */
   soul?: string;
-  /** Outbound A2A peer definitions from `fio.yaml`. */
-  a2a?: A2aConfig;
-  /** Optional A2A client overrides (transport, DNS lookup, polling bounds) for tests. */
-  a2aClient?: A2aClientOptions;
-  /** Data directory for resolving private credentials (defaults to `dirname(store.file)`). */
-  dataDir?: string;
 }

@@ -13,7 +13,6 @@
  * - FAKE_AUTH_REQUIRED=1: `session/new` fails with ACP auth_required (-32000).
  * - FAKE_AGENT_INFO=name@version: overrides the advertised agentInfo.
  * - FAKE_REJECT_MCP=1: `session/new` fails whenever MCP servers are passed.
- * - FAKE_REJECT_ENV: comma-separated variables that must not reach the agent.
  * - FAKE_SCRIPT: JSON steps for every prompt: a string is one message chunk,
  *   `{tool}` a tool call and `{thought}` a thought chunk. `{waitFor}` marks
  *   a blocked tool and waits for the named file or cancellation. Later steps
@@ -61,6 +60,7 @@ interface SessionState {
 const sessions = new Map<string, SessionState>();
 let filesServer: acp.McpServerStdio | undefined;
 let webServer: acp.McpServerStdio | undefined;
+let teamServer: acp.McpServerStdio | undefined;
 const probes = new Map<string, acp.McpServer[]>();
 const cancels = new Map<string, AbortController>();
 
@@ -177,17 +177,14 @@ const app = acp
       throw new acp.RequestError(-32000, "Authentication synthetic-secret");
     if (process.env.FAKE_REJECT_MCP === "1" && params.mcpServers.length)
       throw new acp.RequestError(-32602, "bad mcp synthetic-secret");
-    if (
-      process.env.FAKE_REJECT_ENV?.split(",").some((name) =>
-        Object.hasOwn(process.env, name),
-      )
-    )
-      throw new acp.RequestError(-32602, "unexpected environment variable");
     filesServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-files" && "command" in s,
     );
     webServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-web" && "command" in s,
+    );
+    teamServer = params.mcpServers.find(
+      (s): s is acp.McpServerStdio => s.name === "fio-team" && "command" in s,
     );
     model = "tiny";
     effort = "low";
@@ -213,6 +210,9 @@ const app = acp
     record("session/load", params);
     filesServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-files" && "command" in s,
+    );
+    teamServer = params.mcpServers.find(
+      (s): s is acp.McpServerStdio => s.name === "fio-team" && "command" in s,
     );
     if (sessions.has(params.sessionId))
       throw new acp.RequestError(-32602, "Already loaded");
@@ -395,6 +395,44 @@ const app = acp
         return {
           stopReason: process.env.FAKE_INCOMPLETE ? "max_tokens" : "end_turn",
         };
+      }
+      const teamInput = text
+        .split("\n")
+        .at(-1)
+        ?.match(/^TEAM_TEST: (.+)$/);
+      if (teamInput) {
+        if (!teamServer) {
+          await say("no team tool");
+          return { stopReason: "end_turn" };
+        }
+        const { Client } =
+          await import("@modelcontextprotocol/sdk/client/index.js");
+        const { StdioClientTransport } =
+          await import("@modelcontextprotocol/sdk/client/stdio.js");
+        const mcp = new Client({ name: "team-fixture", version: "1" });
+        try {
+          await mcp.connect(
+            new StdioClientTransport({
+              command: teamServer.command,
+              args: teamServer.args,
+            }),
+          );
+          const [team] = (await mcp.listTools()).tools;
+          for (const input of JSON.parse(teamInput[1])) {
+            const result = await mcp.callTool({
+              name: team.name,
+              arguments: input,
+            });
+            const content = result.content as Array<{
+              type: string;
+              text: string;
+            }>;
+            await say(content[0].text + "\n");
+          }
+        } finally {
+          await mcp.close();
+        }
+        return { stopReason: "end_turn" };
       }
       if (process.env.FAKE_FILES) {
         if (!filesServer) {

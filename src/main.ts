@@ -15,7 +15,6 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { prepareInbound } from "./a2a/inbound.js";
 import {
   prefixed,
   type Channel,
@@ -261,7 +260,6 @@ async function runPrepared(
         !parsed.errors.flat().length &&
         parsed.dataDir === current.dataDir &&
         isDeepStrictEqual(parsed.mcpPrivateHosts, current.mcpPrivateHosts) &&
-        isDeepStrictEqual(parsed.a2a, current.a2a) &&
         parsed.bots.length === current.bots.length &&
         parsed.bots.every((bot, i) => sameBot(bot, current.bots[i]!))
       )
@@ -279,41 +277,16 @@ async function runPrepared(
     bots: RunnableBot[],
     meta: { yamlDigest?: string; reservedPaths?: string[] } = {},
   ) {
-    const serve = file ? config.a2a.serve : undefined;
-    const bot = serve && bots.find(({ bot }) => bot.name === serve.bot)?.bot;
-    if (serve && !bot)
-      throw new Error("The configured A2A bot is not runnable.");
-    const a2a =
-      serve && bot
-        ? prepareInbound(serve, bot, config.bots, config.dataDir)
-        : undefined;
     const web = bots.length
       ? await startWeb(config.dataDir, process.env)
       : undefined;
-    return { config, bots, web, a2a, ...meta };
+    return { config, bots, web, ...meta };
   }
   const relays: Relay[] = [];
-  let inbound:
-    | Awaited<ReturnType<ReturnType<typeof prepareInbound>["listen"]>>
-    | undefined;
   async function stop() {
-    const closing = inbound?.close();
-    inbound = undefined;
-    await Promise.all([
-      closing,
-      ...relays.splice(0).map((relay) => relay.stop().catch(() => undefined)),
-    ]);
-  }
-  async function startInbound({ a2a }: Awaited<ReturnType<typeof prepare>>) {
-    if (!a2a) return;
-    try {
-      inbound = await a2a.listen();
-      stamp().info("Inbound A2A listener started.");
-    } catch (error) {
-      throw new Error("Could not bind the inbound A2A listener.", {
-        cause: error,
-      });
-    }
+    await Promise.all(
+      relays.splice(0).map((relay) => relay.stop().catch(() => undefined)),
+    );
   }
   async function start({
     config,
@@ -348,9 +321,8 @@ async function runPrepared(
           log,
           onReadiness: report,
           allBots: config.bots,
+          teamPeers: () => relays,
           mcpPrivateHosts: config.mcpPrivateHosts,
-          a2a: config.a2a,
-          dataDir: config.dataDir,
           soul,
           webSocket: web?.path,
           harness: file
@@ -376,22 +348,15 @@ async function runPrepared(
     }
     publishReadiness();
   }
-  const activeAtStartup = await prepare(
-    config,
-    bots,
-    file ? snapshot(file, config) : {},
-  ).catch((error) => {
-    store.close();
-    throw error;
-  });
-  let active = activeAtStartup;
+  let active: Awaited<ReturnType<typeof prepare>>;
   try {
+    active = await prepare(config, bots, file ? snapshot(file, config) : {});
     await start(active);
-    if (!relays.length) throw new Error("No bot started.");
-    await startInbound(active);
+    if (!relays.length) {
+      active.web?.close();
+      throw new Error("No bot started.");
+    }
   } catch (error) {
-    await stop();
-    active.web?.close();
     store.close();
     throw error;
   }
@@ -432,7 +397,6 @@ async function runPrepared(
           next.mcpPrivateHosts,
           active.config.mcpPrivateHosts,
         ) ||
-        !isDeepStrictEqual(next.a2a, active.config.a2a) ||
         !isDeepStrictEqual(next.reservedPaths, active.reservedPaths) ||
         next.bots.length !== active.config.bots.length ||
         !nextBot ||
@@ -500,17 +464,12 @@ async function runPrepared(
       clearTimeout(timer);
     }
     await stop();
-    try {
-      await start(candidate);
-      if (relays.length !== runnable.length)
-        throw new Error("Could not start all bots.");
-      await startInbound(candidate);
-    } catch (error) {
+    await start(candidate);
+    if (relays.length !== runnable.length) {
       await stop();
       candidate.web?.close();
       await start(active);
-      await startInbound(active);
-      throw error;
+      throw new Error("Could not start all bots.");
     }
     active.web?.close();
     active = candidate;
@@ -590,7 +549,6 @@ function loginConfig(file: string): ReturnType<typeof inspectConfig> {
         errors: [],
         reservedPaths: [],
         mcpPrivateHosts: [],
-        a2a: { peers: {} },
       };
     if (stat.isFile())
       return inspectConfig(readFileSync(file, "utf8"), {

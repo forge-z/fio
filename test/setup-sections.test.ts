@@ -91,6 +91,49 @@ const newBot = (name: string, token: string) => [
   "s",
 ];
 
+test("Team edits multiple tags, keeps or clears them, and replaces old HTTP settings", async (t) =>
+  isolated("fio-sections-teams-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        a2a: { peers: { obsolete: { url: "https://example.com" } } },
+        bots: [
+          {
+            name: "researcher",
+            a2a_peers: ["obsolete"],
+            agent: { command: process.execPath, args: ["--version"] },
+          },
+        ],
+      }),
+    );
+    const teamMenu = ["2", "2", "1", "4"];
+    const save = ["s", "s", "s"];
+    const server = await restarts(file);
+    try {
+      await drive(file, [
+        ...teamMenu,
+        " research, support, research ",
+        "4",
+        "",
+        ...save,
+      ]);
+      assert.match(output.join("\n"), /4 - Team\s+research, support/);
+      assert.deepEqual(loadConfig(file, {}).bots[0].teams, [
+        "research",
+        "support",
+      ]);
+      assert.doesNotMatch(readFileSync(file, "utf8"), /a2a|obsolete/);
+      assert.equal(loadConfig(file, {}).bots[0].channel, undefined);
+      await drive(file, [...teamMenu, "-", ...save]);
+      assert.deepEqual(loadConfig(file, {}).bots[0].teams, []);
+      assert.equal(server.calls, 2);
+    } finally {
+      server.close();
+    }
+  }));
+
 test("root and sections offer only the save contract, never q", async (t) =>
   isolated("fio-sections-", async (dir) => {
     const output = capture(t);
@@ -265,7 +308,7 @@ test("existing bot shows values, keeps its name and refuses a gateway change wit
       "2",
       "2",
       "1",
-      "4", // The old MCP shortcut must not open a hidden action.
+      "9", // An unmapped choice must not open a hidden action.
       "2",
       "2",
       "b",

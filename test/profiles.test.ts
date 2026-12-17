@@ -486,7 +486,6 @@ test("login keeps reserved values out of the environment without any active bots
     errors: [],
     reservedPaths: [],
     mcpPrivateHosts: [],
-    a2a: { peers: {} },
     configFile: undefined,
   };
   assert.equal(resolveProfile(first, "work").env.USER, undefined);

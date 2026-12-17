@@ -4,6 +4,7 @@ import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
 import {
   inspectConfig,
   parseConfigDocument,
+  removeLegacyA2a,
   type BotConfig,
   type ParseOptions,
 } from "./config.js";
@@ -49,6 +50,12 @@ export async function guidedSetup(
   };
   if (original === undefined) seq(doc).flow = false;
   const unchanged = doc.toString();
+  if (removeLegacyA2a(doc)) {
+    removeLegacyA2a(originalDoc);
+    console.log(
+      "Legacy HTTP collaboration settings will be removed when you save. Set Team tags under Bots to connect bots.",
+    );
+  }
   let origin: Array<number | undefined> = before.bots.map((_, i) => i);
   let pending = new Map<string, string>();
   let explicit = new Map<number, boolean>();
