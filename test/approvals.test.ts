@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readAntigravityMode, writeAntigravityMode } from "../src/agy.js";
 import { fakeBot, harness, readAgentLog, withDir } from "./helpers.js";
 
 const LIST = [
@@ -127,6 +128,55 @@ function antigravityBot(dir: string, protocol: string) {
   bot.agent.args = ["acp"];
   return bot;
 }
+
+test("the Antigravity mode file is private and missing or corrupt settings are ignored", async () => {
+  await withDir("fio-agy-mode-file-", async (dir) => {
+    const profiles = join(dir, "profiles");
+    const file = join(profiles, "antigravity.json");
+    assert.equal(readAntigravityMode(dir), undefined);
+    writeAntigravityMode(dir, undefined);
+    assert.equal(existsSync(profiles), false);
+    writeAntigravityMode(dir, "auto");
+    assert.equal(statSync(profiles).mode & 0o777, 0o700);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(readAntigravityMode(dir), "auto");
+    writeAntigravityMode(dir, "default");
+    assert.equal(readAntigravityMode(dir), "default");
+    for (const invalid of ["{broken", "null", '{"mode":"invalid"}']) {
+      writeFileSync(file, invalid);
+      assert.equal(readAntigravityMode(dir), undefined);
+    }
+    writeAntigravityMode(dir, undefined);
+    assert.equal(existsSync(file), false);
+    assert.equal(readAntigravityMode(dir), undefined);
+  });
+});
+
+test("an Antigravity chat uses the saved approval mode only without a bot override", async () => {
+  await withDir("fio-agy-mode-saved-", async (dir) => {
+    writeAntigravityMode(dir, "auto");
+    for (const override of [undefined, "default"] as const) {
+      const bot = antigravityBot(dir, "config");
+      bot.approvals.antigravityMode = override;
+      const h = await harness(dir, bot);
+      try {
+        const start = readAgentLog(dir).length;
+        await h.channel.push("hello", override ? "100" : "42");
+        await h.relay.idle();
+        assert.match(h.channel.texts().at(-1)!, /reply \d+ to: hello/);
+        const calls = readAgentLog(dir).slice(start);
+        assert.deepEqual(
+          calls
+            .filter(({ method }) => method === "session/set_config_option")
+            .map(({ params }) => params.value),
+          override ? [] : ["auto"],
+        );
+      } finally {
+        await h.close();
+      }
+    }
+  });
+});
 
 for (const protocol of ["config", "legacy"]) {
   test(`Antigravity Auto uses advertised ${protocol} mode before new and loaded chat prompts`, async () => {

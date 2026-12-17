@@ -13,6 +13,7 @@ import { stringify } from "yaml";
 import { withDir, fakeBot, readAgentLog } from "./helpers.js";
 import { administer } from "../src/bots.js";
 import { loadConfig, smartCronTimeoutFor } from "../src/config.js";
+import { listProfiles } from "../src/profiles.js";
 import { listenRestart } from "../src/restart.js";
 import { readSecret } from "../src/secrets.js";
 import { createSchedule } from "../src/schedule/schedules.js";
@@ -190,7 +191,7 @@ test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =
     }
   }));
 
-test("setup stages Antigravity approvals for a bot and can switch back to Default", async (t) =>
+test("the bot editor does not show Antigravity approvals and preserves existing overrides", async (t) =>
   isolated("fio-sections-agy-", async (dir) => {
     const output = capture(t);
     const file = fixture(dir);
@@ -204,35 +205,91 @@ test("setup stages Antigravity approvals for a bot and can switch back to Defaul
             name: "researcher",
             teams: ["research"],
             agent: { command, args: ["acp"] },
-            approvals: { timeout_minutes: 15 },
+            approvals: { timeout_minutes: 15, antigravity_mode: "auto" },
           },
         ],
       }),
     );
-    const open = ["2", "2", "1", "5"];
-    const read = () => loadConfig(file, {}).bots[0].approvals;
-    const server = await restarts(file);
-    try {
-      await drive(file, [...open, "2", "s", "b", "s"]);
-      assert.deepEqual(read(), { timeoutMinutes: 15 });
-      await drive(file, [...open, "2", "s", "s", "s"]);
-      assert.deepEqual(read(), { timeoutMinutes: 15, antigravityMode: "auto" });
-      await drive(file, [...open, "1", "s", "s", "s"]);
-      assert.deepEqual(read(), {
-        timeoutMinutes: 15,
-        antigravityMode: "default",
-      });
-      await drive(file, [...open, "3", "s", "s", "s"]);
-      assert.deepEqual(read(), { timeoutMinutes: 15 });
+    await drive(file, ["2", "2", "1", "s", "s", "s"]);
+    assert.match(output.join("\n"), /Bot · researcher/);
+    assert.doesNotMatch(output.join("\n"), /Antigravity approvals/);
+    assert.deepEqual(loadConfig(file, {}).bots[0].approvals, {
+      timeoutMinutes: 15,
+      antigravityMode: "auto",
+    });
+  }));
+
+for (const [input, mode] of [
+  ["2", "auto"],
+  ["1", "default"],
+  ["", undefined],
+] as const) {
+  test(`first Antigravity install configures ${mode ?? "Agent-managed"} approvals, adding an account does not`, async (t) =>
+    isolated("fio-install-agy-", async (dir) => {
+      const output = capture(t);
+      const file = fixture(dir);
+      const dataDir = join(dir, "data");
+      const modeFile = join(dataDir, "profiles", "antigravity.json");
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      process.env.PATH = bin + ":" + process.env.PATH;
+      const python = join(bin, "python3");
+      const install = ["1", "1", "3", "work"];
+      const exit = ["s", "s"];
+      writeFileSync(python, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      const failed = await drive(file, [...install, ...exit]);
+      assert.match(
+        output.join("\n"),
+        /Installation failed. Account not saved./,
+      );
+      assert.ok(!failed.prompts.includes("Approval mode"));
+      assert.equal(existsSync(modeFile), false);
+
+      writeFileSync(
+        python,
+        '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$6"\nchmod 700 "$6"\n',
+      );
+      const first = await drive(
+        file,
+        [...install, "invalid", input, ...exit],
+        (prompt) => {
+          if (prompt === "Approval mode")
+            assert.ok(
+              existsSync(join(dataDir, "harnesses/agy/node_modules/.bin/agy")),
+            );
+        },
+      );
+      assert.equal(
+        first.prompts.filter((p) => p === "Approval mode").length,
+        2,
+      );
       assert.match(
         output.join("\n"),
         /Auto \(allows workspace edits and sandboxed commands without asking\)/,
       );
-      assert.equal(server.calls, 3);
-    } finally {
-      server.close();
-    }
-  }));
+      assert.match(output.join("\n"), /Invalid choice\./);
+      const read = () =>
+        existsSync(modeFile)
+          ? JSON.parse(readFileSync(modeFile, "utf8"))
+          : undefined;
+      assert.deepEqual(read(), mode ? { mode } : undefined);
+
+      output.length = 0;
+      const second = await drive(file, ["1", "1", "3", "personal", ...exit]);
+      assert.ok(!second.prompts.includes("Approval mode"));
+      assert.doesNotMatch(
+        output.join("\n"),
+        /Antigravity approvals|Installing/,
+      );
+      assert.deepEqual(read(), mode ? { mode } : undefined);
+      assert.deepEqual(
+        listProfiles(dataDir, [])
+          .filter((p) => p.preset === "agy" && p.agent.env.FIO_PROFILE)
+          .map((p) => p.name),
+        ["work", "personal"],
+      );
+    }));
+}
 
 test("setup configures bot-wide Smart Cron timeout alone and combined with task overrides", async (t) =>
   isolated("fio-sections-cron-bot-", async (dir) => {
