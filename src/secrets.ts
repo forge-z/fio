@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-type Gateway = "telegram" | "whatsapp_agent";
+type Gateway = "telegram" | "whatsapp_agent" | "a2a";
 type McpKind = "composio" | "executor" | "oauth" | "custom" | "login";
 type Kind = Gateway | McpKind;
 
@@ -32,7 +32,8 @@ export function newRef(kind: Gateway): string;
 export function newRef(kind: McpKind, bot: string): string;
 export function newRef(kind: Kind, bot?: string) {
   // Fit a 96-bit nonce and 80-bit bot binding within the 64-character env name limit.
-  const gateway = kind === "telegram" || kind === "whatsapp_agent";
+  const gateway =
+    kind === "telegram" || kind === "whatsapp_agent" || kind === "a2a";
   const nonce = randomBytes(gateway ? 16 : 12)
     .toString("hex")
     .toUpperCase();
@@ -47,7 +48,7 @@ const mcpRef =
 export function secretKind(name: string) {
   const match =
     mcpRef.exec(name) ??
-    /^FIO_SAVED_(TELEGRAM|WHATSAPP_AGENT)_[A-F0-9]{32}$/.exec(name);
+    /^FIO_SAVED_(TELEGRAM|WHATSAPP_AGENT|A2A)_[A-F0-9]{32}$/.exec(name);
   return match?.[1].toLowerCase() as Kind | undefined;
 }
 function invalid() {

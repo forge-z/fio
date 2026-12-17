@@ -1,5 +1,6 @@
 import type { ChannelId, WhatsAppFormat } from "./channels/channel.js";
 import type { Choices } from "./agents/options.js";
+import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -165,6 +166,18 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS turns_window ON turns (bot, started_at);
 CREATE INDEX IF NOT EXISTS turns_latest ON turns (bot, chat_id, session_id, id)
   WHERE kind='turn';
+CREATE TABLE IF NOT EXISTS a2a_conversations (
+  handle TEXT PRIMARY KEY,
+  bot TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  remote_context_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  UNIQUE (bot, chat_id, peer, remote_context_id)
+);
+CREATE INDEX IF NOT EXISTS a2a_conversations_scope
+  ON a2a_conversations (bot, chat_id, peer, last_used_at);
 `;
 
 // Nullable additions only. Rows written before the upgrade retain a NULL source.
@@ -789,5 +802,70 @@ export class Store {
       now,
       id,
     );
+  }
+
+  resolveA2aConversation(
+    bot: string,
+    chatId: string,
+    peer: string,
+    handle: string,
+    now: number,
+  ): string | undefined {
+    const row = this.get<{ remote_context_id: string }>(
+      `SELECT remote_context_id FROM a2a_conversations
+       WHERE handle=? AND bot=? AND chat_id=? AND peer=?`,
+      handle,
+      bot,
+      chatId,
+      peer,
+    );
+    if (!row) return undefined;
+    this.run(
+      "UPDATE a2a_conversations SET last_used_at=? WHERE handle=?",
+      now,
+      handle,
+    );
+    return row.remote_context_id;
+  }
+
+  saveA2aConversation(
+    bot: string,
+    chatId: string,
+    peer: string,
+    remoteContextId: string,
+    now: number,
+  ): string {
+    return transaction(this.db, () => {
+      const existing = this.get<{ handle: string }>(
+        `SELECT handle FROM a2a_conversations
+         WHERE bot=? AND chat_id=? AND peer=? AND remote_context_id=?`,
+        bot,
+        chatId,
+        peer,
+        remoteContextId,
+      );
+      if (existing) {
+        this.run(
+          "UPDATE a2a_conversations SET last_used_at=? WHERE handle=?",
+          now,
+          existing.handle,
+        );
+        return existing.handle;
+      }
+      const handle = "conv_" + randomBytes(16).toString("hex");
+      this.run(
+        `INSERT INTO a2a_conversations
+         (handle, bot, chat_id, peer, remote_context_id, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        handle,
+        bot,
+        chatId,
+        peer,
+        remoteContextId,
+        now,
+        now,
+      );
+      return handle;
+    });
   }
 }

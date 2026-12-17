@@ -12,6 +12,16 @@
 
 # Leave agent.cwd unset for a separate workspace per bot:
 # FIO_DATA_DIR/bots/<name>/workspace (place CLAUDE.md or AGENTS.md there).
+
+# Optional outbound A2A 1.0 peers (JSON-RPC over public HTTPS, no redirects).
+# Peer tokens stay in the relay process and are stripped from agent/MCP envs.
+# a2a:
+#   peers:
+#     researcher:
+#       card_url: https://researcher.example/.well-known/agent-card.json
+#       endpoint: https://researcher.example/a2a
+#       token_env: A2A_RESEARCHER_TOKEN
+
 bots:
   # Claude Code through its ACP adapter, on Telegram.
   - name: claude
@@ -48,6 +58,9 @@ bots:
     #   connection: work        # named connection; sign-in in <data>/executor-cli/profiles/claude/work/<profile>
     #   profile: a1b2c3d4e5f60708  # added by setup only after a verified login; rows without it stay unavailable
     mcp_servers: []
+    # Optional list of peer names from top-level a2a.peers this bot may call
+    # via the built-in a2a_call MCP tool on authorized human chats (never in crons).
+    # a2a_peers: [researcher]
 
   # Codex through its ACP adapter, on the WhatsApp Agent Platform.
   - name: codex
