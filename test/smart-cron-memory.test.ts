@@ -260,8 +260,22 @@ test("Run now and scheduled ACP prompts recall the private owner's relevant fact
         excludesForeign(text);
       }
       assert.deepEqual(deliveries, ["Briefing: Sunny", "Briefing: Sunny"]);
-      // No owner creation, capture, transcript or curation from either run.
-      assert.deepEqual(snapshot(store), seeded);
+      const after = snapshot(store);
+      assert.deepEqual(
+        {
+          ...after,
+          transcripts: after.transcripts.filter((row) => row.cron_id === null),
+        },
+        seeded,
+      );
+      const recordedReports = () =>
+        store
+          .all<{ text: string }>(
+            "SELECT text FROM transcripts WHERE cron_id=? ORDER BY id",
+            schedule.id,
+          )
+          .map((row) => row.text);
+      assert.deepEqual(recordedReports(), deliveries);
       assert.ok(
         !store
           .all<{ text: string }>("SELECT text FROM transcripts")
@@ -277,6 +291,10 @@ test("Run now and scheduled ACP prompts recall the private owner's relevant fact
       assert.ok(paused[2].includes(TASK), paused[2]);
       assert.ok(!paused[2].includes("Fio memory"), paused[2]);
       assert.ok(!paused[2].includes(RELEVANT), paused[2]);
+      assert.deepEqual(recordedReports(), [
+        "Briefing: Sunny",
+        "Briefing: Sunny",
+      ]);
     } finally {
       await relay.stop();
       store.close();

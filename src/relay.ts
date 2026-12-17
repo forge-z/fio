@@ -1071,7 +1071,8 @@ export class Relay {
 
   /** Sends what the outbox holds. One flush at a time; a request during one runs again after it. */
   flush(): Promise<void> {
-    if (this.channel.id === "none") return Promise.resolve();
+    const channelId = this.channel.id;
+    if (channelId === "none") return Promise.resolve();
     if (this.flushing) {
       this.flushAgain = true;
       return this.flushing;
@@ -1086,6 +1087,8 @@ export class Relay {
           this.log,
           this.isTelegram || this.isWhatsApp ? this.allowedSchedule : undefined,
           this.deliveries,
+          (chatId, id, text) =>
+            this.automatic.recordCronDelivery(channelId, chatId, id, text),
         );
         if (result.offline && !this.stopped) {
           clearTimeout(this.retryTimer);
@@ -1548,13 +1551,16 @@ export class Relay {
           : undefined;
       const recall = await this.automatic.recall(batch);
       if (chat.cancelled || this.stopped) return;
+      const cronContext = interactive
+        ? this.automatic.cronContext(batch)
+        : undefined;
       const reactions = latest.reaction ? undefined : chat.reactions;
       prompt = this.sessions.buildPrompt(
         batch,
         agent,
         handoff,
         since === undefined ? "" : this.automatic.continuity(batch, since),
-        recall,
+        (cronContext?.text ?? "") + recall,
         !!reactions,
       );
       chat.turn = {
@@ -1666,6 +1672,7 @@ export class Relay {
           channel: chat.channel,
           senders: chat.batchSenders,
         });
+      cronContext?.markSeen();
       result = await agent.prompt(sessionId, prompt, (update) => {
         if (
           this.stopped ||

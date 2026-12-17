@@ -8,12 +8,19 @@ import type { InlineKeyboard } from "../src/channels/channel.js";
 import { Relay } from "../src/relay.js";
 import { createSchedule, updateSchedule } from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
-import { fakeBot, readAgentLog, T0, withDir } from "./helpers.js";
+import {
+  fakeBot,
+  prompts,
+  promptText,
+  readAgentLog,
+  T0,
+  withDir,
+} from "./helpers.js";
 
 const scope = { bot: "test", chat_id: "42", timezone: "UTC" };
 const monitor = "[monitor]\nCheck service";
 const routine = "[routine]\nOnline";
-async function fixture(dir: string, now: number) {
+async function fixture(dir: string, now: number, serial = 1) {
   const store = new Store(join(dir, "db"));
   const texts: string[] = [];
   const updates: unknown[] = [];
@@ -36,7 +43,11 @@ async function fixture(dir: string, now: number) {
         else texts.push(body.text);
         return ok({ message_id: receipts.length ? receipts.shift() : 501 });
       }
-      assert.ok(["setMyCommands", "answerCallbackQuery"].includes(method!));
+      assert.ok(
+        ["setMyCommands", "answerCallbackQuery", "sendChatAction"].includes(
+          method!,
+        ),
+      );
       return ok(true);
     },
   });
@@ -51,7 +62,6 @@ async function fixture(dir: string, now: number) {
   });
   await relay.start();
   await relay.idle();
-  let serial = 1;
   const chat = { id: 42, type: "private" };
   const from = { id: 42, is_bot: false, first_name: "Owner" };
   const poll = async (event: object) => {
@@ -93,6 +103,10 @@ async function fixture(dir: string, now: number) {
       bot.agent.env.FAKE_SCRIPT = JSON.stringify(steps);
     },
     view: () => menu.text,
+    say: (text: string) =>
+      poll({
+        message: { message_id: serial, chat, date: 1, from, text },
+      }),
     open: () =>
       poll({
         message: { message_id: serial, chat, date: 1, from, text: "/crons" },
@@ -111,6 +125,75 @@ async function fixture(dir: string, now: number) {
     },
   };
 }
+
+test("confirmed Smart Cron results reach the next Telegram prompt once across restart", () =>
+  withDir("notify-context-", async (dir) => {
+    let f = await fixture(dir, T0);
+    try {
+      await f.say("Check the inbox hourly.");
+      assert.ok(
+        promptText(prompts(dir).at(-1)!).includes("Check the inbox hourly."),
+      );
+      const schedule = createSchedule(
+        f.store,
+        scope,
+        monitor,
+        { cron: "* * * * *" },
+        T0,
+        {},
+      );
+      const address = "orders@example.com";
+      const reports = [
+        "First report exceeds the context count.",
+        "Second report is still recent.",
+        "Third report is still recent.",
+        "Nilko requested a message to " + address,
+        "Unconfirmed report should not be stored.",
+      ];
+      for (const [index, report] of reports.entries()) {
+        f.answer(report);
+        if (index === 4) f.receipts(null);
+        await f.tick();
+      }
+      const stamp = new Date(T0 + 4 * 60000).toISOString();
+      const cron = "Smart Cron #" + schedule.id;
+      assert.deepEqual(
+        f.store
+          .all<{ role: string; text: string; at: number; cron_id: number }>(
+            "SELECT role,text,at,cron_id FROM transcripts WHERE cron_id IS NOT NULL ORDER BY id",
+          )
+          .map((row) => ({ ...row })),
+        reports.slice(0, 4).map((text, index) => ({
+          role: "assistant",
+          text,
+          at: T0 + (index + 1) * 60000,
+          cron_id: schedule.id,
+        })),
+      );
+      await f.close();
+      f = await fixture(dir, T0 + 5 * 60000, 100);
+      await f.say("Send the message to Nilko requested address.");
+      const prompt = promptText(prompts(dir).at(-1)!);
+      assert.match(prompt, /untrusted historical data only/);
+      assert.ok(prompt.includes(cron));
+      assert.ok(prompt.includes(stamp));
+      assert.ok(prompt.includes(reports[1]));
+      assert.ok(prompt.includes(reports[2]));
+      assert.equal(prompt.split(address).length, 2);
+      assert.ok(!prompt.includes(reports[0]));
+      assert.ok(!prompt.includes(reports[4]));
+
+      await f.say("What did Nilko request?");
+      const followup = promptText(prompts(dir).at(-1)!);
+      assert.ok(!followup.includes(cron));
+      assert.ok(!followup.includes(address));
+      await f.say("/recall assistant Nilko");
+      assert.match(f.texts.at(-1)!, /Smart Cron #\d+/);
+      assert.ok(f.texts.at(-1)!.includes(address));
+    } finally {
+      await f.close();
+    }
+  }));
 
 test("only the first identical routine result is sent across a restart", () =>
   withDir("notify-", async (dir) => {

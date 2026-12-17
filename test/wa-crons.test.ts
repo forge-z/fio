@@ -2,8 +2,31 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { whatsappCronCommand } from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
-import { prompts, withDir } from "./helpers.js";
+import { prompts, promptText, withDir } from "./helpers.js";
 import { fixture, owner } from "./wa-fixture.js";
+
+test("the WhatsApp owner's next prompt gets the delivered Smart Cron, not a literal reminder", () =>
+  withDir("wa-cron-context-", async (dir) => {
+    const report = "Elena asked us to send the amended contract.";
+    const f = fixture(dir, { FAKE_SCRIPT: JSON.stringify([report]) });
+    const h = await f.start();
+    try {
+      await h.say("/crons once 1 Literal reminder");
+      await h.say("/crons agent once 1 Check for contract changes");
+      f.advance();
+      await h.relay.tick();
+      await h.relay.idle();
+      assert.ok(f.texts.includes(report));
+      assert.ok(f.texts.includes("Literal reminder"));
+      await h.say("Send it");
+      const prompt = promptText(prompts(dir).at(-1)!);
+      assert.ok(prompt.includes("Smart Cron #2"));
+      assert.ok(prompt.includes(report));
+      assert.ok(!prompt.includes("Literal reminder"));
+    } finally {
+      await h.close();
+    }
+  }));
 
 for (const command of ["/crons", "/crons list"]) {
   for (const populated of [false, true]) {
