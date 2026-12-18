@@ -13,7 +13,8 @@ import { isEmoji } from "../channels/reactions.js";
 const name = "fio-reactions";
 const definition = {
   name: "react",
-  description: "Send one native emoji reaction to the current inbound message.",
+  description:
+    'Send one native emoji reaction to the current inbound message. For a short acknowledgement (e.g. "ok", "sim", "entendi"), react without writing any text. If a text reply is needed as well, call react before writing it.',
   inputSchema: {
     type: "object" as const,
     properties: {

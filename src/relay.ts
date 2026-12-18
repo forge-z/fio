@@ -38,7 +38,10 @@ import {
 } from "./relay/commands.js";
 import { HarnessController } from "./relay/harness-control.js";
 import { flushOutbox, withdrawPending } from "./relay/outbox.js";
-import { stripReactionDirectives } from "./relay/reaction.js";
+import {
+  isShortAcknowledgement,
+  stripReactionDirectives,
+} from "./relay/reaction.js";
 import { ScheduleController } from "./relay/schedules.js";
 import { SelectionController } from "./relay/selection.js";
 import { SessionController } from "./relay/session.js";
@@ -1526,7 +1529,10 @@ export class Relay {
     let filtered = false;
     let removedDirective = false;
     let reactionAttempted = false;
+    let awaitingReaction = false;
+    let reactionDelivery: Promise<boolean> | undefined;
     let sentEmoji: string | undefined;
+    const deferred: { text: string; format?: "markdown" }[] = [];
     const stripDirectives = (text: string) => {
       const clean = stripReactionDirectives(text);
       if (clean !== text) {
@@ -1536,6 +1542,23 @@ export class Relay {
       return clean;
     };
     let hasProgress = false;
+    const deliverProgress = (text: string, format?: "markdown") => {
+      if (format) {
+        if (sentEmoji && isShortAcknowledgement(text)) {
+          filtered = true;
+          return;
+        }
+        visibleBlocks.push(text);
+      }
+      const block = text.trim();
+      if (!block) return;
+      if (format) hasProgress = true;
+      this.progress(chat, block, format);
+    };
+    const flushDeferred = () => {
+      for (const { text, format } of deferred.splice(0))
+        deliverProgress(text, format);
+    };
     let sessionId: string | undefined;
     let result: PromptResult | undefined;
     let failure: unknown;
@@ -1630,7 +1653,7 @@ export class Relay {
           });
       }
       const active = chat.turn;
-      reactions?.begin(async (emoji) => {
+      reactions?.begin((emoji) => {
         if (
           reactionAttempted ||
           this.stopped ||
@@ -1642,17 +1665,25 @@ export class Relay {
           !agent.alive ||
           !this.channel.sendReaction
         )
-          return false;
+          return Promise.resolve(false);
         reactionAttempted = true;
-        try {
-          await this.channel.sendReaction(chat.chatId, latest.messageId, emoji);
-          sentEmoji = emoji;
-          return true;
-        } catch {
-          if (!this.stopped)
-            this.log.warn("Could not send the message reaction.");
-          return false;
-        }
+        awaitingReaction = true;
+        const sendReaction = this.channel.sendReaction.bind(this.channel);
+        reactionDelivery = (async () => {
+          try {
+            await sendReaction(chat.chatId, latest.messageId, emoji);
+            sentEmoji = emoji;
+            return true;
+          } catch {
+            if (!this.stopped)
+              this.log.warn("Could not send the message reaction.");
+            return false;
+          } finally {
+            awaitingReaction = false;
+            flushDeferred();
+          }
+        })();
+        return reactionDelivery;
       });
       if (
         batch.every(
@@ -1702,23 +1733,29 @@ export class Relay {
         )
           active.failedTools = (active.failedTools ?? 0) + 1;
         if (update.sessionUpdate === "tool_call") {
+          const title = stripReactionDirectives(update.title ?? "").trim();
+          const reactionTool =
+            /^(?:mcp__fio[-_]reactions__|fio[-_]reactions[/: ]+)?react(?:\s*\(.*\))?$/i.test(
+              title,
+            );
+          if (reactions && reactionTool && !reactionAttempted)
+            awaitingReaction = true;
           pending = stripDirectives(pending);
-          if (pending) visibleBlocks.push(pending);
-          const block = pending.trim();
-          pending = "";
-          if (block) {
-            hasProgress = true;
-            this.progress(chat, block, "markdown");
-          }
-          if (this.bot.progressMessages && update.title) {
-            const title = stripReactionDirectives(update.title).trim();
+          if (pending) {
             if (
-              title &&
-              !/^(?:mcp__fio[-_]reactions__|fio[-_]reactions[/: ]+)?react(?:\s*\(.*\))?$/i.test(
-                title,
-              )
+              deferred.length ||
+              (reactions &&
+                (awaitingReaction ||
+                  (!reactionAttempted && isShortAcknowledgement(pending))))
             )
-              this.progress(chat, `… ${title}`);
+              deferred.push({ text: pending, format: "markdown" });
+            else deliverProgress(pending, "markdown");
+          }
+          pending = "";
+          if (this.bot.progressMessages && title && !reactionTool) {
+            if (deferred.length || awaitingReaction)
+              deferred.push({ text: `… ${title}` });
+            else this.progress(chat, `… ${title}`);
           }
         }
         if (
@@ -1764,6 +1801,8 @@ export class Relay {
         this.withdrawProgress(chat);
       }
       this.approvals.cancelApproval(chat);
+      await reactionDelivery;
+      flushDeferred();
       await chat.turn.deliveries;
     }
     const stopped = chat.turn?.stopped ?? false;
@@ -1808,6 +1847,10 @@ export class Relay {
     }
     if (!result || stopped) return;
     pending = stripDirectives(pending);
+    if (sentEmoji && isShortAcknowledgement(pending)) {
+      pending = "";
+      filtered = true;
+    }
     const finish = (text: string) => {
       const reply = text.trim();
       if (result.stopReason === "end_turn") return reply;
