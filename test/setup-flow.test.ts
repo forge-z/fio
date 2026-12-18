@@ -224,7 +224,10 @@ test("root s commits a validated bot with MCP before requesting a restart and re
         "s",
         ...apply,
       ),
-      /Restart could not be confirmed/,
+      {
+        message:
+          /Restart could not be confirmed\. Saved changes remain on disk\. To start Fio locally, run `fio run`.*`docker compose up -d fio`.*`docker compose logs fio`/,
+      },
     );
     const config = loadConfig(file);
     assert.equal(config.bots[0].mcpServers.length, 2);

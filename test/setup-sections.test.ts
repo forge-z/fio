@@ -18,7 +18,7 @@ import { listenRestart } from "../src/restart.js";
 import { readSecret } from "../src/secrets.js";
 import { createSchedule } from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
-import { readDeckSettings } from "../src/deck/state.js";
+import { DeckState, readDeckSettings } from "../src/deck/state.js";
 
 const ROOT =
   "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\n4 - Smart Cron timeouts\n5 - Deck\ns - Save and restart";
@@ -121,8 +121,57 @@ test("root Deck setup saves hidden relay settings and pairs without restarting",
     });
     assert.match(output.join("\n"), /Pair Mac: fio\.[A-Za-z0-9_-]{16}/);
     assert.match(output.join("\n"), /No paired devices/);
+    assert.match(
+      output.join("\n"),
+      /Deck changes are saved and applied immediately\. No Save and restart is needed\./,
+    );
+    assert.match(output.join("\n"), /b - Back to Fio setup/);
     assert.match(output.join("\n"), /Fio was not restarted/);
     assert.ok(!output.join("\n").includes(credential));
+  }));
+
+test("Deck devices use numbered selection and require confirmation naming the device", async (t) =>
+  isolated("fio-sections-deck-revoke-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const state = new DeckState(join(dir, "data"));
+    try {
+      const pair = (label: string, now: number) => {
+        const code = state.issueCode("fio", now).split(".")[1];
+        return state.pair("fio", code, label, now)!;
+      };
+      const desk = pair("Desk Mac", 10);
+      const travel = pair("Travel Mac", 20);
+      const { prompts } = await drive(file, [
+        "5",
+        "4",
+        "9",
+        "4",
+        "2",
+        "",
+        "4",
+        "b",
+        "4",
+        "2",
+        "yes",
+        "b",
+        "s",
+      ]);
+      assert.deepEqual(
+        prompts.filter((prompt) => prompt.startsWith("Revoke ")),
+        ['Revoke "Travel Mac"? (y/N)', 'Revoke "Travel Mac"? (y/N)'],
+      );
+      const text = output.join("\n");
+      assert.match(text, /1 - Desk Mac.*\n2 - Travel Mac/);
+      assert.match(text, /Invalid device number\./);
+      assert.match(text, /Revocation cancelled\./);
+      assert.match(text, /Device revoked: "Travel Mac"\./);
+      assert.ok(!text.includes(travel.device.id));
+      assert.ok(state.device("fio", desk.token));
+      assert.equal(state.device("fio", travel.token), undefined);
+    } finally {
+      state.close();
+    }
   }));
 
 test("bot editor saves Deck only without Team tags or gateway credentials", async (t) =>
@@ -143,12 +192,29 @@ test("bot editor saves Deck only without Team tags or gateway credentials", asyn
     );
     const server = await restarts(file);
     try {
-      await drive(file, ["2", "2", "1", "2", "4", "4", "-", "s", "s", "s"]);
+      await drive(file, [
+        "2",
+        "2",
+        "1",
+        "2",
+        "4",
+        "2",
+        "",
+        "4",
+        "-",
+        "s",
+        "s",
+        "s",
+      ]);
       const [bot] = loadConfig(file, {}).bots;
       assert.equal(bot.deck, true);
       assert.equal(bot.channel, undefined);
       assert.deepEqual(bot.teams, []);
       assert.match(output.join("\n"), /Gateway set to Deck only/);
+      assert.doesNotMatch(
+        output.join("\n"),
+        /Toggle Deck alongside this gateway/,
+      );
       assert.equal(server.calls, 1);
     } finally {
       server.close();
@@ -889,6 +955,7 @@ test("setup allows switching a fresh gateway bot to headless when it has a team 
     try {
       // Bots -> Edit bot -> helper -> Gateway -> 3 (None) -> save -> save -> save
       await drive(file, ["2", "2", "1", "2", "3", "s", "s", "s"]);
+      assert.match(output.join("\n"), /5 - Toggle Deck alongside this gateway/);
       assert.match(output.join("\n"), /Gateway set to None \(headless\)\./);
       const config = loadConfig(file, {});
       assert.equal(config.bots[0].channel, undefined);

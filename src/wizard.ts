@@ -219,6 +219,8 @@ async function gateway(
 ) {
   const current = bot.get("channel");
   const currentType = isMap(current) ? current.get("type") : undefined;
+  const canToggleDeck =
+    currentType === "telegram" || currentType === "whatsapp_agent";
   const fallback =
     currentType === "telegram"
       ? "1"
@@ -228,7 +230,8 @@ async function gateway(
           ? "3"
           : undefined;
   console.log(
-    "\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform\n3 - None (headless; requires Team tags)\n4 - Deck only\n5 - Toggle Deck alongside this gateway",
+    "\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform\n3 - None (headless; requires Team tags)\n4 - Deck only" +
+      (canToggleDeck ? "\n5 - Toggle Deck alongside this gateway" : ""),
   );
   const pick = (
     await io.ask(fallback ? "Gateway (Enter keeps current)" : "Gateway")
@@ -237,7 +240,7 @@ async function gateway(
     .toLowerCase();
   if (!pick || sectionAction(pick) === "back") return;
   if (pick === "5") {
-    if (currentType !== "telegram" && currentType !== "whatsapp_agent") {
+    if (!canToggleDeck) {
       console.log("Choose Telegram or WhatsApp first, or select Deck only.");
       return;
     }

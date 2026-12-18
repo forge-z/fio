@@ -146,7 +146,16 @@ export class DeckConnector {
       this.publish("disabled");
       return;
     }
-    if (!this.socket && Date.now() >= this.retryAt) this.connect(settings);
+    const socket = this.socket;
+    if (socket) {
+      for (const id of this.clients.keys()) {
+        try {
+          this.activeDevice(socket, settings.serverId, id);
+        } catch {
+          // A storage error is not a revocation.
+        }
+      }
+    } else if (Date.now() >= this.retryAt) this.connect(settings);
   }
 
   private connect(settings: DeckSettings) {
@@ -241,15 +250,33 @@ export class DeckConnector {
     socket.send(text);
   }
 
+  private activeDevice(
+    socket: WebSocket,
+    serverId: string,
+    clientId: string,
+    id: ReturnType<typeof replyId> = null,
+  ) {
+    const client = this.clients.get(clientId);
+    if (!client) return;
+    const device = this.state.device(serverId, client.token);
+    if (device) return { device, token: client.token };
+    this.clients.delete(clientId);
+    const { code, message } = unauthorized();
+    this.send(socket, clientId, "deny", {
+      jsonrpc: "2.0",
+      id,
+      error: { code, message },
+    });
+  }
+
   private broadcast(method: string, params: object) {
     const socket = this.socket;
     const serverId = this.settings?.serverId;
     if (!socket || !serverId) return;
-    for (const [id, { token }] of this.clients) {
+    for (const id of this.clients.keys()) {
       try {
-        if (this.state.device(serverId, token))
+        if (this.activeDevice(socket, serverId, id))
           this.send(socket, id, "reply", { jsonrpc: "2.0", method, params });
-        else this.clients.delete(id);
       } catch {
         // No device can receive an event without a fresh authorization check.
       }
@@ -319,38 +346,22 @@ export class DeckConnector {
         } else throw unauthorized();
         return;
       }
-      const token = this.clients.get(clientId)?.token;
-      const device = token && this.state.device(serverId, token);
-      if (!device) {
-        this.clients.delete(clientId);
-        throw unauthorized();
-      }
-      if (params.token !== token) throw unauthorized();
-      const result = await this.rpc(request.method, params, device.id);
-      if (this.clients.has(clientId) && this.state.device(serverId, token!))
+      const active = this.activeDevice(socket, serverId, clientId, id);
+      if (!active) return;
+      if (params.token !== active.token) throw unauthorized();
+      const result = await this.rpc(request.method, params, active.device.id);
+      if (this.activeDevice(socket, serverId, clientId, id))
         this.send(socket, clientId, "reply", { jsonrpc: "2.0", id, result });
     } catch (error) {
       const problem =
         error instanceof RpcError
           ? error
           : new RpcError(-32603, "Deck operation failed");
-      // A malformed RPC token does not revoke the device or close its socket.
-      if (
-        type === "hello" ||
-        problem.code !== -32001 ||
-        this.clients.has(clientId)
-      )
-        this.send(socket, clientId, type === "hello" ? "deny" : "reply", {
-          jsonrpc: "2.0",
-          id,
-          error: { code: problem.code, message: problem.message },
-        });
-      else
-        this.send(socket, clientId, "deny", {
-          jsonrpc: "2.0",
-          id,
-          error: { code: problem.code, message: problem.message },
-        });
+      this.send(socket, clientId, type === "hello" ? "deny" : "reply", {
+        jsonrpc: "2.0",
+        id,
+        error: { code: problem.code, message: problem.message },
+      });
     }
   }
 

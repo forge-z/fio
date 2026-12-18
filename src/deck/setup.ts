@@ -1,5 +1,5 @@
 import type { Input } from "../wizard.js";
-import { relayUrl, SECRET, SERVER_ID, validId } from "./protocol.js";
+import { relayUrl, SECRET, SERVER_ID } from "./protocol.js";
 import {
   DeckState,
   readDeckSettings,
@@ -11,7 +11,7 @@ export async function setupDeck(dir: string, io: Input) {
   for (;;) {
     const status = reportDeck(dir);
     console.log(
-      `\nDeck: ${status.status}${status.lastError ? ` (${status.lastError})` : ""}\n1 - Enable/disable\n2 - Configure relay URL / credential\n3 - Pair Mac\n4 - Devices (list/revoke)\nb - Back`,
+      `\nDeck: ${status.status}${status.lastError ? ` (${status.lastError})` : ""}\nDeck changes are saved and applied immediately. No Save and restart is needed.\n1 - Enable/disable\n2 - Configure relay URL / credential\n3 - Pair Mac\n4 - Devices (list/revoke)\nb - Back to Fio setup`,
     );
     const choice = (await io.ask("Deck choice")).trim().toLowerCase();
     if (choice === "b" || choice === "back") return;
@@ -76,19 +76,35 @@ export async function setupDeck(dir: string, io: Input) {
               console.log("No paired devices.");
               continue;
             }
-            for (const { id, label, createdAt } of devices)
+            for (const [index, { label, createdAt }] of devices.entries())
               console.log(
-                `${id}  ${label}  ${new Date(createdAt).toISOString()}`,
+                `${index + 1} - ${label}  (paired ${new Date(createdAt).toISOString()})`,
               );
-            const id = (
-              await io.ask("Device ID to revoke (Enter goes back)")
-            ).trim();
-            if (id)
-              console.log(
-                validId(id) && store.revoke(id)
-                  ? "Device revoked."
-                  : "Paired device not found.",
-              );
+            console.log("b - Back to Deck");
+            const pick = (await io.ask("Device number to revoke"))
+              .trim()
+              .toLowerCase();
+            if (!pick || pick === "b" || pick === "back") continue;
+            const index = /^[1-9]\d*$/.test(pick) ? Number(pick) - 1 : -1;
+            const device = devices[index];
+            if (!device) {
+              console.log("Invalid device number.");
+              continue;
+            }
+            const confirmation = (
+              await io.ask(`Revoke "${device.label}"? (y/N)`)
+            )
+              .trim()
+              .toLowerCase();
+            if (confirmation !== "y" && confirmation !== "yes") {
+              console.log("Revocation cancelled.");
+              continue;
+            }
+            console.log(
+              store.revoke(device.id)
+                ? `Device revoked: "${device.label}".`
+                : "This device is no longer paired.",
+            );
           }
         } finally {
           store.close();

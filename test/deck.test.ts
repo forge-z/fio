@@ -379,15 +379,45 @@ test(
           new Set(prompts(dir).map(({ params }) => params.sessionId)).size,
           1,
         );
-        assert.equal(state.revoke(device.id), true);
-        assert.deepEqual((await next.request("bots.list", { token })).error, {
-          code: -32001,
-          message: "Invalid or revoked credential",
-        });
-        const revoked = await mac();
+        const alsoRevoked = await mac();
         assert.ok(
+          (
+            await alsoRevoked.request("session.open", {
+              serverId: "fio",
+              token,
+            })
+          ).result,
+        );
+        const unaffected = await mac();
+        const otherToken = (
+          (
+            await unaffected.request("session.pair", {
+              serverId: "fio",
+              code: state.issueCode("fio").split(".")[1],
+              label: "Another Mac",
+            })
+          ).result as { token: string }
+        ).token;
+        const closeSignal = AbortSignal.timeout(5000);
+        const closes = [next, alsoRevoked].map(({ socket }) =>
+          once(socket, "close", { signal: closeSignal }),
+        );
+        assert.equal(state.revoke(device.id), true);
+        for (const [code, reason] of await Promise.all(closes)) {
+          assert.equal(code, 1008);
+          assert.equal(String(reason), "Authentication failed");
+        }
+        assert.ok(
+          (await unaffected.request("bots.list", { token: otherToken })).result,
+        );
+        const revoked = await mac();
+        assert.deepEqual(
           (await revoked.request("session.open", { serverId: "fio", token }))
             .error,
+          {
+            code: -32001,
+            message: "Invalid or revoked credential",
+          },
         );
       } catch (error) {
         throw new Error(`${String(error)}\nfio output:\n${output}`, {
