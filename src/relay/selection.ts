@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type { AcpAgent } from "../agents/acp.js";
 import {
@@ -76,7 +77,7 @@ export class SelectionController {
     const row = this.host.store.activeSession(this.host.bot.name, chat.key);
     const agent = chat.agent;
     // Check inside the chat queue. A click must never start or load a session.
-    // ACP replaces the config array on every update, including model changes.
+    // An ACP refresh can repeat the same config values in a new array.
     if (
       !menu ||
       !action ||
@@ -85,7 +86,7 @@ export class SelectionController {
       row?.id !== menu.sessionRowId ||
       !agent?.alive ||
       chat.loaded !== row.session_id ||
-      agent.configs(row.session_id) !== menu.configs
+      !isDeepStrictEqual(agent.configs(row.session_id), menu.configs)
     ) {
       this.host.say(chat, "Menu expired. Use /model or /thinking again.");
       return;

@@ -704,7 +704,11 @@ test("polling answers callbacks before dispatch, rejects non-private callbacks a
   }
 });
 
-async function menuChat(dir: string, mode = "many") {
+async function menuChat(
+  dir: string,
+  mode = "many",
+  env: Record<string, string> = {},
+) {
   const store = new Store(":memory:");
   const clock = { now: T0 };
   let update: unknown;
@@ -729,7 +733,7 @@ async function menuChat(dir: string, mode = "many") {
     autoPoll: false,
   });
   const relay = new Relay({
-    bot: fakeBot(dir, {}, { FAKE_OPTIONS: mode }),
+    bot: fakeBot(dir, {}, { FAKE_OPTIONS: mode, ...env }),
     channel,
     store,
     now: () => clock.now,
@@ -811,6 +815,53 @@ test("inline model and thinking menus use live ACP labels, current marks and ref
       ]);
       assert.deepEqual(prompts(dir), []);
       assert.ok(h.calls.every((c) => !("reply_parameters" in c.body)));
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("inline model and thinking menus survive equivalent Antigravity ACP config updates", async () => {
+  await withDir("fio-inline-agy-", async (dir) => {
+    const h = await menuChat(dir, "many", {
+      FAKE_AGY_MODE: "agy-1.5.30",
+    });
+    async function refreshConfig() {
+      const chat = h.relay["chats"].get(String(OWNER))!;
+      const agent = chat.agent!;
+      const sessionId = chat.loaded!;
+      const before = agent.configs(sessionId);
+      await h.send("AGY CONFIG REFRESH");
+      const after = agent.configs(sessionId);
+      assert.notStrictEqual(after, before);
+      assert.deepEqual(after, before);
+      h.clock.now += 200;
+    }
+    try {
+      await h.send("/model");
+      const deep = h.button(/Deep reasoning/);
+      await refreshConfig();
+      await h.click(deep);
+      assert.match(String(h.last().text), /Model set to deep/);
+      const high = h.button(/high/);
+      await refreshConfig();
+      await h.click(high);
+      assert.match(String(h.last().text), /Effort set to high/);
+      await h.send("/thinking");
+      const low = h.button(/low/);
+      await refreshConfig();
+      await h.click(low);
+      assert.match(String(h.last().text), /Effort set to low/);
+      await h.send("/thinking");
+      const stale = h.button(/✓ low/);
+      await h.send("AGY CONFIG CHANGE");
+      await h.click(stale);
+      assert.match(String(h.last().text), /Menu expired/);
+      assert.deepEqual(h.changes(), [
+        ["engine", "deep"],
+        ["reasoning", "high"],
+        ["reasoning", "low"],
+      ]);
     } finally {
       await h.close();
     }
