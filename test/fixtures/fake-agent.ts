@@ -339,6 +339,20 @@ const app = acp
     const cancel = new AbortController();
     cancels.set(sessionId, cancel);
     try {
+      if (
+        modeProtocol === "agy-1.5.30" &&
+        /AGY CONFIG (REFRESH|CHANGE)$/.test(text)
+      ) {
+        if (text.endsWith("CHANGE")) effort = "high";
+        await client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: modeOptions().configOptions,
+          },
+        });
+        return { stopReason: "end_turn" };
+      }
       if (process.env.FAKE_UPDATES) {
         for (const update of JSON.parse(
           process.env.FAKE_UPDATES,
