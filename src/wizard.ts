@@ -219,6 +219,8 @@ async function gateway(
 ) {
   const current = bot.get("channel");
   const currentType = isMap(current) ? current.get("type") : undefined;
+  const canToggleDeck =
+    currentType === "telegram" || currentType === "whatsapp_agent";
   const fallback =
     currentType === "telegram"
       ? "1"
@@ -228,7 +230,8 @@ async function gateway(
           ? "3"
           : undefined;
   console.log(
-    "\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform\n3 - None (headless; requires Team tags)",
+    "\nGateway\n1 - Telegram\n2 - WhatsApp Agent Platform\n3 - None (headless; requires Team tags)\n4 - Deck only" +
+      (canToggleDeck ? "\n5 - Toggle Deck alongside this gateway" : ""),
   );
   const pick = (
     await io.ask(fallback ? "Gateway (Enter keeps current)" : "Gateway")
@@ -236,6 +239,20 @@ async function gateway(
     .trim()
     .toLowerCase();
   if (!pick || sectionAction(pick) === "back") return;
+  if (pick === "5") {
+    if (!canToggleDeck) {
+      console.log("Choose Telegram or WhatsApp first, or select Deck only.");
+      return;
+    }
+    if (bot.get("deck") === true) bot.delete("deck");
+    else bot.set("deck", true);
+    console.log(
+      bot.get("deck") === true
+        ? "Deck enabled for this bot."
+        : "Deck disabled for this bot.",
+    );
+    return;
+  }
   const type =
     pick === "1"
       ? "telegram"
@@ -243,7 +260,9 @@ async function gateway(
         ? "whatsapp_agent"
         : pick === "3" || pick === "none"
           ? "none"
-          : undefined;
+          : pick === "4"
+            ? "deck"
+            : undefined;
   if (!type) {
     console.log("Invalid choice.");
     return;
@@ -254,12 +273,20 @@ async function gateway(
     console.log(refusal);
     return;
   }
-  if (type === "none") {
+  if (type === "none" || type === "deck") {
     if (isMap(current)) {
       const oldEnv = current.get("token_env");
       if (typeof oldEnv === "string") pending.delete(oldEnv);
     }
     bot.delete("channel");
+    if (type === "deck") {
+      bot.set("deck", true);
+      console.log(
+        "Gateway set to Deck only. Configure the relay under Fio setup → Deck.",
+      );
+      return;
+    }
+    bot.delete("deck");
     const teams = bot.get("teams");
     const hasTeams = isSeq(teams) && teams.items.length > 0;
     console.log(
@@ -417,16 +444,21 @@ export async function editBot(
   };
   function gatewayLabel() {
     const type = bot.getIn(["channel", "type"]);
+    const deck = bot.get("deck") === true;
     if (type === "telegram") {
       const ids = bot.getIn(["channel", "allowed_user_ids"]);
       const users = isSeq(ids)
         ? ids.items.map((_, i) => ids.get(i)).filter(Number.isSafeInteger)
         : [];
       return (
-        "Telegram · " + (users.length ? users.join(", ") : "no users allowed")
+        "Telegram · " +
+        (users.length ? users.join(", ") : "no users allowed") +
+        (deck ? " + Deck" : "")
       );
     }
-    if (typeof type === "string") return GATEWAY_LABELS[type] ?? type;
+    if (typeof type === "string")
+      return (GATEWAY_LABELS[type] ?? type) + (deck ? " + Deck" : "");
+    if (deck) return "Deck only";
     const teams = bot.get("teams");
     const hasTeams = isSeq(teams) && teams.items.length > 0;
     return creating && !hasTeams ? "Required (or Team)" : "None";
@@ -615,7 +647,7 @@ ${SECTION_END}`);
       ).trim();
       if (value === "-") {
         bot.delete("teams");
-        if (!bot.getIn(["channel", "type"]))
+        if (!bot.getIn(["channel", "type"]) && bot.get("deck") !== true)
           console.log(
             "Team tags cleared. Choose a gateway or add a Team tag before saving.",
           );
@@ -635,7 +667,8 @@ ${SECTION_END}`);
         bot.set("handoff_ttl_hours", Number(value));
       else if (value) console.log("Invalid handoff TTL.");
     } else if (action === "save") {
-      const hasChannel = !!bot.getIn(["channel", "type"]);
+      const hasChannel =
+        !!bot.getIn(["channel", "type"]) || bot.get("deck") === true;
       const rawTeams = bot.get("teams");
       const hasTeams = isSeq(rawTeams) && rawTeams.items.length > 0;
       if (

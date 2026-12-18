@@ -18,6 +18,7 @@ import {
   resolveRefs,
 } from "./config.js";
 import { readSecret, secretKind } from "./secrets.js";
+import { countDeckDevices, reportDeck } from "./deck/state.js";
 
 const SAMPLE_SIZE = 10;
 const STUCK_MS = 5 * 60_000;
@@ -296,12 +297,13 @@ function readDatabase(dataDir: string, now: number) {
       db.prepare("SELECT count(*) FROM sqlite_schema").get();
       const runs = readRunHistory(db, now);
       const outbox = readOutbox(db, now);
+      const pairedDevices = countDeckDevices(db);
       if (
         immutable &&
         ["-wal", "-shm", "-journal"].some((suffix) => existsSync(file + suffix))
       )
         return { status: "changed-during-check" } as const;
-      return { status: "readable", runs, outbox } as const;
+      return { status: "readable", runs, outbox, pairedDevices } as const;
     } finally {
       db.close();
     }
@@ -433,7 +435,11 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
         bot: index + 1,
         enabled: bot.enabled,
         configProblems: config.errors[index].length,
-        gateway: bot.channel?.type ?? "none",
+        gateway: bot.channel?.type
+          ? bot.channel.type + (bot.deck ? " + deck" : "")
+          : bot.deck
+            ? "deck"
+            : "none",
         ...missingSettings(bot, config.dataDir, env),
       };
       if (summary.configProblems)
@@ -466,6 +472,10 @@ async function diagnose(file: string, env: NodeJS.ProcessEnv) {
   const indexes = new Map(
     config?.bots.map(({ name }, index) => [name, index + 1]),
   );
+  const { pairedDevices, ...sqlite } = {
+    pairedDevices: undefined,
+    ...readDatabase(dataDir, Date.now()),
+  };
   return {
     config: {
       status: result.status,
@@ -473,19 +483,21 @@ async function diagnose(file: string, env: NodeJS.ProcessEnv) {
       mcpPrivateHosts: result.privateHosts,
     },
     readiness: readReadiness(dataDir, indexes),
-    sqlite: readDatabase(dataDir, Date.now()),
+    deck: { ...reportDeck(dataDir), pairedDevices },
+    sqlite,
     bots: await checkBots(config, env),
   };
 }
 
 function format(report: Awaited<ReturnType<typeof diagnose>>) {
-  const { config, readiness, sqlite, bots } = report;
+  const { config, readiness, deck, sqlite, bots } = report;
   const hosts = config.mcpPrivateHosts;
   const lines = [
     "Fio doctor",
     `fio.yaml: ${config.status}${config.issue ? ` (${config.issue})` : ""}`,
     `mcp_private_hosts: ${hosts.status}${"count" in hosts ? ` (${hosts.count} configured)` : ""}`,
     `readiness.json: ${readiness.status}`,
+    `Deck: ${deck.status}; paired devices: ${deck.pairedDevices ?? "unknown"}${deck.lastError ? `; last error: ${deck.lastError}` : ""}`,
   ];
   for (const entry of readiness.gateways)
     lines.push(

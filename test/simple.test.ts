@@ -61,6 +61,7 @@ test("root menu lists the setup sections and vertical s; b and q are invalid the
         "2 - Bots",
         "3 - Search & extract",
         "4 - Smart Cron timeouts",
+        "5 - Deck",
         "s - Save and restart",
       ],
     );
