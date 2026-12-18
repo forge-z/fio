@@ -4,7 +4,7 @@
  * a best-effort `typing`.
  */
 
-export type ChannelId = "telegram" | "whatsapp" | "console" | "deck";
+export type ChannelId = "telegram" | "whatsapp" | "console";
 export type WhatsAppFormat = "markdown" | "approval" | "plain";
 
 export type GatewayReadiness = Readonly<{

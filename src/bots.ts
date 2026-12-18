@@ -213,10 +213,10 @@ export async function restartFio(
   previousText?: string,
   candidateText?: string,
 ) {
-  const firstSave = previousText === undefined && candidateText !== undefined;
   try {
     // Docker polls for the first YAML every two seconds. Retry only
     // pre-connect failures; never replay a rejected or uncertain reload.
+    const firstSave = previousText === undefined && candidateText !== undefined;
     const deadline = performance.now() + 5000;
     for (;;) {
       try {
@@ -229,10 +229,6 @@ export async function restartFio(
       }
     }
   } catch (error) {
-    if (firstSave && noInstance(error))
-      throw new Error(
-        "Restart could not be confirmed. Saved changes remain on disk. To start Fio locally, run `fio run` with the same configuration. With Docker Compose, run `docker compose up -d fio` from the project directory; if the service is already running, check `docker compose logs fio` rather than starting another fio process.",
-      );
     if (
       switchCommit &&
       previousText !== undefined &&

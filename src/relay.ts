@@ -119,7 +119,6 @@ export class Relay {
     this.approvals = new ApprovalController({
       bot: this.bot,
       channel: this.channel,
-      deck: options.deck,
       store: this.store,
       now: this.now,
       isStopped: () => this.stopped,
@@ -670,62 +669,6 @@ export class Relay {
       Number(this.schedules.hasRunningTask) +
       this.teamTasks.size +
       [...this.chats.values()].filter((chat) => chat.agent?.alive).length
-    );
-  }
-
-  receiveDeck(
-    message: import("./deck/state.js").DeckMessage,
-    deviceId: string,
-  ) {
-    const deck = this.options.deck;
-    if (!deck || this.stopped || !message.chatId.startsWith("deck:"))
-      return false;
-    const input: InboundMessage = {
-      channel: "deck",
-      chatId: message.chatId,
-      messageId: String(message.seq),
-      senderId: deviceId,
-      text: message.text,
-    };
-    const chat = this.chat(input);
-    chat.deckTurnId = message.seq;
-    chat.cancelled = false;
-    this.schedule(chat, async () => {
-      try {
-        if (this.stopped || chat.cancelled) return;
-        deck.turn(chat.chatId, message.seq, "running");
-        await this.turn(chat, [input]);
-      } finally {
-        chat.deckTurnId = undefined;
-        deck.turn(
-          chat.chatId,
-          message.seq,
-          this.stopped
-            ? "interrupted"
-            : chat.cancelled
-              ? "cancelled"
-              : "failed",
-        );
-        if (!this.stopped) this.sessions.armIdleExit(chat);
-      }
-    });
-    return true;
-  }
-
-  async cancelDeck(chatId: string) {
-    const chat = this.chats.get(chatId);
-    if (this.stopped || chat?.channel !== "deck" || !chat.deckTurnId)
-      return false;
-    await this.command(chat, "stop", () => {});
-    return true;
-  }
-
-  respondDeck(chatId: string, approvalId: number, optionId: string | null) {
-    const chat = this.chats.get(chatId);
-    return (
-      !this.stopped &&
-      chat?.channel === "deck" &&
-      this.approvals.respondDeck(chat, approvalId, optionId)
     );
   }
 
@@ -1564,7 +1507,6 @@ export class Relay {
   }
 
   private async turn(chat: ChatState, batch: InboundMessage[]) {
-    const deck = chat.channel === "deck" ? this.options.deck : undefined;
     const started = this.now();
     const clock = Date.now();
     const latest = batch.at(-1)!;
@@ -1573,14 +1515,12 @@ export class Relay {
         ? undefined
         : latest.messageId;
     chat.lastTyping = 0;
-    if (!deck) {
-      if (this.channel.id === "telegram") this.startTelegramTyping(chat);
-      else this.typing(chat);
-    }
+    if (this.channel.id === "telegram") this.startTelegramTyping(chat);
+    else this.typing(chat);
     let prompt: acp.ContentBlock[] = [];
     // Keep the ACP aggregate for telemetry. Rebuild recall only if a chunk
     // was hidden, preserving the original whitespace around tool boundaries.
-    const interactive = !deck && (this.isTelegram || this.isWhatsApp);
+    const interactive = this.isTelegram || this.isWhatsApp;
     let pending = "";
     const visibleBlocks: string[] = [];
     let filtered = false;
@@ -1611,7 +1551,7 @@ export class Relay {
         chat.key === chat.chatId
           ? this.store.continuitySince(this.bot.name, chat.key)
           : undefined;
-      const recall = deck ? "" : await this.automatic.recall(batch);
+      const recall = await this.automatic.recall(batch);
       if (chat.cancelled || this.stopped) return;
       const cronContext = interactive
         ? this.automatic.cronContext(batch)
@@ -1621,9 +1561,7 @@ export class Relay {
         batch,
         agent,
         handoff,
-        deck || since === undefined
-          ? ""
-          : this.automatic.continuity(batch, since),
+        since === undefined ? "" : this.automatic.continuity(batch, since),
         (cronContext?.text ?? "") + recall,
         !!reactions,
       );
@@ -1747,7 +1685,7 @@ export class Relay {
         )
           return;
         if (
-          (interactive || deck) &&
+          interactive &&
           update.sessionUpdate === "agent_message_chunk" &&
           update.content.type === "text"
         ) {
@@ -1763,7 +1701,6 @@ export class Relay {
           update.status === "failed"
         )
           active.failedTools = (active.failedTools ?? 0) + 1;
-        if (deck) return;
         if (update.sessionUpdate === "tool_call") {
           pending = stripDirectives(pending);
           if (pending) visibleBlocks.push(pending);
@@ -1807,7 +1744,7 @@ export class Relay {
       if (chat.cancelled && !chat.turn) return;
       // A prompt error can echo tool arguments or credentials.
       failure =
-        (interactive || deck) && sessionId && !(error instanceof AgentExited)
+        interactive && sessionId && !(error instanceof AgentExited)
           ? new Error("Agent prompt failed.")
           : error;
     } finally {
@@ -1854,25 +1791,6 @@ export class Relay {
           : String(failure)
         : undefined,
     });
-    if (deck && chat.deckTurnId) {
-      if (this.stopped) return;
-      if (stopped || chat.cancelled) {
-        deck.turn(chat.chatId, chat.deckTurnId, "cancelled");
-        return;
-      }
-      if (failure || !result) {
-        deck.turn(chat.chatId, chat.deckTurnId, "failed");
-        return;
-      }
-      const reply = stripReactionDirectives(pending).trim();
-      deck.turn(
-        chat.chatId,
-        chat.deckTurnId,
-        "completed",
-        reply || "(The agent finished without a reply.)",
-      );
-      return;
-    }
     if (failure) {
       // /stop, or fio shutting down (its agents are closed on purpose).
       if (stopped || this.stopped) return;

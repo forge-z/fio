@@ -102,7 +102,6 @@ export interface AgentConfig {
 
 export interface BotConfig {
   enabled: boolean;
-  deck?: boolean;
   name: string;
   teams: string[];
   /** IANA zone for the prompt header and daily notes. Default: the process zone. */
@@ -798,7 +797,6 @@ export function inspectConfig(
       [
         "name",
         "enabled",
-        "deck",
         "teams",
         "timezone",
         "channel",
@@ -909,13 +907,10 @@ export function inspectConfig(
     const declared = typeof token === "string" ? token.trim() : "";
     if (value.enabled !== undefined && typeof value.enabled !== "boolean")
       problems.push(`${path}.enabled must be true or false`);
-    if (value.deck !== undefined && typeof value.deck !== "boolean")
-      problems.push(`${path}.deck must be true or false`);
     const teams = teamTags(strings(value.teams, `${path}.teams`, problems));
     const channel = channelConfig(value.channel, `${path}.channel`, problems);
     if (
       !channel &&
-      value.deck !== true &&
       !teams.length &&
       (value.channel === undefined || value.channel === null)
     )
@@ -925,7 +920,6 @@ export function inspectConfig(
     return {
       name,
       enabled: value.enabled === undefined || value.enabled === true,
-      ...(value.deck === true ? { deck: true } : {}),
       teams,
       ...(timezone ? { timezone } : {}),
       channel,
@@ -1173,8 +1167,6 @@ export function inspectConfig(
     "credentials",
     ".restart",
     "readiness.json",
-    "deck.json",
-    "deck-status.json",
     "web.json",
     "executor-cli",
   ].map((name) => join(canonicalPath(dataDir), name));
