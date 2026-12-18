@@ -1,6 +1,6 @@
 # Fio Deck relay and connector
 
-The Deck client and `fio run` each open an outbound WSS connection to the Deck relay. Fio needs no published port, public hostname, or host networking. The macOS app is not part of this delivery.
+The [Fio Deck macOS app](../deck-mac/README.md) and `fio run` each open an outbound WSS connection to the Deck relay. Fio needs no published port, public hostname, or host networking.
 
 ## Deploy and configure
 
