@@ -18,9 +18,10 @@ import { listenRestart } from "../src/restart.js";
 import { readSecret } from "../src/secrets.js";
 import { createSchedule } from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
+import { readDeckSettings } from "../src/deck/state.js";
 
 const ROOT =
-  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\n4 - Smart Cron timeouts\ns - Save and restart";
+  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\n4 - Smart Cron timeouts\n5 - Deck\ns - Save and restart";
 const SECTION = "b - Back without saving\ns - Save and back";
 
 async function isolated(prefix: string, fn: (dir: string) => Promise<void>) {
@@ -93,6 +94,66 @@ const newBot = (name: string, token: string) => [
   "42",
   "s",
 ];
+
+test("root Deck setup saves hidden relay settings and pairs without restarting", async (t) =>
+  isolated("fio-sections-deck-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const credential = "x".repeat(48);
+    const result = await drive(file, [
+      "5",
+      "2",
+      "wss://deck.example",
+      "",
+      credential,
+      "1",
+      "3",
+      "4",
+      "b",
+      "s",
+    ]);
+    assert.deepEqual(result.hidden, [credential]);
+    assert.deepEqual(readDeckSettings(join(dir, "data")), {
+      enabled: true,
+      serverId: "fio",
+      url: "wss://deck.example/v1/deck",
+      credential,
+    });
+    assert.match(output.join("\n"), /Pair Mac: fio\.[A-Za-z0-9_-]{16}/);
+    assert.match(output.join("\n"), /No paired devices/);
+    assert.match(output.join("\n"), /Fio was not restarted/);
+    assert.ok(!output.join("\n").includes(credential));
+  }));
+
+test("bot editor saves Deck only without Team tags or gateway credentials", async (t) =>
+  isolated("fio-sections-deck-only-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "desk",
+            teams: ["old"],
+            agent: { command: process.execPath },
+          },
+        ],
+      }),
+    );
+    const server = await restarts(file);
+    try {
+      await drive(file, ["2", "2", "1", "2", "4", "4", "-", "s", "s", "s"]);
+      const [bot] = loadConfig(file, {}).bots;
+      assert.equal(bot.deck, true);
+      assert.equal(bot.channel, undefined);
+      assert.deepEqual(bot.teams, []);
+      assert.match(output.join("\n"), /Gateway set to Deck only/);
+      assert.equal(server.calls, 1);
+    } finally {
+      server.close();
+    }
+  }));
 
 test("Team edits multiple tags, keeps or clears them, and replaces old HTTP settings", async (t) =>
   isolated("fio-sections-teams-", async (dir) => {

@@ -85,6 +85,7 @@ export function denyPermission(
 }
 
 export interface ApprovalHost {
+  readonly deck?: import("../deck/channel.js").DeckChannel;
   readonly bot: BotConfig;
   readonly channel: Channel;
   readonly store: Store;
@@ -107,6 +108,29 @@ export interface ApprovalHost {
 
 export class ApprovalController {
   constructor(private readonly host: ApprovalHost) {}
+
+  respondDeck(chat: ChatState, id: number, optionId: string | null) {
+    const approval = chat.approval;
+    if (
+      !approval ||
+      approval.id !== id ||
+      approval.expiresAt <= this.host.now()
+    )
+      return false;
+    if (optionId === null) this.cancelApproval(chat);
+    else {
+      if (!approval.options.some((option) => option.optionId === optionId))
+        return false;
+      this.host.store.resolveApproval(
+        id,
+        "selected",
+        optionId,
+        this.host.now(),
+      );
+      approval.answer({ outcome: "selected", optionId });
+    }
+    return true;
+  }
 
   cancelApproval(chat: ChatState) {
     if (!chat.approval) return;
@@ -174,9 +198,11 @@ export class ApprovalController {
       request.options,
       this.host.now(),
     );
-    const code = this.host.isWhatsApp()
-      ? randomBytes(6).toString("hex")
-      : undefined;
+    const deck = chat.channel === "deck" ? this.host.deck : undefined;
+    const code =
+      !deck && this.host.isWhatsApp()
+        ? randomBytes(6).toString("hex")
+        : undefined;
     const preview = approvalPreview(title, 800);
     const text = code
       ? whatsappApproval(
@@ -222,16 +248,18 @@ export class ApprovalController {
             ? { outcome: "selected", optionId: reject.optionId }
             : { outcome: "cancelled" },
         );
-        this.host.say(
-          chat,
-          `The approval timed out; ${reject ? "rejected" : "cancelled"}.`,
-        );
+        if (!deck)
+          this.host.say(
+            chat,
+            `The approval timed out; ${reject ? "rejected" : "cancelled"}.`,
+          );
       }, this.host.bot.approvals.timeoutMinutes * 60_000);
       let resolvedText: string | undefined;
       const answer = (outcome: acp.RequestPermissionOutcome) => {
         clearTimeout(timer);
         buttons.clear();
         if (chat.approval === approval) chat.approval = undefined;
+        deck?.resolved(chat.chatId, id);
         if (approval.outboxId) this.host.withdraw(approval.outboxId);
         const choice =
           outcome.outcome === "selected" &&
@@ -256,6 +284,21 @@ export class ApprovalController {
         answer,
       };
       chat.approval = approval;
+      if (deck && chat.deckTurnId) {
+        deck.request({
+          chatId: chat.chatId,
+          turnId: chat.deckTurnId,
+          approvalId: id,
+          title: preview,
+          options: request.options.map(({ optionId, name, kind }) => ({
+            optionId,
+            name: approvalPreview(name, 256),
+            kind,
+          })),
+          expiresAt: approval.expiresAt,
+        });
+        return;
+      }
       void this.showApproval(chat, approval, text, rows, card, (id) =>
         resolvedText ? editCard(id, resolvedText) : undefined,
       );

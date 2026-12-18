@@ -222,7 +222,11 @@ export class SessionController {
       chat.files = undefined;
       chat.reactions?.close();
       chat.reactions = undefined;
-      if (this.host.channel.sendReaction && !this.host.isStopped()) {
+      if (
+        chat.channel !== "deck" &&
+        this.host.channel.sendReaction &&
+        !this.host.isStopped()
+      ) {
         try {
           const reactions = await startReactions(
             this.serverScript("reactions"),
@@ -242,6 +246,7 @@ export class SessionController {
       chat.team = await this.teamServer(agent, signal);
       if (chat.team) servers.push(chat.team.spec);
       if (
+        chat.channel !== "deck" &&
         this.host.isTelegram() &&
         this.host.channel.telegramFiles &&
         process.platform === "linux" &&

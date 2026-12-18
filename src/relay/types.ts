@@ -87,6 +87,7 @@ export interface HarnessMenu {
 }
 
 export interface ChatState {
+  deckTurnId?: number;
   lastInputId?: string;
   key: string;
   threadId?: number;
@@ -133,6 +134,7 @@ export interface ChatState {
 }
 
 export interface RelayOptions {
+  deck?: import("../deck/channel.js").DeckChannel;
   mcpPrivateHosts?: readonly string[];
   bot: BotConfig;
   channel: Channel;
