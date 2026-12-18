@@ -225,6 +225,21 @@ for (const { name, chunks, expected, refused } of [
     expected: ["Done."],
   },
   {
+    name: "reaction instead of a short acknowledgement",
+    chunks: [" «BELEZA!» "],
+    expected: [],
+  },
+  {
+    name: "reaction instead of a bare emoji",
+    chunks: ["👍🏽"],
+    expected: [],
+  },
+  {
+    name: "reaction and a substantive acknowledgement",
+    chunks: ["Sim, vou verificar."],
+    expected: ["Sim, vou verificar."],
+  },
+  {
     name: "refused reaction only",
     chunks: [],
     expected: [],
@@ -234,6 +249,12 @@ for (const { name, chunks, expected, refused } of [
     name: "refused reaction and text",
     chunks: ["Done."],
     expected: ["Done."],
+    refused: true,
+  },
+  {
+    name: "refused reaction and an acknowledgement",
+    chunks: ["Entendi."],
+    expected: ["Entendi."],
     refused: true,
   },
 ]) {
@@ -285,11 +306,93 @@ for (const { name, chunks, expected, refused } of [
           h.tg.sends().map((call) => call.body.text),
           expected,
         );
+        assert.deepEqual(
+          h.tg.calls
+            .filter(({ method }) =>
+              ["setMessageReaction", "sendMessage"].includes(method),
+            )
+            .map(({ method }) => method),
+          ["setMessageReaction", ...expected.map(() => "sendMessage")],
+        );
       } finally {
         await h.close();
       }
     }));
 }
+
+test("Telegram delivers a reaction before pre-tool reply text and suppresses acknowledgement blocks", () =>
+  withDir("fio-reaction-order-", async (dir) => {
+    const h = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        "OK!",
+        { tool: "Read files" },
+        "I found two issues.",
+        { react: { emoji: "👍" } },
+        "Sim.",
+        { tool: "Verify" },
+        "Both are fixed.",
+      ]),
+    });
+    try {
+      await h.deliver(update({ text: "Check the files" }));
+      assert.deepEqual(
+        h.tg.calls
+          .filter(({ method }) =>
+            ["setMessageReaction", "sendMessage"].includes(method),
+          )
+          .map(({ method, body }) => body.text ?? method),
+        ["setMessageReaction", "I found two issues.", "Both are fixed."],
+      );
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("Telegram waits for reaction delivery after ACP completes the prompt", () =>
+  withDir("fio-reaction-in-flight-", async (dir) => {
+    const started = join(dir, "reaction-started");
+    const h = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        { react: { emoji: "👍" }, reactInBackground: true },
+        { waitFor: started },
+        "Done.",
+      ]),
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let promptCounted = false;
+    const countTurn = h.store.countTurn.bind(h.store);
+    const sendReaction = h.channel.sendReaction.bind(h.channel);
+    h.store.countTurn = (...args) => {
+      countTurn(...args);
+      promptCounted = true;
+    };
+    h.channel.sendReaction = async (...args) => {
+      writeFileSync(started, "");
+      await gate;
+      await sendReaction(...args);
+    };
+    try {
+      await h.push(update({ text: "Check it" }));
+      await h.waitFor(() => promptCounted);
+      assert.deepEqual(h.tg.sends(), []);
+      release();
+      await h.relay.idle();
+      assert.deepEqual(
+        h.tg.calls
+          .filter(({ method }) =>
+            ["setMessageReaction", "sendMessage"].includes(method),
+          )
+          .map(({ method, body }) => body.text ?? method),
+        ["setMessageReaction", "Done."],
+      );
+    } finally {
+      release();
+      await h.close();
+    }
+  }));
 
 for (const text of ["", "Done."])
   test(`Telegram strips split legacy directives from progress and final text (reply: ${text || "none"})`, () =>

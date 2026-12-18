@@ -364,6 +364,7 @@ const app = acp
               stop?: acp.StopReason;
               fail?: boolean;
               react?: Record<string, unknown>;
+              reactInBackground?: boolean;
             }
         )[]) {
           if (typeof step === "string") await say(step);
@@ -394,6 +395,7 @@ const app = acp
             const { StdioClientTransport } =
               await import("@modelcontextprotocol/sdk/client/stdio.js");
             const mcp = new Client({ name: "reaction-fixture", version: "1" });
+            let background = false;
             try {
               await mcp.connect(
                 new StdioClientTransport({
@@ -406,13 +408,16 @@ const app = acp
               );
               const [tool] = (await mcp.listTools()).tools;
               if (tool?.name !== "react") throw new Error("Missing react tool");
-              const result = await mcp.callTool({
+              const call = mcp.callTool({
                 name: tool.name,
                 arguments: step.react,
               });
-              record("reaction/result", result);
+              if (step.reactInBackground) {
+                background = true;
+                void call.catch(() => undefined).finally(() => mcp.close());
+              } else record("reaction/result", await call);
             } finally {
-              await mcp.close();
+              if (!background) await mcp.close();
             }
           } else if (step.update)
             await client.notify(acp.methods.client.session.update, {
