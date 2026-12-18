@@ -111,7 +111,6 @@ for (const first of [true, false]) {
             "2 - Bots",
             "3 - Search & extract",
             "4 - Smart Cron timeouts",
-            "5 - Deck",
             "s - Save and restart",
           ],
         );

@@ -39,7 +39,6 @@ You need Docker with Compose v2.24 or later, outbound internet access, a support
 ## Next steps
 
 - [Telegram commands and approvals](docs/telegram.md) · [WhatsApp commands and limits](docs/whatsapp-agent.md)
-- [Deck relay, pairing and client protocol](docs/deck.md)
 - [Accounts, tags and switching](docs/harness-switching.md) · [MCP servers and web tools](docs/tools.md)
 - [Bot teams](docs/tools.md#bot-teams) · Set shared tags in **fio setup → Bots → Edit bot → Team**.
 - [Memory, deletion and continuity](docs/memory.md) · [Reminders and scheduled tasks](docs/crons.md)

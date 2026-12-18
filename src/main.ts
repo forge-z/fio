@@ -36,7 +36,6 @@ import {
 } from "./config.js";
 import { harnessKey } from "./harness-switch.js";
 import { doctor } from "./doctor.js";
-import { DeckConnector } from "./deck/connector.js";
 import { readSecret } from "./secrets.js";
 import {
   listenRestart,
@@ -199,16 +198,6 @@ async function runPrepared(
   if (!bots.length) throw new Error("No runnable bot.");
   const { startWeb } = await import("./web/server.js");
   const store = new Store(join(config.dataDir, "fio.sqlite"));
-  let deck: DeckConnector | undefined;
-  if (file) {
-    try {
-      deck = new DeckConnector(config.dataDir);
-    } catch {
-      stamp().warn(
-        "Deck storage unavailable; check data directory permissions and SQLite.",
-      );
-    }
-  }
   let control: Awaited<ReturnType<typeof listenRestart>> | undefined;
   const readiness = new Map<
     string,
@@ -254,7 +243,6 @@ async function runPrepared(
       await switching?.catch(() => undefined);
       await stop();
       active.web?.close();
-      deck?.close();
       store.close();
       process.exit(code);
     })();
@@ -301,11 +289,9 @@ async function runPrepared(
   }
   const relays: Relay[] = [];
   async function stop() {
-    deck?.stop();
     await Promise.all(
       relays.splice(0).map((relay) => relay.stop().catch(() => undefined)),
     );
-    deck?.clearBots();
   }
   async function start({
     config,
@@ -333,11 +319,9 @@ async function runPrepared(
               void relays[0]!.idle().then(() => shutdown(0));
             })
           : channelFor(bot, config, store, log, credential);
-        const deckChannel = bot.deck ? deck?.channel() : undefined;
         relay = new Relay({
           bot,
           channel,
-          deck: deckChannel,
           store,
           log,
           onReadiness: report,
@@ -351,11 +335,8 @@ async function runPrepared(
             : undefined,
         });
         await relay.start();
-        if (deckChannel) deck?.register(bot.name, relay, deckChannel);
         relays.push(relay);
-        log.info(
-          `started (${deckChannel ? (channel.id === "none" ? "deck" : channel.id + " + deck") : channel.id} channel).`,
-        );
+        log.info(`started (${channel.id} channel).`);
       } catch (error) {
         await relay?.stop().catch(() => undefined);
         report({
@@ -370,7 +351,6 @@ async function runPrepared(
         );
       }
     }
-    deck?.start();
     publishReadiness();
   }
   let active: Awaited<ReturnType<typeof prepare>>;
@@ -382,7 +362,6 @@ async function runPrepared(
       throw new Error("No bot started.");
     }
   } catch (error) {
-    deck?.close();
     store.close();
     throw error;
   }

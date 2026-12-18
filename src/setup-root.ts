@@ -21,7 +21,6 @@ import { rejectAliases } from "./manage.js";
 import { harnessDraft, profileMenu, type HarnessDraft } from "./profiles.js";
 import { prepareUninstall, profileInUse } from "./harness-uninstall.js";
 import { ROOT_MENU, SECTION_END, sectionAction } from "./setup-menu.js";
-import { setupDeck } from "./deck/setup.js";
 import {
   applyBotHarnessSwitch,
   publishSetupConfig,
@@ -349,7 +348,7 @@ export async function guidedSetup(
       status.bots.forEach((bot, i) => {
         const gateway = bot.channel?.type;
         console.log(
-          `  • ${bot.name} · ${gateway ? (GATEWAY_LABELS[gateway] ?? gateway) + (bot.deck ? " + Deck" : "") : bot.deck ? "Deck only" : "None"}${bot.enabled ? "" : " · disabled"}${status.errors[i].length ? " · check settings" : ""}`,
+          `  • ${bot.name} · ${gateway ? (GATEWAY_LABELS[gateway] ?? gateway) : "None"}${bot.enabled ? "" : " · disabled"}${status.errors[i].length ? " · check settings" : ""}`,
         );
       });
       const count = status.bots.length;
@@ -601,7 +600,6 @@ export async function guidedSetup(
         );
         if (next) web.draft = next;
       } else if (choice === "4") await cronSection();
-      else if (choice === "5") await setupDeck(before.dataDir, io);
       else if (choice) console.log("Invalid choice.");
     } catch (error) {
       io.signal?.throwIfAborted();
