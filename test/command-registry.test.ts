@@ -14,15 +14,31 @@ import {
 test("command registry drives Telegram menu, default help, and WhatsApp help without string replacement", () => {
   assert.deepEqual(
     telegramMenuCommands().map(({ command }) => command),
-    ["model", "thinking", "menu", "start", "stop", "status", "help"],
+    ["menu"],
   );
   assert.equal(HELP_TEXT, formatHelp("default"));
   assert.equal(WHATSAPP_HELP, formatHelp("whatsapp"));
 
   const complete = telegramMenuCommands("complete", true);
   assert.deepEqual(
-    complete.slice(-2).map(({ command }) => command),
-    ["status", "help"],
+    complete.map(({ command }) => command),
+    [
+      "model",
+      "thinking",
+      "menu",
+      "start",
+      "stop",
+      "new",
+      "remember",
+      "recall",
+      "forget",
+      "memory",
+      "crons",
+      "telemetry",
+      "skill",
+      "status",
+      "help",
+    ],
   );
   assert.ok(complete.some(({ command }) => command === "skill"));
   assert.ok(!complete.some(({ command }) => command === "harness"));

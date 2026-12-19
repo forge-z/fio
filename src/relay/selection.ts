@@ -112,6 +112,7 @@ export class SelectionController {
         messageId,
         page: "page" in action ? action.page : 0,
         modelPicker: menu.modelPicker,
+        backToHarness: menu.backToHarness,
       },
     );
   }
@@ -127,6 +128,7 @@ export class SelectionController {
       option: NonNullable<ReturnType<typeof selector>>;
       page?: number;
       modelPicker?: boolean;
+      backToHarness?: boolean;
     },
   ) {
     // Menus live only in this process. Never queue a dead keyboard for retry.
@@ -138,7 +140,7 @@ export class SelectionController {
     ) {
       const view =
         menu &&
-        selectionMenu(menu.field, menu.option, menu.page, menu.modelPicker);
+        selectionMenu(menu.field, menu.option, menu.page, menu.backToHarness);
       try {
         const id = await this.host.channel.showMenu(
           chat.chatId,
@@ -158,6 +160,7 @@ export class SelectionController {
             configs: menu.configs,
             field: menu.field,
             modelPicker: menu.modelPicker,
+            backToHarness: menu.backToHarness,
             expiresAt: now + MENU_TTL_MS,
             actions: view.actions,
           });
@@ -193,8 +196,10 @@ export class SelectionController {
       messageId: string;
       page: number;
       modelPicker?: boolean;
+      backToHarness?: boolean;
     },
     pickerMessageId?: string,
+    backToHarness?: boolean,
   ) {
     if (this.host.isStopped()) return;
     if (this.host.isWhatsApp() && !this.host.allowedWhatsAppOwner(chat.chatId))
@@ -307,7 +312,8 @@ export class SelectionController {
             configs,
             option,
             page: click?.page,
-            modelPicker: click?.modelPicker ?? pickerMessageId !== undefined,
+            modelPicker: click?.modelPicker ?? backToHarness !== undefined,
+            backToHarness: click?.backToHarness ?? backToHarness,
           },
         );
         return;

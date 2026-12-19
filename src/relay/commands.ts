@@ -381,18 +381,19 @@ export function formatHelp(target: "default" | "whatsapp"): string {
 }
 
 /** Derives Telegram's Bot API `setMyCommands` menu from `COMMAND_REGISTRY`. */
-const ESSENTIAL = new Set<CommandName>([
-  "model",
-  "thinking",
-  "menu",
-  "start",
-  "stop",
-  "status",
-  "help",
-]);
-
 export function telegramMenuCommands(
   mode: TelegramMenuMode = "essential",
+  skillsEnabled = false,
+): TelegramMenuEntry[] {
+  const entries = telegramInlineCommands(skillsEnabled);
+  return mode === "complete"
+    ? entries
+    : entries
+        .filter(({ command }) => command === "menu")
+        .map((entry) => ({ ...entry, group: true }));
+}
+
+export function telegramInlineCommands(
   skillsEnabled = false,
 ): TelegramMenuEntry[] {
   return COMMAND_REGISTRY.filter(
@@ -402,7 +403,6 @@ export function telegramMenuCommands(
       telegramMenu: NonNullable<CommandSpec["telegramMenu"]>;
     } =>
       spec.telegramMenu !== undefined &&
-      (mode === "complete" || ESSENTIAL.has(spec.name)) &&
       (spec.name !== "skill" || skillsEnabled),
   )
     .sort((a, b) => a.telegramMenu.order - b.telegramMenu.order)

@@ -35,7 +35,7 @@ import {
   isTemporaryControlCommand,
   isWhatsAppControlCommand,
   parseSlashCommand,
-  telegramMenuCommands,
+  telegramInlineCommands,
   WHATSAPP_HELP,
   type BasicCommand,
 } from "./relay/commands.js";
@@ -195,7 +195,7 @@ export class Relay {
       currentTemporaryOffer: (chatId) => this.currentContext(chatId)?.offer,
       say: (chat, text) => this.say(chat, text),
       notify: (chat, text) => this.notify(chat, text),
-      openModelOptions: (chat, messageId) => {
+      openModelOptions: (chat, messageId, backToHarness = false) => {
         this.selections.scheduleSelection(chat, async () => {
           if (!this.temporary)
             await this.selections.select(
@@ -204,6 +204,7 @@ export class Relay {
               undefined,
               undefined,
               messageId,
+              backToHarness,
             );
         });
       },
@@ -1067,7 +1068,7 @@ export class Relay {
   ) {
     if (this.bot.channel?.type !== "telegram") return;
     const view = commandMenu(
-      telegramMenuCommands(this.bot.channel.menu, this.bot.skills?.enabled),
+      telegramInlineCommands(this.bot.skills?.enabled),
       category,
     );
     const pending = {

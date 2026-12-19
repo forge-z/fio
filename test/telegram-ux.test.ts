@@ -1332,21 +1332,12 @@ test("command menus sync per scope, only change what differs and clear stale rec
       .sort((a, b) =>
         JSON.stringify(a.target) < JSON.stringify(b.target) ? -1 : 1,
       );
-  const everywhere = ["start", "stop", "status", "help"];
-  const privately = [
-    "model",
-    "thinking",
-    "menu",
-    "start",
-    "stop",
-    "status",
-    "help",
-  ];
+  const essential = ["menu"];
   assert.deepEqual(writes(), [
     {
       method: "setMyCommands",
       target: { scope: { type: "all_group_chats" }, language_code: undefined },
-      commands: everywhere,
+      commands: essential,
     },
     {
       method: "deleteMyCommands",
@@ -1359,7 +1350,7 @@ test("command menus sync per scope, only change what differs and clear stale rec
         scope: { type: "all_private_chats" },
         language_code: undefined,
       },
-      commands: privately,
+      commands: essential,
     },
     {
       method: "deleteMyCommands",
@@ -1372,7 +1363,7 @@ test("command menus sync per scope, only change what differs and clear stale rec
     {
       method: "setMyCommands",
       target: { scope: { type: "default" }, language_code: undefined },
-      commands: privately,
+      commands: essential,
     },
   ]);
   // Already in sync: a restart reads but writes nothing.
@@ -1406,7 +1397,18 @@ test("command menus are still written when reading the current menu fails", asyn
 
 test("every menu command is handled by Fio and appears in /help", async () => {
   await withDir("fio-ux-menu-", async (dir) => {
-    const h = await relayChat(dir);
+    const h = await relayChat(
+      dir,
+      {},
+      {
+        channel: {
+          type: "telegram",
+          tokenEnv: "BOT_TOKEN",
+          allowedUserIds: [OWNER, 2002],
+          menu: "complete",
+        },
+      },
+    );
     try {
       const listed = (scope: string) =>
         (
@@ -1453,16 +1455,17 @@ test("every menu command is handled by Fio and appears in /help", async () => {
   });
 });
 
-test("inline command menu respects mode and skills, and keeps Status and Help last", async () => {
+test("inline controls stay available in both command-list modes, with Status and Help last", async () => {
   await withDir("fio-ux-inline-menu-", async (dir) => {
     for (const [menu, enabled] of [
       ["essential", true],
+      ["essential", false],
       ["complete", false],
       ["complete", true],
     ] as const) {
       const h = await relayChat(
         dir,
-        {},
+        { FAKE_OPTIONS: "many" },
         {
           channel: {
             type: "telegram",
@@ -1485,10 +1488,16 @@ test("inline command menu respects mode and skills, and keeps Status and Help la
             call.method === "setMyCommands" &&
             (call.body.scope as { type: string }).type === "all_private_chats",
         )!.body.commands as { command: string }[];
-        assert.deepEqual(
-          registered.slice(-2).map(({ command }) => command),
-          ["status", "help"],
-        );
+        if (menu === "essential")
+          assert.deepEqual(
+            registered.map(({ command }) => command),
+            ["menu"],
+          );
+        else
+          assert.deepEqual(
+            registered.slice(-2).map(({ command }) => command),
+            ["status", "help"],
+          );
         assert.equal(
           registered.some(({ command }) => command === "skill"),
           menu === "complete" && enabled,
@@ -1502,14 +1511,7 @@ test("inline command menu respects mode and skills, and keeps Status and Help la
         const messageId = 1;
         assert.deepEqual(
           main.map(({ text }) => text),
-          [
-            "Model",
-            "Thinking",
-            "Session",
-            ...(menu === "complete" ? ["Memory", "Tools"] : []),
-            "Status",
-            "Help",
-          ],
+          ["Model", "Thinking", "Session", "Memory", "Tools", "Status", "Help"],
         );
         await h.deliver(
           press(
@@ -1522,14 +1524,7 @@ test("inline command menu respects mode and skills, and keeps Status and Help la
         )!;
         assert.deepEqual(
           labels(session).map(({ text }) => text),
-          [
-            "Start",
-            "Stop",
-            ...(menu === "complete" ? ["New"] : []),
-            "← Menu",
-            "Status",
-            "Help",
-          ],
+          ["Start", "Stop", "New", "← Menu", "Status", "Help"],
         );
         await h.deliver(
           press(
@@ -1545,7 +1540,7 @@ test("inline command menu respects mode and skills, and keeps Status and Help la
             messageId,
           ),
         );
-        if (menu === "complete") {
+        {
           const root = h.tg.calls.findLast(
             (call) => call.method === "editMessageText",
           )!;
@@ -1586,17 +1581,13 @@ test("inline command menu respects mode and skills, and keeps Status and Help la
         assert.ok(
           !h.tg
             .sends()
-            .some((call) =>
-              String(call.body.text).includes("Choose a harness"),
-            ),
+            .some((call) => String(call.body.text).includes("Choose model")),
         );
         await h.deliver(press(model.callback_data, messageId));
         assert.ok(
           h.tg
             .sends()
-            .some((call) =>
-              String(call.body.text).includes("Choose a harness"),
-            ),
+            .some((call) => String(call.body.text).includes("Choose model")),
         );
         assert.deepEqual(prompts(dir), []);
       } finally {
