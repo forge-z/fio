@@ -11,8 +11,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { botDefaults } from "../src/config.js";
-import { memoryHarness } from "../src/memory/harness.js";
+import { resolveMemoryHarness } from "../src/memory/harness.js";
 import { completed, invocation } from "../src/memory/reviewer.js";
+
+const memoryHarness = (...args: Parameters<typeof resolveMemoryHarness>) =>
+  resolveMemoryHarness(...args).run;
 
 test("Claude review never falls back to the default endpoint for a provider override", () => {
   const { agent } = botDefaults("fake", "/workspace");
@@ -90,6 +93,40 @@ function fixture(t: TestContext, script: string) {
   };
   return { dir, bot, env };
 }
+
+test("an npx bot can use an explicitly installed reviewer without launching npx", async (t) => {
+  const { dir, bot, env } = fixture(t, "process.stdout.write('[]');");
+  bot.agent.command = "npx";
+  bot.agent.args = ["-y", "@agentclientprotocol/codex-acp@2.16.1"];
+  assert.match(resolveMemoryHarness(bot, env).reason!, /launcher.*Auto/);
+  bot.memoryReview = join(dir, "pi");
+  const review = resolveMemoryHarness(bot, env);
+  assert.ok(review.run);
+  assert.equal(
+    await review.run("synthetic", new AbortController().signal),
+    "[]",
+  );
+  bot.memoryReview = "off";
+  assert.match(resolveMemoryHarness(bot, env).reason!, /disabled in bot setup/);
+  bot.memoryReview = join(dir, "missing", "pi");
+  assert.match(
+    resolveMemoryHarness(bot, env).reason!,
+    /missing or inaccessible/,
+  );
+  bot.memoryReview = join(dir, "pi");
+  bot.agent.cwd = dir;
+  assert.match(
+    resolveMemoryHarness(bot, env).reason!,
+    /outside the bot workspace/,
+  );
+  bot.agent.cwd = join(dir, "workspace");
+  bot.memoryReview = join(dir, "codex");
+  bot.agent.env.OPENAI_API_KEY = "${OPENAI_API_KEY}";
+  assert.match(
+    resolveMemoryHarness(bot, { ...env, OPENAI_API_KEY: "synthetic" }).reason!,
+    /Codex review requires CLI profile login/,
+  );
+});
 
 test("Claude review and selection require a configured, resolved key", (t) => {
   const { dir, bot, env } = fixture(t, "");

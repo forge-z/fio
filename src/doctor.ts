@@ -17,6 +17,7 @@ import {
   inspectConfig,
   resolveRefs,
 } from "./config.js";
+import { resolveMemoryHarness } from "./memory/harness.js";
 import { readSecret, secretKind } from "./secrets.js";
 
 const SAMPLE_SIZE = 10;
@@ -438,6 +439,7 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
       };
       if (summary.configProblems)
         return { ...summary, status: "invalid" } as const;
+      const review = resolveMemoryHarness(bot, agentEnv(bot, config.bots, env));
       const [harness, mcp] = await Promise.all([
         checkHarness(bot, config, env),
         checkMcpServers(bot.mcpServers, {
@@ -453,6 +455,9 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
         ...summary,
         status: "checked",
         harness,
+        memoryReview: review.run
+          ? { status: "configured" }
+          : { status: "off", reason: review.reason },
         mcp: mcp.map(({ health }, index) => ({ server: index + 1, ...health })),
       } as const;
     }),
@@ -530,6 +535,11 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
       continue;
     }
     lines.push(`  Harness: ${bot.harness}`);
+    lines.push(
+      bot.memoryReview.status === "configured"
+        ? "  Model review: configured (login not checked)"
+        : `  Model review: off — ${bot.memoryReview.reason}`,
+    );
     if (!bot.mcp.length) lines.push("  MCP: none configured");
     for (const server of bot.mcp)
       lines.push(`  MCP #${server.server}: ${describeMcpHealth(server)}`);

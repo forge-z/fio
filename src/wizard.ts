@@ -3,8 +3,10 @@ import { isMap, isSeq, type Document, type YAMLMap } from "yaml";
 import { selectOption } from "./agent-wizard.js";
 import { ChoiceError } from "./agents/options.js";
 import {
+  agentEnv,
   inspectConfig,
   teamTags,
+  validMemoryReview,
   type BotConfig,
   type ParseOptions,
 } from "./config.js";
@@ -23,6 +25,7 @@ import {
   DEFAULT_HANDOFF_TTL_HOURS,
   validHandoffTtl,
 } from "./memory/handoff.js";
+import { resolveMemoryHarness } from "./memory/harness.js";
 import { listProfiles, managedDefaults } from "./profiles.js";
 import { mcpMenu, warnPiHttp } from "./mcp-wizard.js";
 import { newRef, readSecret } from "./secrets.js";
@@ -554,6 +557,7 @@ export async function editBot(
   const [harnessChoice, gatewayKey, mcpKey, teamKey, handoffKey] = creating
     ? ["2", "3", "4", "5", "6"]
     : ["1", "2", "3", "4", "5"];
+  const reviewKey = "r";
   for (;;) {
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
@@ -568,6 +572,7 @@ ${gatewayKey} - Gateway    ${gatewayLabel()}
 ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
 ${teamKey} - Team       ${tags || "None"}
 ${handoffKey} - Handoff TTL ${bot.get("handoff_ttl_hours") ?? DEFAULT_HANDOFF_TTL_HOURS} h
+${reviewKey} - Model review ${bot.get("memory_review") === "off" ? "Off" : bot.has("memory_review") ? "Installed CLI" : "Auto"}
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
@@ -634,6 +639,41 @@ ${SECTION_END}`);
       else if (/^\d+$/.test(value) && validHandoffTtl(Number(value)))
         bot.set("handoff_ttl_hours", Number(value));
       else if (value) console.log("Invalid handoff TTL.");
+    } else if (key === reviewKey) {
+      const value = (
+        await io.ask(
+          "Model review: auto uses a compatible chat harness; off disables review; or enter the absolute path to a trusted installed codex, claude or pi CLI (Enter keeps current)",
+        )
+      ).trim();
+      if (!value) continue;
+      const mode = value.toLowerCase();
+      const selection = mode === "off" ? mode : value;
+      if (mode === "auto") bot.delete("memory_review");
+      else if (validMemoryReview(selection))
+        bot.set("memory_review", selection);
+      else {
+        console.log(
+          "Enter auto, off or an absolute path ending in codex, claude or pi.",
+        );
+        continue;
+      }
+      const config = preview();
+      const configured = config.bots[index];
+      let env: Record<string, string>;
+      try {
+        env = agentEnv(configured, config.bots, options.env);
+      } catch {
+        console.log(
+          "Model review cannot be checked until the harness profile is valid.",
+        );
+        continue;
+      }
+      const review = resolveMemoryHarness(configured, env);
+      console.log(
+        review.run
+          ? "Model review configured (login not checked)."
+          : "Model review off: " + review.reason,
+      );
     } else if (action === "save") {
       const hasChannel = !!bot.getIn(["channel", "type"]);
       const rawTeams = bot.get("teams");

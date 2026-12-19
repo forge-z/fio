@@ -176,6 +176,50 @@ test("o editor do bot configura e restaura a validade do handoff", async (t) =>
     }
   }));
 
+test("bot setup selects a local reviewer for an npx launcher and can turn it off or reset it", async (t) =>
+  isolated("fio-sections-review-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const cli = join(dir, "pi");
+    writeFileSync(cli, "#!/bin/sh\nexit 1", { mode: 0o700 });
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "pesquisa",
+            teams: ["research"],
+            agent: { command: "npx", args: ["-y", "pi-acp@0.0.36"] },
+          },
+        ],
+      }),
+    );
+    const edit = ["2", "2", "1", "r"];
+    const save = ["s", "s", "s"];
+    const server = await restarts(file);
+    try {
+      await drive(file, [...edit, "npx", "r", cli, ...save]);
+      assert.match(output.join("\n"), /Enter auto, off or an absolute path/);
+      assert.match(
+        output.join("\n"),
+        /Model review configured \(login not checked\)/,
+      );
+      const bot = () => loadConfig(file, {}).bots[0];
+      assert.equal(bot().memoryReview, cli);
+      assert.equal(bot().agent.command, "npx");
+      await drive(file, [...edit, "off", ...save]);
+      assert.equal(bot().memoryReview, "off");
+      await drive(file, [...edit, "auto", ...save]);
+      assert.equal(bot().memoryReview, undefined);
+      assert.match(
+        output.join("\n"),
+        /chat launcher is not supported in Auto mode/,
+      );
+    } finally {
+      server.close();
+    }
+  }));
+
 test("setup stages a per-task timeout in fio.yaml and can reset it", async (t) =>
   isolated("fio-sections-cron-", async (dir) => {
     const output = capture(t);

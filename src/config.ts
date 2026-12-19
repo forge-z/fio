@@ -1,7 +1,15 @@
 import { hash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import type { AntigravityMode } from "./agy.js";
 import { isolateProfileEnv } from "./profiles.js";
 import { verifiedExecutorOauth, verifiedCustomOauth } from "./mcp-oauth.js";
@@ -114,6 +122,7 @@ export interface BotConfig {
   agent: AgentConfig;
   mcpServers: McpServerConfig[];
   memoryDir: string;
+  memoryReview?: string;
   handoffTtlHours: number;
   session: {
     idleRotateHours: number;
@@ -599,6 +608,16 @@ function mcpServers(
   });
 }
 
+export function validMemoryReview(value: unknown): value is string {
+  return (
+    value === "off" ||
+    (typeof value === "string" &&
+      !/[\u0000-\u001f\u007f]/.test(value) &&
+      isAbsolute(value) &&
+      ["codex", "claude", "pi"].includes(basename(value)))
+  );
+}
+
 export interface ParseOptions {
   env: Record<string, string | undefined>;
   /** Directory of the config file; relative paths resolve against it. */
@@ -803,6 +822,7 @@ export function inspectConfig(
         "agent",
         "mcp_servers",
         "memory_dir",
+        "memory_review",
         "handoff_ttl_hours",
         "session",
         "approvals",
@@ -812,6 +832,11 @@ export function inspectConfig(
       ],
       problems,
     );
+    const memoryReview = value.memory_review;
+    if (memoryReview !== undefined && !validMemoryReview(memoryReview))
+      problems.push(
+        `${path}.memory_review must be off or an absolute path to codex, claude or pi`,
+      );
     const name = str(value.name, `${path}.name`, problems, `bot${index}`);
     if (!BOT_NAME.test(name))
       problems.push(`${path}.name must be letters, digits, - or _`);
@@ -956,6 +981,7 @@ export function inspectConfig(
         dataDir,
       ),
       memoryDir: directory("memory_dir", value.memory_dir, defaults.memoryDir),
+      ...(validMemoryReview(memoryReview) ? { memoryReview } : {}),
       handoffTtlHours: num(
         value.handoff_ttl_hours,
         `${path}.handoff_ttl_hours`,

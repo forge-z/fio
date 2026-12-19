@@ -25,20 +25,50 @@ const adapters = new Map<string, Provider>([
   ["claude-agent-acp", "claude"],
 ]);
 
-export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
+const reviewProviders = new Map<string, Provider>([
+  ["pi", "pi"],
+  ["codex", "codex"],
+  ["claude", "claude"],
+]);
+
+export function resolveMemoryHarness(
+  bot: BotConfig,
+  env: Record<string, string>,
+) {
   const agent = { ...bot.agent };
   const { command, args } = agent;
-  const provider = adapters.get(basename(command));
-  if (!isAbsolute(command) || !provider || args.length) return;
-  if (provider === "claude" && !supportsClaudeReview(agent, env)) return;
-  if (provider === "codex" && !supportsCodexReview(agent, env)) return;
+  const selected = bot.memoryReview;
+  if (selected === "off") return { reason: "disabled in bot setup." };
+  const provider = selected
+    ? reviewProviders.get(basename(selected))
+    : adapters.get(basename(command));
+  if (
+    !provider ||
+    !isAbsolute(selected ?? command) ||
+    (!selected && args.length)
+  )
+    return { reason: "the chat launcher is not supported in Auto mode." };
+  if (selected) {
+    agent.model = undefined;
+    agent.effort = undefined;
+  }
+  if (provider === "claude" && !supportsClaudeReview(agent, env))
+    return {
+      reason:
+        "Claude review requires a configured Anthropic API key and compatible provider settings.",
+    };
+  if (provider === "codex" && !supportsCodexReview(agent, env))
+    return {
+      reason:
+        "Codex review requires CLI profile login without API keys or custom routing.",
+    };
   if (
     provider !== "pi" &&
     agent.model &&
     !/^[a-z0-9][a-z0-9._:/-]*$/i.test(agent.model)
   )
-    return;
-  const cli = join(dirname(command), provider);
+    return { reason: "the configured model name is not supported." };
+  const cli = selected ?? join(dirname(command), provider);
   // CLI login can live in its own profile, never expose an entire HOME.
   const codexHome =
     provider === "codex"
@@ -58,7 +88,10 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
   try {
     const workspace = canonicalPath(agent.cwd);
     const temp = canonicalPath(tmpdir());
-    if (overlaps(workspace, temp) && temp.startsWith(workspace)) return;
+    if (overlaps(workspace, temp) && temp.startsWith(workspace))
+      return {
+        reason: "the review temp directory must be outside the bot workspace.",
+      };
     if (
       (profile &&
         (!isAbsolute(profile) ||
@@ -66,15 +99,24 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
           overlaps(workspace, canonicalPath(profile)))) ||
       !safeProfile()
     )
-      return;
-    for (const path of [command, cli]) {
+      return {
+        reason:
+          "the Codex profile must be separate from HOME and the workspace, without config.toml or global instructions.",
+      };
+    for (const path of selected ? [cli] : [command, cli]) {
       if (overlaps(workspace, path) || overlaps(workspace, canonicalPath(path)))
-        return;
-      if (!statSync(path).isFile()) return;
+        return {
+          reason:
+            "the reviewer and its executable must be outside the bot workspace.",
+        };
+      if (!statSync(path).isFile())
+        return { reason: "the review executable is not a regular file." };
       accessSync(path, constants.X_OK);
     }
   } catch {
-    return;
+    return {
+      reason: "the review executable or profile is missing or inaccessible.",
+    };
   }
   const run = async (prompt: string, signal: AbortSignal) => {
     if (signal.aborted || !safeProfile())
@@ -136,5 +178,7 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
       rmSync(cwd, { recursive: true, force: true });
     }
   };
-  return Object.assign(run, { rank: provider === "pi" ? undefined : run });
+  return {
+    run: Object.assign(run, { rank: provider === "pi" ? undefined : run }),
+  };
 }

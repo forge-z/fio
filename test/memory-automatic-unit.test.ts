@@ -43,6 +43,49 @@ function ask(memory: AutomaticMemory, text: string, who = "42") {
   return memory.context([input]);
 }
 
+test("/memory separates transcript, rule-based facts and model review for this chat", (t) => {
+  const memory = fixture(t).open();
+  for (const command of ["/memory", "/memory status"]) {
+    const summary = memory.command(message(command))!;
+    assert.match(
+      summary,
+      /Total Recall \(transcript\): up to 2,000 messages for 90 days/,
+    );
+    assert.match(
+      summary,
+      /Local facts: on.*preferences, standing instructions/,
+    );
+    assert.match(
+      summary,
+      /Learning review: unavailable \(off\).*no isolated classifier/,
+    );
+    assert.match(summary, /fio setup.*Model review/);
+  }
+  const descriptive = "Café e chá estavam na mesa.";
+  memory.capture(message(descriptive));
+  assert.match(memory.command(message("/recall user cafe"))!, /Café e chá/);
+  assert.match(
+    memory.command(message("/memory"))!,
+    /No automatic facts\..*Prefiro café sem açúcar.*without the agent saving/,
+  );
+  memory.capture(message("Prefiro café sem açúcar."));
+  assert.match(
+    memory.command(message("/memory"))!,
+    /Profile\n- Prefiro café sem açúcar/,
+  );
+  memory.command(message("/memory off"));
+  for (const command of ["/memory", "/memory status"]) {
+    const summary = memory.command(message(command))!;
+    assert.match(summary, /Total Recall \(transcript\): off/);
+    assert.match(summary, /Local facts: off/);
+    assert.match(
+      summary,
+      /Learning review \(model\): off while memory is paused/,
+    );
+    assert.doesNotMatch(summary, /Prefiro/);
+  }
+});
+
 test("ignora pedidos avulsos, grava decisões e substitui apenas a revisão indicada", (t) => {
   const { open, store } = fixture(t);
   const memory = open();

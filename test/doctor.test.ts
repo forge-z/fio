@@ -56,6 +56,10 @@ test("doctor lists a bot without a gateway in text and JSON", () =>
         savedCredentialUnavailable: false,
         status: "checked",
         harness: "responded",
+        memoryReview: {
+          status: "off",
+          reason: "the chat launcher is not supported in Auto mode.",
+        },
         mcp: [],
       });
       assert.equal(report.bots.length, 1 + others.length);
@@ -63,6 +67,7 @@ test("doctor lists a bot without a gateway in text and JSON", () =>
         assert.deepEqual(report.bots[1].missingEnv, ["WIRED_TOKEN"]);
       const text = doctor(dir, []);
       assert.equal(text.status, 0, text.stderr);
+      assert.match(text.stdout, /Model review: off .* launcher .* Auto mode/);
       assert.match(
         text.stdout,
         /Bot #1 \(none\):\n  Missing environment variables: none/,
