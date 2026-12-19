@@ -21,6 +21,12 @@ For Telegram monitoring tasks, put `[monitor]` alone on the first line of the pr
 
 Use `/crons list` to find the ID and next time (UTC). `/crons cron Europe/Lisbon 0 9 * * MON-FRI | Review the draft` creates a weekday reminder at 09:00 Lisbon time. An explicit bot `timezone` overrides the process zone for new recurring reminders without a supplied zone. Changing the default does not rewrite saved schedules. To cancel, use `/crons cancel 1` only if the listed ID is `1`.
 
+### Owner corrections
+
+In the authorized private Telegram chat, open a Smart Cron in `/crons` or use `/crons correction <id>` to see its current correction, including the source run ID and when that run was queued. To clear it, choose **Remove correction…** and confirm, or use `/crons remove-correction <id>`. You can also review and remove corrections in **fio setup → Smart Cron corrections**. Setup removes the correction as soon as you confirm; it does not write configuration or require a restart.
+
+Removal leaves the schedule and its run history intact. A correction saved before `/memory off` is paused, but can still be removed without turning memory back on. A correction for an older version of the task prompt is not shown as current.
+
 ## WhatsApp text commands
 
 Read the [owner restrictions and live compatibility warning](whatsapp-agent.md#chat-controls) first. The relay scopes schedules to the bot, agent key and private owner. Changing keys does not transfer jobs, even for the same chat ID. A Telegram schedule is not a WhatsApp schedule.

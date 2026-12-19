@@ -16,11 +16,17 @@ import { loadConfig, smartCronTimeoutFor } from "../src/config.js";
 import { listProfiles } from "../src/profiles.js";
 import { listenRestart } from "../src/restart.js";
 import { readSecret } from "../src/secrets.js";
-import { createSchedule } from "../src/schedule/schedules.js";
+import { AutomaticMemory } from "../src/memory/automatic.js";
+import {
+  claimAgentRun,
+  createSchedule,
+  finishAgentRun,
+  runScheduleNow,
+} from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
 
 const ROOT =
-  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\n4 - Smart Cron timeouts\ns - Save and restart";
+  "Fio setup\n1 - Harnesses\n2 - Bots\n3 - Search & extract\n4 - Smart Cron timeouts\n5 - Smart Cron corrections\ns - Save and restart";
 const SECTION = "b - Back without saving\ns - Save and back";
 
 async function isolated(prefix: string, fn: (dir: string) => Promise<void>) {
@@ -435,6 +441,92 @@ test("setup configures bot-wide Smart Cron timeout alone and combined with task 
       server.close();
     }
   }));
+test("setup shows the source and removes only the confirmed Smart Cron correction without a restart", async (t) =>
+  isolated("fio-sections-corrections-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const original = stringify({
+      bots: [
+        {
+          name: "Editor",
+          agent: { command: process.execPath },
+          channel: {
+            type: "telegram",
+            token_env: "TEST_TELEGRAM",
+            allowed_user_ids: [42],
+          },
+        },
+      ],
+    });
+    process.env.TEST_TELEGRAM = "123:fixture";
+    writeFileSync(file, original);
+    const store = new Store(join(dir, "data/fio.sqlite"));
+    const memory = new AutomaticMemory(
+      store,
+      "Editor",
+      () => 0,
+      "UTC",
+      assert.fail,
+    );
+    try {
+      const scope = { bot: "Editor", chat_id: "42", timezone: "UTC" };
+      const task = createSchedule(
+        store,
+        scope,
+        "Briefing",
+        { cron: "0 9 * * *" },
+        0,
+        {},
+      );
+      runScheduleNow(store, scope, task.id, 0);
+      const run = claimAgentRun(store, scope.bot, 0)!;
+      finishAgentRun(store, scope.bot, run, 0, { result: "Dry" });
+      store.run(
+        "UPDATE outbox SET state='sent',result='15' WHERE agent_run_id=?",
+        run.id,
+      );
+      const correction = "Correction: report rainfall first.";
+      assert.match(
+        memory.telegramCronFeedback(
+          {
+            text: correction,
+            chatId: scope.chat_id,
+            senderId: scope.chat_id,
+            channel: "telegram",
+            messageId: "16",
+            telegramReply: { messageId: "15", botId: "123", text: true },
+          },
+          "123",
+        )!,
+        /Saved feedback/,
+      );
+      const recall = () =>
+        memory.telegramCronRecall(scope.chat_id, task.text, task.id);
+      await drive(file, ["5", String(task.id), "n", "b", "s"]);
+      assert.match(
+        output.join("\n"),
+        new RegExp(
+          `Active correction · run #${run.id} · 1970-01-01T00:00:00.000Z`,
+        ),
+      );
+      assert.ok(output.join("\n").includes(correction));
+      assert.ok(recall().includes(correction));
+      await drive(file, ["5", "#" + task.id, "y", "s"]);
+      assert.match(output.join("\n"), /Correction removed\./);
+      assert.match(output.join("\n"), /No current Smart Cron corrections\./);
+      assert.match(
+        output.join("\n"),
+        /Nothing to save\. Fio was not restarted\./,
+      );
+      assert.ok(!recall().includes(correction));
+      assert.equal(readFileSync(file, "utf8"), original);
+      assert.ok(store.get("SELECT 1 FROM agent_runs WHERE id=?", run.id));
+    } finally {
+      memory.close();
+      store.close();
+    }
+  }));
+
 test("root and sections offer only the save contract, never q", async (t) =>
   isolated("fio-sections-", async (dir) => {
     const output = capture(t);

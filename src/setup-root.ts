@@ -18,6 +18,11 @@ import {
   type prepareSetupSwitch,
 } from "./harness-switch.js";
 import { rejectAliases } from "./manage.js";
+import {
+  describeCronCorrection,
+  listCronCorrections,
+  removeCronCorrection,
+} from "./memory/cron-corrections.js";
 import { harnessDraft, profileMenu, type HarnessDraft } from "./profiles.js";
 import { prepareUninstall, profileInUse } from "./harness-uninstall.js";
 import { ROOT_MENU, SECTION_END, sectionAction } from "./setup-menu.js";
@@ -27,6 +32,7 @@ import {
   resolveSecretValue,
   validateEditedBotChannel,
 } from "./setup-shared.js";
+import { transaction } from "./store.js";
 import { readWeb, saveWeb } from "./web/config.js";
 import { checkWebPath, webMenu, type WebSettings } from "./web/setup.js";
 import { editBot, GATEWAY_LABELS, type Input, type Status } from "./wizard.js";
@@ -65,6 +71,90 @@ export async function guidedSetup(
   let explicit = new Map<number, boolean>();
   let harnesses: HarnessDraft | undefined;
   let web: { initial: WebSettings; draft: WebSettings } | undefined;
+
+  async function cronCorrectionsSection() {
+    const database = join(before.dataDir, "fio.sqlite");
+    const scopes = before.bots.flatMap(({ name, channel }) =>
+      channel?.type === "telegram"
+        ? channel.allowedUserIds.map((id) => ({ name, chatId: String(id) }))
+        : [],
+    );
+    const rows = () => {
+      if (!existsSync(database) || !scopes.length) return [];
+      const db = new DatabaseSync(database, { readOnly: true });
+      try {
+        return scopes.flatMap(({ name, chatId }) =>
+          listCronCorrections(db, name, chatId).map((row) => ({
+            row,
+            name,
+            chatId,
+          })),
+        );
+      } finally {
+        db.close();
+      }
+    };
+    for (;;) {
+      console.log("\nSmart Cron corrections");
+      const corrections = rows();
+      if (!corrections.length) {
+        console.log("No current Smart Cron corrections.");
+        return;
+      }
+      for (const { row, name, chatId } of corrections) {
+        console.log(
+          `  #${row.schedule_id} · ${name} · Telegram ${chatId}\n` +
+            describeCronCorrection(row).replace(/[\p{Cc}]/gu, (char) =>
+              char === "\n" ? char : "",
+            ),
+        );
+      }
+      console.log("b - Back");
+      const choice = (
+        await io.ask("Schedule ID to remove its correction")
+      ).trim();
+      if (sectionAction(choice) === "back") return;
+      const selected = /^#?[1-9]\d*$/.test(choice)
+        ? corrections.find(
+            ({ row }) => row.schedule_id === Number(choice.replace(/^#/, "")),
+          )
+        : undefined;
+      if (!selected) {
+        if (choice) console.log("Invalid schedule ID.");
+        continue;
+      }
+      const { row, name, chatId } = selected;
+      const answer = await io.ask(
+        `Remove correction for Smart Cron #${row.schedule_id} now (no restart needed)? [y/N]`,
+      );
+      if (!/^y(?:es)?$/i.test(answer.trim())) continue;
+      const db = new DatabaseSync(database);
+      try {
+        db.exec("PRAGMA busy_timeout = 5000");
+        const removed = transaction(db, () => {
+          const [current] = listCronCorrections(
+            db,
+            name,
+            chatId,
+            row.schedule_id,
+          );
+          return (
+            current?.owner === row.owner &&
+            current.run_id === row.run_id &&
+            current.text === row.text &&
+            removeCronCorrection(db, current)
+          );
+        });
+        console.log(
+          removed
+            ? "Correction removed."
+            : "Correction changed. Review it before trying again.",
+        );
+      } finally {
+        db.close();
+      }
+    }
+  }
 
   async function cronSection() {
     const names = preview(doc).bots.map((bot) => bot.name);
@@ -600,6 +690,7 @@ export async function guidedSetup(
         );
         if (next) web.draft = next;
       } else if (choice === "4") await cronSection();
+      else if (choice === "5") await cronCorrectionsSection();
       else if (choice) console.log("Invalid choice.");
     } catch (error) {
       io.signal?.throwIfAborted();

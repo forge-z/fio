@@ -14,6 +14,11 @@ import {
   type BotConfig,
 } from "../config.js";
 import type { AutomaticMemory } from "../memory/automatic.js";
+import {
+  describeCronCorrection,
+  listCronCorrections,
+  removeCronCorrection,
+} from "../memory/cron-corrections.js";
 import { containsCredential } from "../memory/entries.js";
 import { ScheduledOutput } from "../schedule/agent-output.js";
 import {
@@ -31,7 +36,7 @@ import {
   type AgentRunOutcome,
   type Schedule,
 } from "../schedule/schedules.js";
-import type { Store } from "../store.js";
+import { transaction, type Store } from "../store.js";
 import {
   approvePermission,
   denyPermission,
@@ -223,6 +228,7 @@ export class ScheduleController {
     }
     let reply: string;
     try {
+      const correction = /^(correction|remove-correction)(?:\s|$)/i.exec(args);
       reply = this.host.isWhatsApp()
         ? whatsappCronCommand(
             this.host.store,
@@ -230,7 +236,12 @@ export class ScheduleController {
             args,
             now,
           )
-        : cronCommand(this.host.store.db, scope, args, now);
+        : correction
+          ? this.correctionCommand(message, scope, args, authorized)
+          : cronCommand(this.host.store.db, scope, args, now) +
+            (/^list$/i.test(args)
+              ? "\n/crons correction <id>\n/crons remove-correction <id>"
+              : "");
     } catch (error) {
       reply =
         error instanceof ScheduleError
@@ -248,6 +259,32 @@ export class ScheduleController {
     );
     if (this.host.isWhatsApp()) void this.flushSchedules();
     else void this.host.flush();
+  }
+
+  private correctionCommand(
+    message: InboundMessage,
+    scope: { bot: string; chat_id: string },
+    args: string,
+    authorized: () => boolean,
+  ) {
+    if (!authorized() || message.forwarded || message.unsupported)
+      throw new ScheduleError(
+        "Corrections are available only in an authorized private Telegram chat.",
+      );
+    const match = /^(correction|remove-correction)\s+#?(\d+)$/i.exec(args);
+    const id = Number(match?.[2]);
+    if (!match || !Number.isSafeInteger(id) || id < 1)
+      return "Use /crons correction <id> or /crons remove-correction <id>.";
+    const db = this.host.store.db;
+    return transaction(db, () => {
+      const [row] = listCronCorrections(db, scope.bot, scope.chat_id, id);
+      if (!row)
+        return `No current correction for Smart Cron #${id} in this chat.`;
+      if (match[1].toLowerCase() === "correction")
+        return `Smart Cron #${id}\n${describeCronCorrection(row)}`;
+      removeCronCorrection(db, row);
+      return `Removed correction from Smart Cron #${id}.`;
+    });
   }
 
   // Manual and timed occurrences share one durable queue. A slow agent must

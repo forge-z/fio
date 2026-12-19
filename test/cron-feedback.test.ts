@@ -103,6 +103,10 @@ test("a private reply changes only the next matching task prompt after restart",
       const task = create();
       await run(task.id);
       const result = sent[0];
+      const source = app.store.get<{ id: number }>(
+        "SELECT id FROM agent_runs WHERE schedule_id=?",
+        task.id,
+      )!.id;
       assert.equal(result.text, "Briefing: Sunny");
       const correction = "Next time, put rainfall first.";
       await send(correction, result);
@@ -142,6 +146,22 @@ test("a private reply changes only the next matching task prompt after restart",
       );
       assert.equal(app.store.all("SELECT * FROM memory_facts").length, 0);
       assert.equal(prompts(dir).length, 6);
+
+      await send(replacement, result);
+      await send(`/crons correction #${task.id}`);
+      assert.match(
+        sent.at(-1)!.text,
+        new RegExp(`Active correction · run #${source} ·`),
+      );
+      assert.ok(sent.at(-1)!.text.includes(replacement));
+      await send(`/crons remove-correction ${other.id}`);
+      assert.match(sent.at(-1)!.text, /No current correction/);
+      await send(`/crons remove-correction ${task.id}`);
+      assert.match(sent.at(-1)!.text, /Removed correction/);
+      await send(`/crons correction ${task.id}`);
+      assert.match(sent.at(-1)!.text, /No current correction/);
+      assert.ok(!(await run(task.id)).includes(replacement));
+      assert.ok(app.store.get("SELECT 1 FROM agent_runs WHERE id=?", source));
     } finally {
       await close();
     }

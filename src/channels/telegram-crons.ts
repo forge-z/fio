@@ -2,6 +2,11 @@
 // list, target snapshots, confirmation screens and owned reply receipts.
 // Copyright (c) 2026 ForgeZ, MIT. See ../../LICENSE.
 import { randomBytes } from "node:crypto";
+import {
+  describeCronCorrection,
+  listCronCorrections,
+  removeCronCorrection,
+} from "../memory/cron-corrections.js";
 import { transaction, type Store } from "../store.js";
 import {
   createSchedule,
@@ -37,6 +42,7 @@ type Action =
   | { action: "time"; timing: Timing }
   | { action: "create"; timing: Timing; text: string }
   | { action: "setting" | "reset"; field: keyof Choices }
+  | { action: "removeCorrection"; hash: string }
   | {
       action: "save";
       change: { text: string } | { timing: Timing } | { agent: Choices };
@@ -47,6 +53,7 @@ type Action =
         | "toggle"
         | "editText"
         | "history"
+        | "confirmRemoveCorrection"
         | "recent"
         | "preview"
         | "confirmPreview"
@@ -121,6 +128,7 @@ function historyLine(
   const line = [
     date,
     "#" + item.schedule_id,
+    "run #" + item.run_id,
     item.trigger === "manual" ? "Manual" : "Scheduled",
     state,
     item.delivery && "Telegram: " + (statuses[item.delivery] ?? "Unknown"),
@@ -429,6 +437,36 @@ function render(
               (agent ? "No runs yet." : "No deliveries yet."))
           );
         }
+        case "confirmRemoveCorrection": {
+          const [correction] = listCronCorrections(
+            store.db,
+            scope.bot,
+            scope.chat_id,
+            id,
+          );
+          if (!correction) throw new ScheduleError(expired);
+          rows.push([
+            add("Confirm removal", {
+              action: "removeCorrection",
+              hash: digest(JSON.stringify(correction)),
+            }),
+            back(detail),
+          ]);
+          return `Remove the correction for Smart Cron #${id}?\n\n${describeCronCorrection(correction)}`;
+        }
+        case "removeCorrection": {
+          const [correction] = listCronCorrections(
+            store.db,
+            scope.bot,
+            scope.chat_id,
+            id,
+          );
+          if (!correction || digest(JSON.stringify(correction)) !== action.hash)
+            throw new ScheduleError(expired);
+          removeCronCorrection(store.db, correction);
+          notice = "Correction removed.";
+          break;
+        }
         case "preview":
           if (!agent) {
             rows.push([back(detail)]);
@@ -473,6 +511,9 @@ function render(
 
   if (row) {
     const isAgent = row.kind === "agent";
+    const [correction] = isAgent
+      ? listCronCorrections(store.db, scope.bot, scope.chat_id, row.id)
+      : [];
     menu.target = capture(row);
     rows.push(
       [
@@ -496,6 +537,9 @@ function render(
             ],
           ]
         : [[add("Convert to agent task", { action: "convert" })]]),
+      ...(correction
+        ? [[add("Remove correction…", { action: "confirmRemoveCorrection" })]]
+        : []),
       [back(list)],
     );
     const repeat = row.cron
@@ -509,6 +553,10 @@ function render(
       when,
       isAgent &&
         `Model: ${row.model ?? "bot default"} · Effort: ${row.effort ?? "bot default"}`,
+      isAgent &&
+        (correction
+          ? describeCronCorrection(correction)
+          : "No current correction."),
       "\n" + row.text,
     ]
       .filter(Boolean)
