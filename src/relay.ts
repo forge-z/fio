@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited, type PromptResult } from "./agents/acp.js";
+import { isEmptyResponseError } from "./agents/errors.js";
 import { startMcpOauthRefresh } from "./agents/mcp.js";
 import { SessionSetupError } from "./agents/options.js";
 import type {
@@ -1916,76 +1917,92 @@ export class Relay {
           senders: chat.batchSenders,
         });
       cronContext?.markSeen();
-      result = await agent.prompt(sessionId, prompt, (update) => {
-        if (
-          this.stopped ||
-          active.stopped ||
-          active.finished ||
-          chat.turn !== active ||
-          chat.agent !== agent
-        )
-          return;
-        if (
-          interactive &&
-          update.sessionUpdate === "agent_message_chunk" &&
-          update.content.type === "text"
-        ) {
-          const audience = update.content.annotations?.audience;
-          if (!audience || audience.includes("user"))
-            pending += update.content.text;
-          else filtered = true;
-        }
-        if (update.sessionUpdate === "tool_call")
-          active.tools = (active.tools ?? 0) + 1;
-        if (
-          update.sessionUpdate === "tool_call_update" &&
-          update.status === "failed"
-        )
-          active.failedTools = (active.failedTools ?? 0) + 1;
-        if (update.sessionUpdate === "tool_call") {
-          const title = stripReactionDirectives(update.title ?? "").trim();
-          const reactionTool =
-            /^(?:mcp__fio[-_]reactions__|fio[-_]reactions[/: ]+)?react(?:\s*\(.*\))?$/i.test(
-              title,
-            );
-          if (reactions && reactionTool && !reactionAttempted)
-            awaitingReaction = true;
-          pending = stripDirectives(pending);
-          if (pending) {
-            if (
-              deferred.length ||
-              (reactions &&
-                (awaitingReaction ||
-                  (!reactionAttempted && isShortAcknowledgement(pending))))
-            )
-              deferred.push({ text: pending, format: "markdown" });
-            else deliverProgress(pending, "markdown");
-          }
-          pending = "";
-          if (this.bot.progressMessages && title && !reactionTool) {
-            if (deferred.length || awaitingReaction)
-              deferred.push({ text: `… ${title}` });
-            else this.progress(chat, `… ${title}`);
-          }
-        }
-        if (
-          update.sessionUpdate === "compaction_update" &&
-          this.channel.showCompaction
-        ) {
-          if (update.status === "in_progress" && !active.notice) {
-            const controller = new AbortController();
-            active.notice = { id: update.compactionId, controller };
-            void this.channel
-              .showCompaction(chat.chatId, controller.signal, chat.threadId)
-              .catch(() => undefined);
-          } else if (
-            update.status !== "in_progress" &&
-            active.notice?.id === update.compactionId
+      try {
+        result = await agent.prompt(sessionId, prompt, (update) => {
+          if (
+            this.stopped ||
+            active.stopped ||
+            active.finished ||
+            chat.turn !== active ||
+            chat.agent !== agent
           )
-            active.notice.controller.abort();
-        }
-        if (this.channel.id !== "telegram") this.typing(chat);
-      });
+            return;
+          if (
+            interactive &&
+            update.sessionUpdate === "agent_message_chunk" &&
+            update.content.type === "text"
+          ) {
+            const audience = update.content.annotations?.audience;
+            if (!audience || audience.includes("user"))
+              pending += update.content.text;
+            else filtered = true;
+          }
+          if (update.sessionUpdate === "tool_call")
+            active.tools = (active.tools ?? 0) + 1;
+          if (
+            update.sessionUpdate === "tool_call_update" &&
+            update.status === "failed"
+          )
+            active.failedTools = (active.failedTools ?? 0) + 1;
+          if (update.sessionUpdate === "tool_call") {
+            const title = stripReactionDirectives(update.title ?? "").trim();
+            const reactionTool =
+              /^(?:mcp__fio[-_]reactions__|fio[-_]reactions[/: ]+)?react(?:\s*\(.*\))?$/i.test(
+                title,
+              );
+            if (reactions && reactionTool && !reactionAttempted)
+              awaitingReaction = true;
+            pending = stripDirectives(pending);
+            if (pending) {
+              if (
+                deferred.length ||
+                (reactions &&
+                  (awaitingReaction ||
+                    (!reactionAttempted && isShortAcknowledgement(pending))))
+              )
+                deferred.push({ text: pending, format: "markdown" });
+              else deliverProgress(pending, "markdown");
+            }
+            pending = "";
+            if (this.bot.progressMessages && title && !reactionTool) {
+              if (deferred.length || awaitingReaction)
+                deferred.push({ text: `… ${title}` });
+              else this.progress(chat, `… ${title}`);
+            }
+          }
+          if (
+            update.sessionUpdate === "compaction_update" &&
+            this.channel.showCompaction
+          ) {
+            if (update.status === "in_progress" && !active.notice) {
+              const controller = new AbortController();
+              active.notice = { id: update.compactionId, controller };
+              void this.channel
+                .showCompaction(chat.chatId, controller.signal, chat.threadId)
+                .catch(() => undefined);
+            } else if (
+              update.status !== "in_progress" &&
+              active.notice?.id === update.compactionId
+            )
+              active.notice.controller.abort();
+          }
+          if (this.channel.id !== "telegram") this.typing(chat);
+        });
+      } catch (error) {
+        if (
+          !isEmptyResponseError(error) ||
+          !reactionAttempted ||
+          chat.cancelled ||
+          active.stopped
+        )
+          throw error;
+        filtered = true;
+        result = {
+          stopReason: "end_turn",
+          text: "",
+          agentInfo: agent.info,
+        };
+      }
       this.store.countTurn(row.id, this.now(), result.context);
     } catch (error) {
       if (chat.cancelled && !chat.turn) return completeWithoutReply();

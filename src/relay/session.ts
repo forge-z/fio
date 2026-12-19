@@ -37,7 +37,7 @@ import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
 import { startTeam, TeamTool, type TeamTaskRequest } from "../team.js";
 import { denyPermission } from "./approvals.js";
-import { REACTION_INSTRUCTION, stripReactionDirectives } from "./reaction.js";
+import { reactionInstruction, stripReactionDirectives } from "./reaction.js";
 import {
   HANDOFF_CAP,
   HANDOFF_INTRO,
@@ -265,6 +265,7 @@ export class SessionController {
         try {
           const reactions = await startReactions(
             this.serverScript("reactions"),
+            { requireNonEmptyReply: isDevinAcp(this.host.bot.agent) },
           );
           if (this.host.isStopped() || signal?.aborted || !agent.alive)
             reactions.close();
@@ -812,7 +813,9 @@ export class SessionController {
     });
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
     const identity = `Your bot name is ${JSON.stringify(this.host.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
-    const reaction = canReact ? "\n" + REACTION_INSTRUCTION : "";
+    const reaction = canReact
+      ? "\n" + reactionInstruction(isDevinAcp(this.host.bot.agent))
+      : "";
     const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${this.skillBlock(batch[0])}${reaction}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }

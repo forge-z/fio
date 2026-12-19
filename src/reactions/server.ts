@@ -25,7 +25,17 @@ const definition = {
   },
 };
 
-export async function startReactions(script: string[]) {
+export async function startReactions(
+  script: string[],
+  options?: { requireNonEmptyReply?: boolean },
+) {
+  const tool = options?.requireNonEmptyReply
+    ? {
+        ...definition,
+        description:
+          'Send one native emoji reaction to the current inbound message. For a short acknowledgement (e.g. "ok", "sim", "entendi"), react and reply with only "ok" (fio suppresses it after sending the reaction). If a text reply is needed as well, call react before writing it.',
+      }
+    : definition;
   const key = randomBytes(32);
   let send: ((emoji: string) => Promise<boolean>) | undefined;
   const sockets = new Set<Socket>();
@@ -47,7 +57,7 @@ export async function startReactions(script: string[]) {
         { capabilities: { tools: {} } },
       );
       server.setRequestHandler(ListToolsRequestSchema, async () => ({
-        tools: [definition],
+        tools: [tool],
       }));
       server.setRequestHandler(
         CallToolRequestSchema,

@@ -12,11 +12,25 @@ export class AgentTimeout extends Error {}
 
 export class AgentPromptError extends Error {
   readonly reason: string;
+  readonly emptyResponse: boolean;
 
   constructor(cause: unknown) {
     super("Agent prompt failed. Details withheld to protect MCP credentials.");
     this.reason = acpFailureReason(cause);
+    this.emptyResponse = isEmptyResponseError(cause);
   }
+}
+
+export function isEmptyResponseError(error: unknown): boolean {
+  if (error instanceof AgentPromptError) return error.emptyResponse;
+  if (!(error instanceof RequestError)) return false;
+  if (error.data && typeof error.data === "object") {
+    const kind = (error.data as Record<string, unknown>)[
+      "cognition.ai/errorKind"
+    ];
+    if (kind === "empty_response") return true;
+  }
+  return /\bempty[_\s]?response\b/i.test(error.message);
 }
 
 /** Never include agent messages, error data or request arguments. */
@@ -24,6 +38,7 @@ export function acpFailureReason(error: unknown) {
   if (error instanceof AgentPromptError) return error.reason;
   if (error instanceof AgentExited) return "agent exited or disconnected";
   if (error instanceof AgentTimeout) return "request timed out";
+  if (isEmptyResponseError(error)) return "agent returned an empty response";
   if (error instanceof RequestError) {
     switch (error.code) {
       case -32000:

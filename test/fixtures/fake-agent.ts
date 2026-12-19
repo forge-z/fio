@@ -380,7 +380,8 @@ const app = acp
               compact?: string;
               waitFor?: string;
               stop?: acp.StopReason;
-              fail?: boolean;
+              fail?:
+                boolean | { code: number; message: string; data?: unknown };
               react?: Record<string, unknown>;
               reactInBackground?: boolean;
             }
@@ -388,7 +389,13 @@ const app = acp
           if (typeof step === "string") await say(step);
           else if (step.stop) return { stopReason: step.stop };
           else if (step.fail)
-            throw new acp.RequestError(-32602, "synthetic-secret");
+            throw step.fail === true
+              ? new acp.RequestError(-32602, "synthetic-secret")
+              : new acp.RequestError(
+                  step.fail.code,
+                  step.fail.message,
+                  step.fail.data,
+                );
           else if (step.waitFor) {
             writeFileSync(step.waitFor + ".blocked", "");
             while (!existsSync(step.waitFor) && !cancel.signal.aborted)
@@ -426,6 +433,7 @@ const app = acp
               );
               const [tool] = (await mcp.listTools()).tools;
               if (tool?.name !== "react") throw new Error("Missing react tool");
+              record("reaction/tool", { description: tool.description });
               const call = mcp.callTool({
                 name: tool.name,
                 arguments: step.react,

@@ -3,6 +3,15 @@ import { isEmoji } from "../channels/reactions.js";
 export const REACTION_INSTRUCTION =
   'Use the react tool from fio-reactions to send one native emoji reaction to the latest user message. For a short acknowledgement such as "ok", "sim", or "entendi", react and end the turn without writing any text. If you need to both react and reply, call react before writing any reply text.';
 
+export const NON_EMPTY_REACTION_INSTRUCTION =
+  'Use the react tool from fio-reactions to send one native emoji reaction to the latest user message. For a short acknowledgement such as "ok", "sim", or "entendi", call react and reply with only "ok" (fio suppresses it after sending the reaction). If you need to both react and reply, call react before writing any reply text.';
+
+export function reactionInstruction(requireNonEmptyReply = false) {
+  return requireNonEmptyReply
+    ? NON_EMPTY_REACTION_INSTRUCTION
+    : REACTION_INSTRUCTION;
+}
+
 export function isShortAcknowledgement(text: string) {
   const reply = text.trim();
   return (
