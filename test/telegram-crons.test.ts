@@ -6,13 +6,76 @@ import { join } from "node:path";
 import { TelegramChannel } from "../src/channels/telegram.js";
 import type { InlineKeyboard } from "../src/channels/channel.js";
 import { Relay } from "../src/relay.js";
-import { createSchedule, updateSchedule } from "../src/schedule/schedules.js";
+import {
+  claimAgentRun,
+  createSchedule,
+  finishAgentRun,
+  runScheduleNow,
+  updateSchedule,
+} from "../src/schedule/schedules.js";
 import { Store } from "../src/store.js";
 import { fakeBot, harness, readAgentLog, T0, withDir } from "./helpers.js";
 
 const owner = { id: 42, is_bot: false, first_name: "Ana" };
 const bot = { id: 123, is_bot: true, first_name: "Fio" };
 const chat = { id: 42, type: "private" };
+
+scenario(
+  "Smart Cron details show the source run and require a fresh removal confirmation",
+  async (f) => {
+    const scope = { bot: "test", chat_id: "42", timezone: "UTC" };
+    const task = createSchedule(
+      f.store,
+      scope,
+      "Briefing",
+      { cron: "0 9 * * *" },
+      T0,
+      {},
+    );
+    runScheduleNow(f.store, scope, task.id, T0);
+    const run = claimAgentRun(f.store, scope.bot, T0)!;
+    finishAgentRun(f.store, scope.bot, run, T0, { result: "Dry" });
+    f.store.run(
+      "UPDATE outbox SET state='sent',result='1234' WHERE agent_run_id=?",
+      run.id,
+    );
+    const correction = (text: string) =>
+      f.message(text, {
+        reply_to_message: { message_id: 1234, from: bot, chat, text: "Dry" },
+      });
+    const open = async () => {
+      await f.poll(f.message("/crons"));
+      await f.poll(f.callback(f.token(/Briefing/)));
+    };
+    await f.poll(correction("Correction: report rainfall first."));
+    await f.poll(
+      f.message(`/crons remove-correction ${task.id}`, {
+        chat: { id: 100, type: "private" },
+        from: { id: 100, is_bot: false },
+      }),
+    );
+    assert.match(f.texts.at(-1)!, /No current correction/);
+    await open();
+    assert.match(
+      f.view().text,
+      new RegExp(`Active correction · run #${run.id} ·`),
+    );
+    assert.match(f.view().text, /report rainfall first/);
+    await f.poll(f.callback(f.token(/Remove correction/)));
+    const stale = f.token(/Confirm removal/);
+    await f.poll(correction("Correction: show visibility first."));
+    await f.poll(f.callback(stale));
+    assert.match(f.texts.at(-1)!, /Menu expired or changed/);
+    await open();
+    assert.match(f.view().text, /show visibility first/);
+    await f.poll(f.callback(f.token(/Remove correction/)));
+    await f.poll(f.callback(f.token(/Confirm removal/)));
+    assert.match(f.view().text, /Correction removed\./);
+    assert.match(f.view().text, /No current correction\./);
+    assert.ok(f.store.get("SELECT 1 FROM agent_runs WHERE id=?", run.id));
+  },
+);
+
 type View = {
   text: string;
   message_id: number;
@@ -602,6 +665,7 @@ scenario(
         "Daily at 08:00 · America/Sao_Paulo",
         "Next: 2026-12-13 08:00 · America/Sao_Paulo",
         "Model: bot default · Effort: bot default",
+        "No current correction.",
         "",
         "Atena - cotações de metais raros. Crie um relatório confidencial…",
       ].join("\n"),
