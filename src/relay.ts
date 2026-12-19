@@ -61,6 +61,7 @@ import {
 import { SwitchBusy, type HarnessSwitchRequest } from "./restart.js";
 import { digest } from "./schedule/schedules.js";
 import { readSkill, skillIndex } from "./skills.js";
+import { scopedSkills, SkillPromotion } from "./skills/promotion.js";
 import { transaction, type Store } from "./store.js";
 import {
   cancelTeamTaskTree,
@@ -95,6 +96,7 @@ export class Relay {
   private readonly harnessControl: HarnessController;
   private readonly schedules: ScheduleController;
   private readonly sessions: SessionController;
+  private readonly skillPromotion = new SkillPromotion();
   private temporary?: TemporaryContext;
   private flushing?: Promise<void>;
   private flushAgain = false;
@@ -156,6 +158,7 @@ export class Relay {
       isTelegram: () => this.isTelegram,
       isWhatsApp: () => this.isWhatsApp,
       allowedSchedule: (id) => this.allowedSchedule(id),
+      skillsFor: (chat) => this.skillsFor(chat),
       harnessAuthDir: () => this.harnessAuthDir(),
       say: (chat, text) => this.say(chat, text),
       trimChats: (keep) => this.trimChats(keep),
@@ -464,6 +467,27 @@ export class Relay {
     this.bot.channel?.type === "telegram" &&
     /^[1-9]\d*$/.test(id) &&
     this.bot.channel.allowedUserIds.some((user) => String(user) === id);
+
+  private skillOwner(chat: Pick<ChatState, "channel" | "threadId" | "chatId">) {
+    if (chat.threadId !== undefined) return false;
+    if (chat.channel === "console")
+      return this.channel.id === "console" && chat.chatId === "console";
+    if (chat.channel === "whatsapp")
+      return this.allowedWhatsAppOwner(chat.chatId);
+    return (
+      this.allowedTelegramUser(chat.chatId) &&
+      this.bot.channel?.type === "telegram" &&
+      this.bot.channel.allowedUserIds.length === 1
+    );
+  }
+
+  private skillsFor(chat?: Pick<ChatState, "channel" | "threadId" | "chatId">) {
+    return scopedSkills(
+      this.bot.skills,
+      this.bot.name,
+      chat && this.skillOwner(chat) ? chat : undefined,
+    );
+  }
 
   private get zone() {
     return (
@@ -853,6 +877,7 @@ export class Relay {
       authorized() &&
       (this.temporary || temporaryRequest.test(message.text.normalize("NFC")))
     ) {
+      this.skillPromotion.clear();
       // Privacy is checked before command dispatch (including /remember).
       // Keep only explicit controls available during temporary conversations.
       if (parsed?.name === "skill" && !message.unsupported) {
@@ -1121,7 +1146,33 @@ export class Relay {
       case "skill": {
         if (message.unsupported) return false;
         if (!admit()) return true;
-        const config = this.bot.skills;
+        const config = this.skillsFor(chat);
+        const promotion = /^promote\s+([\s\S]+)$/i.exec(args.trim());
+        if (promotion) {
+          if (message.senderId !== message.chatId || !this.skillOwner(chat))
+            replyToSender(
+              "Procedure promotion is available only in the bot owner's private chat.",
+            );
+          else if (
+            !message.hasBlockquote &&
+            !message.reaction &&
+            !message.mediaGroupId &&
+            !message.attachments?.length &&
+            !message.image &&
+            !message.audio
+          )
+            replyToSender(
+              config
+                ? this.skillPromotion.command(
+                    config,
+                    promotion[1] ?? "",
+                    now,
+                    (source) => this.automatic.activeProcedure(message, source),
+                  )
+                : "Procedure promotion is disabled for this bot. Enable Skills and procedure promotion in fio setup.",
+            );
+          return true;
+        }
         if (!config?.enabled)
           replyToSender("Skills are disabled for this bot.");
         else if (!hasArgs) {

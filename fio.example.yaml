@@ -56,6 +56,7 @@ bots:
     # Each entry is a directory name under <data_dir>/skills with a SKILL.md.
     # skills:
     #   enabled: true
+    #   procedure_promotion: false # owner-confirmed; requires enabled: true
     #   catalog: [release-notes]
     # Extra stdio or native HTTP MCP servers for session/new and session/load.
     # fio setup mcp --bot claude --add docs --url https://tools.example/mcp --bearer-env DOCS_TOKEN

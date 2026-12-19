@@ -66,10 +66,17 @@ if (
   const [root, ...catalog] = process.argv.slice(2);
   if (!root) {
     process.stderr.write(
-      "Usage: mcp-server <skills-directory> <skill-name>...\n",
+      "Usage: mcp-server <skills-directory> [--promoted-bot <bot> [--promoted-owner <owner>]] <skill-name>...\n",
     );
     process.exit(2);
   }
-  const server = createSkillsServer({ root, catalog, enabled: true });
+  let promoted: SkillsConfig["promoted"];
+  if (catalog[0] === "--promoted-bot") {
+    const [, bot] = catalog.splice(0, 2);
+    const [, owner] =
+      catalog.at(0) === "--promoted-owner" ? catalog.splice(0, 2) : [];
+    if (bot) promoted = { bot, owner };
+  }
+  const server = createSkillsServer({ root, catalog, enabled: true, promoted });
   await server.connect(new StdioServerTransport());
 }

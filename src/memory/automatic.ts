@@ -297,6 +297,11 @@ export class AutomaticMemory {
     return { bot: this.bot, channel, chatId, senderId };
   }
 
+  activeProcedure(input: InboundMessage, source: number) {
+    if (direct(input) && input.threadId === undefined)
+      return this.curator.activeProcedure(this.scope(input), source);
+  }
+
   temporaryOwner(chatId: string) {
     try {
       const { id, revision, enabled } = this.curator.owner({

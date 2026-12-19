@@ -239,6 +239,28 @@ export class Curator {
       );
   }
 
+  activeProcedure(scope: MemoryScope, source: number) {
+    const row = this.store.get<{
+      revision: number;
+      text: string;
+      meta: string | null;
+    }>(
+      `SELECT o.revision,f.text,f.meta FROM memory_owners o
+       JOIN memory_facts f ON f.owner=o.id
+       WHERE o.bot=? AND o.channel=? AND o.chat_id=? AND o.sender_id=? AND o.enabled=1
+         AND f.source=? AND f.kind='procedure' AND f.active=1`,
+      this.bot,
+      scope.channel,
+      scope.chatId,
+      scope.senderId,
+      source,
+    );
+    if (!row || !eligibleEvidence(row.text)) return;
+    const spans = storedProcedure(row.text, row.meta);
+    if (spans)
+      return { revision: row.revision, ...procedureBody(row.text, spans) };
+  }
+
   private reconcileWork(
     owner: number,
     source: number,

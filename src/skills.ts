@@ -5,6 +5,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   readSync,
   realpathSync,
   statSync,
@@ -16,6 +17,8 @@ export interface SkillsConfig {
   enabled: boolean;
   root: string;
   catalog: string[];
+  procedurePromotion?: boolean;
+  promoted?: { bot: string; owner?: string };
 }
 
 export const MAX_SKILLS = 32;
@@ -30,6 +33,30 @@ export function validSkillName(name: string) {
 
 export function skillsRoot(dataDir: string) {
   return join(dataDir, "skills");
+}
+
+export function promotedRoots(config: SkillsConfig) {
+  const scope = config.promoted;
+  if (!scope || !/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(scope.bot)) return [];
+  const base = [".promoted", scope.bot];
+  return [
+    [...base, "shared"],
+    ...(scope.owner && /^[a-f0-9]{64}$/.test(scope.owner)
+      ? [[...base, "private", scope.owner]]
+      : []),
+  ];
+}
+
+export function localSkillDirectory(root: string, parts: string[]) {
+  if (!lstatSync(root).isDirectory())
+    invalid("Use a local skills directory, not a link.");
+  let dir = realpathSync(root);
+  for (const part of parts) {
+    dir = join(dir, part);
+    if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir)
+      invalid("Use a local skills directory, not a link.");
+  }
+  return dir;
 }
 
 class SkillError extends Error {}
@@ -231,12 +258,41 @@ export function inspectSkill(
   }
 }
 
+export function catalogLocations(config: SkillsConfig) {
+  const locations = new Map<string, string>();
+  const reserved = new Set(config.catalog);
+  for (const name of reserved)
+    if (config.catalog.indexOf(name) === config.catalog.lastIndexOf(name))
+      locations.set(name, config.root);
+  for (const parts of promotedRoots(config)) {
+    let root: string;
+    let names: string[];
+    try {
+      root = localSkillDirectory(config.root, parts);
+      names = readdirSync(root, { withFileTypes: true })
+        .filter(
+          (entry) =>
+            entry.isDirectory() && /^procedure-[1-9]\d*$/.test(entry.name),
+        )
+        .map((entry) => entry.name)
+        .sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (reserved.size >= MAX_SKILLS) break;
+      if (reserved.has(name)) continue;
+      reserved.add(name);
+      locations.set(name, root);
+    }
+  }
+  return locations;
+}
+
 export function skillIndex(config?: SkillsConfig) {
   if (!config?.enabled) return [];
-  return config.catalog.flatMap((name) => {
-    if (config.catalog.indexOf(name) !== config.catalog.lastIndexOf(name))
-      return [];
-    const { entry } = inspectSkill(config.root, name);
+  return [...catalogLocations(config)].flatMap(([name, root]) => {
+    const { entry } = inspectSkill(root, name);
     return entry ? [entry] : [];
   });
 }
@@ -244,12 +300,13 @@ export function skillIndex(config?: SkillsConfig) {
 export function readSkill(config: SkillsConfig | undefined, name: string) {
   if (!config?.enabled) invalid("Skills are disabled for this bot.");
   if (!validSkillName(name)) invalid("Usage: /skill <name>");
-  if (config.catalog.filter((item) => item === name).length !== 1)
+  const root = catalogLocations(config).get(name);
+  if (!root)
     invalid(
       "Skill not available in this bot's catalog. Use /skill to list skills.",
     );
   try {
-    const { body } = openSkill(config.root, name, true);
+    const { body } = openSkill(root, name, true);
     return body;
   } catch (error) {
     return invalid(problem(error));

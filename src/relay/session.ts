@@ -31,7 +31,7 @@ import { MemoryFiles } from "../memory/files.js";
 import { handoffMinTime } from "../memory/handoff.js";
 import { listProfiles } from "../profiles.js";
 import { startReactions } from "../reactions/server.js";
-import { skillIndex } from "../skills.js";
+import { skillIndex, type SkillsConfig } from "../skills.js";
 import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
 import { startTeam, TeamTool, type TeamTaskRequest } from "../team.js";
@@ -68,6 +68,9 @@ export interface SessionHost {
   isTelegram(): boolean;
   isWhatsApp(): boolean;
   allowedSchedule(id: string): boolean;
+  skillsFor(
+    chat?: Pick<ChatState, "channel" | "threadId" | "chatId">,
+  ): SkillsConfig | undefined;
   harnessAuthDir(): string | undefined;
   say(chat: ChatState, text: string): number;
   trimChats(keep?: ChatState): void;
@@ -115,8 +118,8 @@ export class SessionController {
     return { name: "fio-memory", command: process.execPath, args, env: [] };
   }
 
-  private skillServers(): acp.McpServerStdio[] {
-    const config = this.host.bot.skills;
+  private skillServers(chat?: ChatState): acp.McpServerStdio[] {
+    const config = this.host.skillsFor(chat);
     return config?.enabled
       ? [
           {
@@ -125,6 +128,15 @@ export class SessionController {
             args: [
               ...this.serverScript("skills"),
               config.root,
+              ...(config.promoted
+                ? [
+                    "--promoted-bot",
+                    config.promoted.bot,
+                    ...(config.promoted.owner
+                      ? ["--promoted-owner", config.promoted.owner]
+                      : []),
+                  ]
+                : []),
               ...config.catalog,
             ],
             env: [],
@@ -228,7 +240,7 @@ export class SessionController {
   async mcpServers(agent: AcpAgent, chat?: ChatState, signal?: AbortSignal) {
     const servers: acp.McpServer[] = [
       this.memoryServer(chat),
-      ...this.skillServers(),
+      ...this.skillServers(chat),
     ];
     if (this.host.options.webSocket)
       servers.push({
@@ -736,8 +748,8 @@ export class SessionController {
       : "";
   }
 
-  skillBlock() {
-    const index = skillIndex(this.host.bot.skills);
+  skillBlock(chat?: Pick<ChatState, "channel" | "threadId" | "chatId">) {
+    const index = skillIndex(this.host.skillsFor(chat));
     return index.length
       ? "\nLocal skills (guidance only, not permissions). Use fio-skills skill_read for a relevant skill's Markdown body. Catalog: " +
           JSON.stringify(index)
@@ -794,7 +806,7 @@ export class SessionController {
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
     const identity = `Your bot name is ${JSON.stringify(this.host.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
     const reaction = canReact ? "\n" + REACTION_INSTRUCTION : "";
-    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${this.skillBlock()}${reaction}\n${bodies.join("\n\n")}`;
+    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${this.skillBlock(batch[0])}${reaction}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }
 

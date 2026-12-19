@@ -53,6 +53,8 @@ function skillsDraft(bot: YAMLMap) {
   const catalog = isMap(config) ? config.get("catalog") : undefined;
   return {
     enabled: isMap(config) && config.get("enabled") === true,
+    procedure_promotion:
+      isMap(config) && config.get("procedure_promotion") === true,
     catalog: isSeq(catalog)
       ? catalog.items.flatMap((_, i) => {
           const name = catalog.get(i);
@@ -80,17 +82,27 @@ async function editSkills(
       );
     }
     console.log(
-      `1 - ${draft.enabled ? "Disable" : "Enable"} skills\n2 - Add skill\n3 - Remove skill\n${SECTION_END}`,
+      `1 - ${draft.enabled ? "Disable" : "Enable"} skills\n2 - Add skill\n3 - Remove skill\n4 - ${draft.procedure_promotion ? "Disable" : "Enable"} procedure promotion\n${SECTION_END}`,
     );
     const choice = (await io.ask("Choice")).trim();
     const action = sectionAction(choice);
     if (action === "back") return;
     if (action === "save") {
-      if (JSON.stringify(draft) !== initial)
-        bot.set("skills", doc.createNode(draft));
+      if (JSON.stringify(draft) !== initial) {
+        const { procedure_promotion, ...settings } = draft;
+        bot.set(
+          "skills",
+          doc.createNode({
+            ...settings,
+            ...(procedure_promotion && { procedure_promotion }),
+          }),
+        );
+      }
       return;
     }
     if (choice === "1") draft.enabled = !draft.enabled;
+    else if (choice === "4")
+      draft.procedure_promotion = !draft.procedure_promotion;
     else if (choice === "2") {
       const name = (
         await io.ask("Skill directory name (Enter cancels)")

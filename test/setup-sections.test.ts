@@ -174,6 +174,41 @@ test("Skills edits each bot's local catalog and stages changes until root save",
     }
   }));
 
+test("Skills setup opts one bot into procedure promotion and can turn it off", async (t) =>
+  isolated("fio-sections-promotion-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      stringify({
+        bots: ["writer", "reviewer"].map((name) => ({
+          name,
+          teams: ["ops"],
+          agent: { command: process.execPath },
+        })),
+      }),
+    );
+    const skills = ["2", "2", "1", "k"];
+    const apply = ["s", "s", "s", "s"];
+    const server = await restarts(file);
+    try {
+      await drive(file, [...skills, "1", "4", ...apply]);
+      const [writer, reviewer] = loadConfig(file, {}).bots;
+      assert.equal(writer.skills?.enabled, true);
+      assert.equal(writer.skills?.procedurePromotion, true);
+      assert.equal(reviewer.skills?.procedurePromotion, undefined);
+      assert.match(output.join("\n"), /Disable procedure promotion/);
+      await drive(file, [...skills, "4", ...apply]);
+      assert.notEqual(
+        loadConfig(file, {}).bots[0].skills?.procedurePromotion,
+        true,
+      );
+      assert.equal(server.calls, 2);
+    } finally {
+      server.close();
+    }
+  }));
+
 test("Team edits multiple tags, keeps or clears them, and replaces old HTTP settings", async (t) =>
   isolated("fio-sections-teams-", async (dir) => {
     const output = capture(t);
