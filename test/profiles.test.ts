@@ -332,17 +332,18 @@ if [ -n "$FIO_PROFILE" ]; then echo '{"loggedIn":true}'; else echo '{"loggedIn":
   );
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => lines.push(line));
-  await run("1", "2", "work", "1", "6", "coder", "s");
+  await run("1", "2", "work", "1", "7", "coder", "s");
   const before = list();
   lines.length = 0;
   await run("3", "3", "/b", "s");
   const output = lines.join("\n");
-  const notes =
-    "  • Codex · default in use\n  • OpenCode · installed, no named account";
   assert.ok(
     output.includes(
-      "Harnesses\n  • Claude Code · work · Signed in\n  • Pi with MCP · coder\n" +
-        notes,
+      "Harnesses\n" +
+        "  • Claude Code · work · Signed in\n" +
+        "  • Codex · default in use\n" +
+        "  • OpenCode · installed, no named account\n" +
+        "  • Pi with MCP · coder",
     ),
   );
   assert.doesNotMatch(output, /read-only/i);
@@ -591,7 +592,7 @@ test("New confirms OpenCode with an editable default tag accepted by Enter", asy
   writeFileSync(h.agent.command, "", { mode: 0o700 });
   const lines: string[] = [];
   t.mock.method(console, "log", (msg: string) => lines.push(msg));
-  await run("1", "4", "", "s");
+  await run("1", "6", "", "s");
   assert.deepEqual(prompts[2], ["Account tag", "opencode"]);
   assert.match(lines.join("\n"), /Selected OpenCode.*Enter.*opencode/s);
   assert.equal(list()[0].name, "opencode");
@@ -727,7 +728,7 @@ test("Harnesses and Rename tag show bound Codex, verified signed-in personal Cla
 echo '{"loggedIn":true}'
 `,
   );
-  await run("1", "2", "claude-work", "1", "4", "opencode", "s");
+  await run("1", "2", "claude-work", "1", "6", "opencode", "s");
   // Even if a saved alias exists for an unbound unverified harness (opencode), it must not appear.
   const indexPath = join(dir, "profiles", "index.json");
   const savedEntries = JSON.parse(readFileSync(indexPath, "utf8"));
@@ -746,7 +747,7 @@ echo '{"loggedIn":true}'
   assert.doesNotMatch(out, /ghost-opencode/);
   assert.match(
     out,
-    /\nHarnesses\n  • Claude Code\n    - claude-work · Signed in\n    - default · Signed in\n  • OpenCode · opencode\n  • Codex · default in use\n/,
+    /\nHarnesses\n  • Claude Code\n    - claude-work · Signed in\n    - default · Signed in\n  • Codex · default in use\n  • OpenCode · opencode\n/,
   );
   const picker = out.split("\nRename tag\n")[1]?.split("\nb - Cancel")[0];
   assert.equal(
@@ -754,15 +755,15 @@ echo '{"loggedIn":true}'
     [
       "1 - Claude Code · claude-work · Signed in",
       "2 - OpenCode · opencode",
-      "3 - Codex (default in use)",
-      "4 - Claude Code (default) · Signed in",
+      "3 - Claude Code (default) · Signed in",
+      "4 - Codex (default in use)",
     ].join("\n"),
   );
 
   // Transactional alias rename: discard on b, persist on s.
-  await run("3", "4", "personal", "b");
+  await run("3", "3", "personal", "b");
   assert.ok(!list().some((p) => p.name === "personal"));
-  await run("3", "4", "personal", "s");
+  await run("3", "3", "personal", "s");
   assert.ok(list().some((p) => p.name === "personal" && p.preset === "claude"));
 });
 
@@ -833,7 +834,7 @@ test("profileMenu hides Gemini from New and Add account while preserving existin
   const out1 = lines1.join("\n");
 
   const expectedNew =
-    "1 - Codex\n2 - Claude Code\n3 - Antigravity CLI\n4 - OpenCode\n5 - GitHub Copilot\n6 - Pi with MCP\nb - Cancel";
+    "1 - Antigravity CLI\n2 - Claude Code\n3 - Codex\n4 - Devin CLI\n5 - GitHub Copilot\n6 - OpenCode\n7 - Pi with MCP\nb - Cancel";
   assert.ok(out1.includes(expectedNew), out1);
   assert.doesNotMatch(out1, /Add account · Gemini CLI/);
   // Add account should only list Claude Code (not Gemini CLI).

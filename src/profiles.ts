@@ -35,6 +35,7 @@ import {
 } from "./harness-uninstall.js";
 import { matchesHarnessAgent } from "./harness-selector.js";
 import {
+  comparePresetLabels,
   harness,
   PRESETS,
   NEW_PRESETS,
@@ -522,9 +523,9 @@ function profileDraft(status: Status) {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([preset, name]) => ({ name, preset, default: true as const })),
   ];
-  const installed = Object.keys(PRESETS).filter((id) =>
-    harness(dir, id, status).installed(bots),
-  );
+  const installed = Object.keys(PRESETS)
+    .filter((id) => harness(dir, id, status).installed(bots))
+    .sort(comparePresetLabels);
   const removals = new Map<string, UninstallPlan>();
   const saved = new Map(original.map((p) => [p.id, p]));
   const defaultInUse = managedDefaults(status, installed);
@@ -871,9 +872,10 @@ export async function profileMenu(
     !removals.has(id) && defaultLabels.get(id) === "Signed in";
   const hasDefaultAccount = (id: string) =>
     defaultInUse.has(id) || defaultSignedIn(id);
-  const activeHarnesses = () => [
-    ...new Set([...draft.map((p) => p.preset), ...installed]),
-  ];
+  const activeHarnesses = () =>
+    [...new Set([...draft.map((p) => p.preset), ...installed])].sort(
+      comparePresetLabels,
+    );
   function needsAccountTag(preset: string) {
     const count =
       draft.filter((p) => p.preset === preset).length +
@@ -1257,7 +1259,9 @@ export async function profileMenu(
         console.log(
           preset === "agy"
             ? "Installing the verified Antigravity CLI binary…"
-            : "Installing via npm: " + h.preset.packages.join(" "),
+            : preset === "devin"
+              ? "Installing the verified Devin CLI binary…"
+              : "Installing via npm: " + h.preset.packages.join(" "),
         );
         try {
           h.install(bots);
@@ -1313,7 +1317,10 @@ export async function profileMenu(
     original.push(profile);
     draft.push(profile);
     saved.set(profile.id, profile);
-    if (!installed.includes(preset)) installed.push(preset);
+    if (!installed.includes(preset)) {
+      installed.push(preset);
+      installed.sort(comparePresetLabels);
+    }
     console.log(`Saved ${PRESETS[preset].label} account ${name}.`);
     if (terminal) await signIn(profile);
   }

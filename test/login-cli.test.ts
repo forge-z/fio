@@ -299,7 +299,7 @@ fs.copyFileSync("provider", ${JSON.stringify(join(bin, "opencode"))});
 const newOpenCode = [
   ["Choice: ", "1"],
   ["Choice: ", "1"],
-  ["Harness number: ", "4"],
+  ["Harness number: ", "6"],
   ["Account tag [opencode]: ", ""],
 ];
 const native = ["OpenCode login method: ", "2"];
@@ -899,7 +899,7 @@ test("redirected New and Add account keep immediate tags without auto-login", (t
   writeFileSync(index, "[]");
   const result = setupCli(
     env.HOME,
-    "1\n1\n4\nfirst\nb\n1\n2\n1\nsecond\ns\ns\n",
+    "1\n1\n6\nfirst\nb\n1\n2\n1\nsecond\ns\ns\n",
     env,
     true,
     dir,
@@ -1034,7 +1034,7 @@ for (const [kind, steps] of [
           ["Account number: ", "1"],
           ["Account tag [My work]: ", "draft"],
           ["Choice: ", "1"],
-          ["Harness number: ", "4"],
+          ["Harness number: ", "6"],
           ["Account tag: ", "new"],
           ...steps.map((step) => [...step]),
           // Try undo, redo, history, yank and redraw before the next command.

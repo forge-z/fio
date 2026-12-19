@@ -226,7 +226,7 @@ for (const options of [[], ["-u", "NODE_OPTIONS"], ["-C", "work"]]) {
     "env HOME protects an account with options " + JSON.stringify(options),
     async (t) => {
       const { dir, h, status, run, list } = fixture(t);
-      await run("1", "4", "work", "s");
+      await run("1", "6", "work", "s");
       await run("2", "1", "spare", "s");
       const agent = status.bots[0].agent;
       agent.command = "/usr/bin/env";
@@ -481,10 +481,10 @@ for (const failure of ["second move", "index commit", "restoration"]) {
         "1",
         "renamed",
         "Uninstall harness",
-        "1",
+        "2",
         "opencode",
         "Uninstall harness",
-        "2",
+        "1",
         "copilot",
         "s",
       ),
@@ -531,7 +531,7 @@ test("uninstall needs the preset name and Save, moves only managed binaries and 
 
 test("remove account retains login files, uninstall and fixture reinstall create fresh tagged accounts", async (t) => {
   const { h, run, list } = fixture(t);
-  await run("1", "4", "", "s");
+  await run("1", "6", "", "s");
   const home = list()[0].agent.env.HOME;
   writeFileSync(join(home, "auth"), "fixture");
   await run("2", "1", "spare", "s");
@@ -541,7 +541,7 @@ test("remove account retains login files, uninstall and fixture reinstall create
   assert.ok(h.installed());
   await run("Uninstall harness", "1", "remove opencode", "s");
   assert.ok(!h.installed());
-  await run("1", "4", "", "2", "1", "personal", "s");
+  await run("1", "6", "", "2", "1", "personal", "s");
   assert.equal(readFileSync(h.agent.command, "utf8"), "replacement\n");
   assert.deepEqual(
     list()
@@ -556,7 +556,7 @@ test("remove account retains login files, uninstall and fixture reinstall create
 
 test("uninstall distinguishes registered tags from bot references", async (t) => {
   const { h, status, run, list } = fixture(t);
-  await run("1", "4", "work", "s");
+  await run("1", "6", "work", "s");
   Object.assign(status.bots[0].agent, list()[0].agent);
   const out = await run("Uninstall harness", "1", "b");
   assert.match(out, /Account tags: work/);
@@ -653,7 +653,7 @@ for (const kind of [
 
 test("a legacy HOME alias in the saved config protects an account even if the menu opened with stale bots", async (t) => {
   const { dir, h, file, run, list } = fixture(t);
-  await run("1", "4", "work", "s");
+  await run("1", "6", "work", "s");
   await run("2", "1", "spare", "s");
   const saved = list()[0];
   const alias = join(dir, "alias");
@@ -734,10 +734,10 @@ test("a changed second harness prevents either pending uninstall", async (t) => 
   await assert.rejects(
     run(
       "Uninstall harness",
-      "1",
+      "2",
       "opencode",
       "Uninstall harness",
-      "2",
+      "1",
       "copilot",
       () => {
         renameSync(second.prefix, join(dir, "changed"));
@@ -754,7 +754,7 @@ for (const pending of [false, true]) {
     "named uninstall is immediate and reversible, pending removal " + pending,
     async (t) => {
       const { dir, h, run, list } = fixture(t);
-      await run("1", "4", "work", "2", "1", "personal", "s");
+      await run("1", "6", "work", "2", "1", "personal", "s");
       const index = join(dir, "profiles/index.json");
       const before = JSON.parse(readFileSync(index, "utf8"));
       const home = list()[0].agent.env.HOME;
@@ -837,7 +837,7 @@ function competingUninstall(
 
 test("named uninstall cannot race Go credential exchange", async (t) => {
   const { dir, file, status, run, list, h } = fixture(t);
-  await run("1", "4", "work", "s");
+  await run("1", "6", "work", "s");
   const env = list()[0].agent.env;
   const folder = join(env.XDG_DATA_HOME, "opencode");
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -883,22 +883,17 @@ for (const ordinary of [false, true]) {
       const other = harness(dir, "copilot");
       mkdirSync(other.binDir, { recursive: true });
       writeFileSync(other.agent.command, "fixture", { mode: 0o700 });
-      await run("1", "4", "work", "1", "5", "other", "s");
+      await run("1", "6", "work", "1", "5", "other", "s");
       const index = join(dir, "profiles/index.json");
       let attempts = 0;
       interceptRename(t, (_, to) => {
         if (to !== index || attempts++) return;
         // Another setup session sees the old rows after our final recheck.
-        const result = competingUninstall(
-          dir,
-          file,
-          ordinary ? "2" : "1",
-          "copilot",
-        );
+        const result = competingUninstall(dir, file, "1", "copilot");
         assert.equal(result.status, 2, result.stderr);
       });
       if (ordinary) await run("Rename tag", "1", "renamed", "s");
-      else await run("Uninstall harness", "1", "remove opencode", "b");
+      else await run("Uninstall harness", "2", "remove opencode", "b");
       assert.equal(attempts, 1);
       assert.equal(h.installed(), ordinary);
       assert.ok(other.installed());
@@ -909,12 +904,7 @@ for (const ordinary of [false, true]) {
         ordinary ? ["renamed", "other"] : ["other"],
       );
       // The lock must be gone even though the other session failed.
-      await run(
-        "Uninstall harness",
-        ordinary ? "2" : "1",
-        "remove copilot",
-        "b",
-      );
+      await run("Uninstall harness", "1", "remove copilot", "b");
       assert.ok(!other.installed());
       assert.ok(!list().some((p) => p.name === "other"));
     },
@@ -926,21 +916,21 @@ test("named uninstall keeps unrelated drafts for later Save and allows a fresh i
   const other = harness(dir, "copilot");
   mkdirSync(other.binDir, { recursive: true });
   writeFileSync(other.agent.command, "fixture", { mode: 0o700 });
-  await run("1", "4", "work", "1", "5", "other", "s");
+  await run("1", "6", "work", "1", "5", "other", "s");
   const home = list()[0].agent.env.HOME;
   await run(
     "Rename tag",
     "2",
     "draft",
     "Uninstall harness",
-    "1",
+    "2",
     "remove opencode",
     () => {
       assert.ok(!h.installed());
       assert.equal(list()[0].name, "other");
       return "1";
     },
-    "4",
+    "6",
     "work",
     "s",
   );
@@ -965,7 +955,7 @@ for (const stage of [
       writeFileSync(other.agent.command, "fixture", { mode: 0o700 });
       await run("1", "5", "other", "s");
     }
-    await run("1", "4", "work", "s");
+    await run("1", "6", "work", "s");
     const home = list()[0].agent.env.HOME;
     const modules = join(h.prefix, "node_modules");
     const index = join(dir, "profiles/index.json");
@@ -1012,7 +1002,7 @@ for (const stage of [
 
 test("named uninstall blocks staged profile-only bindings before confirmation", async (t) => {
   const { status, run, list, h } = fixture(t);
-  await run("1", "4", "work", "s");
+  await run("1", "6", "work", "s");
   status.bots[0].agent.env.FIO_PROFILE = list()[0].agent.env.FIO_PROFILE;
   const out = await run("Uninstall harness", "1", "b");
   assert.match(out, /in use/i);
@@ -1030,7 +1020,7 @@ for (const failure of [
 ]) {
   test("named uninstall rolls back on " + failure, async (t) => {
     const { dir, h, run, file } = fixture(t);
-    await run("1", "4", "work", "s");
+    await run("1", "6", "work", "s");
     const index = join(dir, "profiles/index.json");
     const original = readFileSync(index, "utf8");
     let moved = false;
@@ -1082,12 +1072,12 @@ test("named uninstall keeps another pending uninstall and backs up only saved ta
   const other = harness(dir, "copilot");
   mkdirSync(other.binDir, { recursive: true });
   writeFileSync(other.agent.command, "fixture", { mode: 0o700 });
-  await run("1", "4", "work", "s");
+  await run("1", "6", "work", "s");
   const index = join(dir, "profiles/index.json");
   let original = JSON.parse(readFileSync(index, "utf8"));
   const out = await run(
     "Uninstall harness",
-    "2",
+    "1",
     "copilot",
     "Rename tag",
     "1",
@@ -1102,7 +1092,7 @@ test("named uninstall keeps another pending uninstall and backs up only saved ta
       original = published;
       return "Uninstall harness";
     },
-    "1",
+    "2",
     "remove opencode",
     () => {
       assert.ok(!h.installed() && other.installed());
@@ -1123,7 +1113,7 @@ test("named uninstall keeps another pending uninstall and backs up only saved ta
 for (const change of ["stale config", "same rows", "persisted HOME"]) {
   test("named uninstall rechecks " + change, async (t) => {
     const { dir, h, file, run, list } = fixture(t);
-    await run("1", "4", "work", "s");
+    await run("1", "6", "work", "s");
     const index = join(dir, "profiles/index.json");
     if (change === "stale config") {
       fs.appendFileSync(file, "\n");
@@ -1159,7 +1149,7 @@ for (const change of ["stale config", "same rows", "persisted HOME"]) {
 
 test("uninstall permits a private Codex credential link only outside harnesses", async (t) => {
   const { dir, h, run } = fixture(t);
-  await run("1", "4", "work", "s");
+  await run("1", "6", "work", "s");
   const index = join(dir, "profiles/index.json");
   const other = {
     id: "12345678-1234-1234-1234-123456789012",
@@ -1189,6 +1179,7 @@ for (const [preset, path] of [
   ["codex", ".codex/auth.json"],
   ["claude", ".claude/.credentials.json"],
   ["agy", ".gemini/antigravity-cli/credentials.json"],
+  ["devin", ".local/share/devin/credentials.toml"],
   ["gemini", ".gemini/oauth_creds.json"],
   ["copilot", ".copilot/config.json"],
   ["pi", ".pi/agent/auth.json"],
@@ -1202,7 +1193,7 @@ for (const [preset, path] of [
         " the move",
       async (t) => {
         const { dir, h, run } = fixture(t);
-        await run("1", "4", "work", "s");
+        await run("1", "6", "work", "s");
         const index = join(dir, "profiles/index.json");
         const id = "12345678-1234-1234-1234-123456789012";
         const rows = [
@@ -1246,7 +1237,7 @@ for (const change of [
     "named uninstall rejects a changed staged registry " + change,
     async (t) => {
       const { dir, h, run } = fixture(t);
-      await run("1", "4", "work", "s");
+      await run("1", "6", "work", "s");
       const root = join(dir, "profiles");
       const index = join(root, "index.json");
       const original = readFileSync(index, "utf8");
@@ -1315,7 +1306,7 @@ test("Antigravity uninstall moves only its managed binary tree and keeps the acc
   const agy = harness(dir, "agy");
   mkdirSync(agy.binDir, { recursive: true });
   writeFileSync(agy.agent.command, "binary", { mode: 0o700 });
-  await run("1", "3", "office", "s");
+  await run("1", "1", "office", "s");
   const index = join(dir, "profiles/index.json");
   const [profile] = JSON.parse(readFileSync(index, "utf8"));
   assert.equal(profile.preset, "agy");
@@ -1326,5 +1317,27 @@ test("Antigravity uninstall moves only its managed binary tree and keeps the acc
   assert.equal(agy.installed(), false);
   assert.equal(h.installed(), true);
   assert.equal(readFileSync(join(state, "keep"), "utf8"), "untouched");
+  assert.deepEqual(JSON.parse(readFileSync(index, "utf8")), []);
+});
+
+test("Devin CLI uninstall moves only its managed binary tree and keeps the account home", async (t) => {
+  const { dir, run, h } = fixture(t);
+  const devin = harness(dir, "devin");
+  mkdirSync(devin.binDir, { recursive: true });
+  writeFileSync(devin.agent.command, "binary", { mode: 0o700 });
+  await run("1", "4", "office", "s");
+  const index = join(dir, "profiles/index.json");
+  const [profile] = JSON.parse(readFileSync(index, "utf8"));
+  assert.equal(profile.preset, "devin");
+  const state = join(dir, "profiles", profile.id, ".local/share/devin");
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, "credentials.toml"), "untouched");
+  await run("Uninstall harness", "1", "remove devin", "b");
+  assert.equal(devin.installed(), false);
+  assert.equal(h.installed(), true);
+  assert.equal(
+    readFileSync(join(state, "credentials.toml"), "utf8"),
+    "untouched",
+  );
   assert.deepEqual(JSON.parse(readFileSync(index, "utf8")), []);
 });

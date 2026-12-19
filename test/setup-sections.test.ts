@@ -427,7 +427,7 @@ for (const [input, mode] of [
       mkdirSync(bin);
       process.env.PATH = bin + ":" + process.env.PATH;
       const python = join(bin, "python3");
-      const install = ["1", "1", "3", "work"];
+      const install = ["1", "1", "1", "work"];
       const exit = ["s", "s"];
       writeFileSync(python, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
       const failed = await drive(file, [...install, ...exit]);
@@ -468,7 +468,7 @@ for (const [input, mode] of [
       assert.deepEqual(read(), mode ? { mode } : undefined);
 
       output.length = 0;
-      const second = await drive(file, ["1", "1", "3", "personal", ...exit]);
+      const second = await drive(file, ["1", "1", "1", "personal", ...exit]);
       assert.ok(!second.prompts.includes("Approval mode"));
       assert.doesNotMatch(
         output.join("\n"),
@@ -483,6 +483,46 @@ for (const [input, mode] of [
       );
     }));
 }
+
+test("first Devin CLI install publishes the verified binary and Check for updates marks it bundled", async (t) =>
+  isolated("fio-install-devin-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const dataDir = join(dir, "data");
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    process.env.PATH = bin + ":" + process.env.PATH;
+    const python = join(bin, "python3");
+    writeFileSync(python, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    await drive(file, ["1", "1", "4", "work", "s", "s"]);
+    assert.match(output.join("\n"), /Installing the verified Devin CLI binary/);
+    assert.match(
+      output.join("\n"),
+      /Installation failed\. Account not saved\./,
+    );
+    assert.equal(
+      existsSync(join(dataDir, "harnesses/devin/node_modules/.bin/devin")),
+      false,
+    );
+
+    output.length = 0;
+    writeFileSync(
+      python,
+      '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$6"\nchmod 700 "$6"\n',
+    );
+    await drive(file, ["1", "1", "4", "work", "5", "s", "s"]);
+    assert.ok(
+      existsSync(join(dataDir, "harnesses/devin/node_modules/.bin/devin")),
+    );
+    assert.match(output.join("\n"), /Saved Devin CLI account work\./);
+    assert.match(output.join("\n"), /Devin CLI · bundled by Fio/);
+    assert.deepEqual(
+      listProfiles(dataDir, [])
+        .filter((p) => p.preset === "devin" && p.agent.env.FIO_PROFILE)
+        .map((p) => p.name),
+      ["work"],
+    );
+  }));
 
 test("setup configures bot-wide Smart Cron timeout alone and combined with task overrides", async (t) =>
   isolated("fio-sections-cron-bot-", async (dir) => {

@@ -8,7 +8,7 @@ Run `fio setup` in a private interactive container terminal. Choose **Harnesses 
 
 `fio login <harness>` can also offer to add the first named account for an already installed harness that supports new accounts. Once that harness has named accounts, use the saved tag rather than the harness name.
 
-- Codex, Claude Code and Antigravity CLI have provider-specific login prompts. Follow the URL or device instructions in the terminal. Return codes only to the sign-in prompt.
+- Antigravity CLI, Claude Code, Codex and Devin CLI have provider-specific login prompts. Follow the URL or device instructions in the terminal. Return codes only to the sign-in prompt.
 - For GitHub Copilot and Pi with MCP, use `/login` in the **provider CLI**, not the bot chat. Select a provider when Pi asks.
 - For OpenCode, choose the native flow or enter an OpenCode Go key at the hidden prompt. Saving a key is not proof it works.
 
@@ -16,7 +16,7 @@ In interactive chats, Fio's OpenCode ACP launch skips OpenCode's extra confirmat
 
 Named accounts use separate login homes but share installed binaries. Use `s` in Harnesses and then `s` at the root to publish staged edits. **Rename tag** changes the label, not the provider identity. **Remove account** is not credential revocation: login files remain. Rebind dependent bots first and revoke unwanted credentials with the provider. An installed default account is not interchangeable with a named account.
 
-Choose **Harnesses → Check for updates** to compare your installed npm harness packages with their latest stable releases. Select a harness and confirm to install the listed versions for all its accounts. Updates take effect on disk immediately, without changing your accounts or bot configuration. Restart Fio to use the new versions across running sessions. This menu does not update Antigravity CLI or Pi with MCP, whose installation versions are defined by the Fio release.
+Choose **Harnesses → Check for updates** to compare your installed npm harness packages with their latest stable releases. Select a harness and confirm to install the listed versions for all its accounts. Updates take effect on disk immediately, without changing your accounts or bot configuration. Restart Fio to use the new versions across running sessions. This menu does not update Antigravity CLI, Devin CLI or Pi with MCP, whose installation versions are defined by the Fio release.
 
 ## Change the account for a bot
 

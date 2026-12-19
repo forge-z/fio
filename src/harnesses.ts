@@ -18,6 +18,7 @@ import {
   type BotConfig,
 } from "./config.js";
 import { installAgy } from "./agy.js";
+import { installDevin } from "./devin.js";
 type Preset = {
   label: string;
   packages: string[];
@@ -34,15 +35,13 @@ type Preset = {
 };
 
 export const PRESETS: Record<string, Preset> = {
-  codex: {
-    label: "Codex",
-    packages: [
-      "@openai/codex@0.178.0",
-      "@agentclientprotocol/codex-acp@2.16.1",
-    ],
-    bin: "codex-acp",
-    login: "codex login --device-auth",
-    keys: ["OPENAI_API_KEY"],
+  agy: {
+    label: "Antigravity CLI",
+    packages: [],
+    bin: "agy",
+    args: ["acp"],
+    login: "agy login --no-browser",
+    hint: "Open the link in your browser and paste the authorization code only in this terminal.",
   },
   claude: {
     label: "Claude Code",
@@ -54,13 +53,24 @@ export const PRESETS: Record<string, Preset> = {
     login: "claude auth login",
     keys: ["ANTHROPIC_API_KEY"],
   },
-  agy: {
-    label: "Antigravity CLI",
+  codex: {
+    label: "Codex",
+    packages: [
+      "@openai/codex@0.178.0",
+      "@agentclientprotocol/codex-acp@2.16.1",
+    ],
+    bin: "codex-acp",
+    login: "codex login --device-auth",
+    keys: ["OPENAI_API_KEY"],
+  },
+  devin: {
+    label: "Devin CLI",
     packages: [],
-    bin: "agy",
+    bin: "devin",
     args: ["acp"],
-    login: "agy login --no-browser",
-    hint: "Open the link in your browser and paste the authorization code only in this terminal.",
+    login: "devin auth login",
+    hint: "Follow the browser prompt, or run devin auth login --force-manual-token-flow over SSH.",
+    keys: ["WINDSURF_API_KEY"],
   },
   gemini: {
     label: "Gemini CLI",
@@ -73,15 +83,6 @@ export const PRESETS: Record<string, Preset> = {
     hint: "Select Sign in with Google or API key.",
     keys: ["GEMINI_API_KEY"],
   },
-  opencode: {
-    label: "OpenCode",
-    packages: ["opencode-ai@1.19.6"],
-    bin: "opencode",
-    args: ["acp"],
-    login: "opencode auth login",
-    legacyHint: " (choose your model provider)",
-    hint: "OpenCode login · Ctrl+C to cancel.\nChoose a model provider.",
-  },
   copilot: {
     label: "GitHub Copilot",
     packages: ["@github/copilot@1.0.128"],
@@ -91,6 +92,15 @@ export const PRESETS: Record<string, Preset> = {
     legacyHint: " (use /login in the CLI)",
     hint: "Use /login in the CLI.",
     keys: ["COPILOT_GITHUB_TOKEN"],
+  },
+  opencode: {
+    label: "OpenCode",
+    packages: ["opencode-ai@1.19.6"],
+    bin: "opencode",
+    args: ["acp"],
+    login: "opencode auth login",
+    legacyHint: " (choose your model provider)",
+    hint: "OpenCode login · Ctrl+C to cancel.\nChoose a model provider.",
   },
   pi: {
     label: "Pi",
@@ -116,10 +126,13 @@ export const PRESETS: Record<string, Preset> = {
   },
 };
 
+export const comparePresetLabels = (a: string, b: string) =>
+  PRESETS[a].label.localeCompare(PRESETS[b].label);
+
 // Keep Gemini and pi-acp Pi resolvable for existing bots and saved tags only.
-export const NEW_PRESETS = Object.keys(PRESETS).filter(
-  (id) => id !== "gemini" && id !== "pi",
-);
+export const NEW_PRESETS = Object.keys(PRESETS)
+  .filter((id) => id !== "gemini" && id !== "pi")
+  .sort(comparePresetLabels);
 
 /** Presets that run Pi and keep its state in `PI_CODING_AGENT_DIR`. */
 export const isPiPreset = (id: string) => id === "pi" || id === "pimcp";
@@ -224,7 +237,7 @@ export function harness(
         "Workspace or data conflicts with the install directory.",
       );
     if (
-      (id === "agy" &&
+      ((id === "agy" || id === "devin") &&
         lstatSync(command, { throwIfNoEntry: false })?.isSymbolicLink()) ||
       canonicalPath(prefix) !== target ||
       canonicalPath(binDir) !== join(target, "node_modules", ".bin") ||
@@ -339,6 +352,12 @@ export function harness(
       throw new Error("Installation failed. PATH is unavailable.");
     if (id === "agy") {
       installAgy(command, clean);
+      requireSafe(bots);
+      if (!verify(bots)) throw new Error("Installation failed.");
+      return;
+    }
+    if (id === "devin") {
+      installDevin(command, clean);
       requireSafe(bots);
       if (!verify(bots)) throw new Error("Installation failed.");
       return;
