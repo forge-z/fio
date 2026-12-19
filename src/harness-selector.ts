@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { BotConfig } from "./config.js";
-import { commandPrefix, presetArgs, PRESETS } from "./harnesses.js";
+import {
+  commandPrefix,
+  comparePresetLabels,
+  presetArgs,
+  PRESETS,
+} from "./harnesses.js";
 import type { listProfiles } from "./profiles.js";
 
 /**
@@ -82,7 +87,7 @@ export interface HarnessGroup {
 }
 
 export interface HarnessCatalog {
-  /** Installed harnesses grouped in PRESETS order. */
+  /** Installed harnesses grouped alphabetically by harness label. */
   groups: HarnessGroup[];
   /** Primary selectable named choices across all harnesses. */
   named: HarnessChoice[];
@@ -107,7 +112,7 @@ export function buildHarnessCatalog(
   const groups: HarnessGroup[] = [];
   const namedAll: HarnessChoice[] = [];
   const legacyAll: HarnessChoice[] = [];
-  for (const preset of Object.keys(PRESETS)) {
+  for (const preset of Object.keys(PRESETS).sort(comparePresetLabels)) {
     const entries = byPreset.get(preset);
     if (!entries?.length) continue;
     const harnessLabel = PRESETS[preset].label;

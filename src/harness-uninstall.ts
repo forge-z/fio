@@ -338,6 +338,8 @@ export function prepareUninstall(
           join(app, "mcp_oauth_tokens.json"),
         );
       }
+      if (p.preset === "devin")
+        paths.push(join(env.XDG_DATA_HOME, "devin/credentials.toml"));
       if (p.preset === "gemini")
         paths.push(
           join(env.HOME, ".gemini/oauth_creds.json"),

@@ -18,7 +18,7 @@ import { harness, PRESETS, profilePaths } from "../src/harnesses.js";
 test("npm presets use exact versions and Pi MCP relies only on its local manifest", () => {
   const exactVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
   for (const [id, preset] of Object.entries(PRESETS)) {
-    if (id === "agy" || id === "pimcp") continue;
+    if (id === "agy" || id === "devin" || id === "pimcp") continue;
     assert.ok(preset.packages.length, id);
     for (const pkg of preset.packages)
       assert.match(pkg.slice(pkg.lastIndexOf("@") + 1), exactVersion, pkg);
@@ -130,6 +130,7 @@ test("preset agent and shell login use the same persistent directory", (t) => {
     ["codex", "codex login --device-auth", []],
     ["claude", "claude auth login", []],
     ["agy", "agy login --no-browser", ["acp"]],
+    ["devin", "devin auth login", ["acp"]],
     ["gemini", "gemini", ["--acp"]],
     ["opencode", "opencode auth login", ["acp"]],
     ["copilot", "copilot", ["--acp"]],
@@ -233,6 +234,26 @@ test("native agy install rejects a linked executable and never falls back to npm
 test("native agy download failure leaves no executable or npm artifacts", (t) => {
   const dir = fixture(t);
   const h = harness(dir, "agy");
+  writeFileSync(join(dir, "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  assert.throws(
+    () => h.install([], { PATH: dir }, () => true),
+    /Installation failed/,
+  );
+  assert.equal(h.installed(), false);
+});
+
+test("native devin install rejects a linked executable and never falls back to npm", (t) => {
+  const dir = fixture(t);
+  const h = harness(dir, "devin");
+  mkdirSync(h.binDir, { recursive: true });
+  symlinkSync(join(h.prefix, "other"), h.agent.command);
+  assert.equal(h.availability([]), "blocked");
+  assert.throws(() => h.install([], { PATH: dir }), /Unsafe/);
+});
+
+test("native devin download failure leaves no executable or npm artifacts", (t) => {
+  const dir = fixture(t);
+  const h = harness(dir, "devin");
   writeFileSync(join(dir, "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   assert.throws(
     () => h.install([], { PATH: dir }, () => true),

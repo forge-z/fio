@@ -273,7 +273,7 @@ test("guided setup shows flat account tags, explicit legacy, current highlight, 
     const firstMenu = out.split("Harness (Enter keeps current)")[0]!;
     assert.match(
       firstMenu,
-      /1 - Codex · main \(current\)\n2 - Claude Code · personal\n3 - Claude Code · work\n4 - Pi · pocket/,
+      /1 - Claude Code · personal\n2 - Claude Code · work\n3 - Codex · main \(current\)\n4 - Pi · pocket/,
     );
     assert.match(firstMenu, /• Gemini CLI · installed, no named account/);
     assert.match(firstMenu, /Add an account in Harnesses first[.]/);
@@ -335,7 +335,7 @@ test("guided setup shows flat account tags, explicit legacy, current highlight, 
       "1",
       "fresh-claude",
       "2",
-      "3",
+      "2",
       "3",
       "2",
       "synthetic-wa-1",
@@ -445,7 +445,7 @@ test("switching an existing bot in guided setup enforces every #23 validation ch
       "2",
       "1",
       "1",
-      "2",
+      "1",
       "s",
       "s",
       "s",
@@ -666,7 +666,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "1",
       "1",
-      "2",
+      "1",
       "s",
       "s",
       "s",
@@ -726,7 +726,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "1",
       "1",
-      "1",
+      "3",
       "s",
       "s",
       "s",
@@ -748,7 +748,7 @@ test("guided setup switch preserves session/prefs/storage invariants, per-accoun
       "2",
       "1",
       "1",
-      "2",
+      "1",
       "s",
       "s",
       "s",
@@ -833,7 +833,7 @@ test("separate root saves allow MCP credentials before a harness switch", async 
       "s",
       "s",
     ]);
-    await runGuided(t, w.file, w.env, ["2", "2", "1", "1", "2", "s", "s", "s"]);
+    await runGuided(t, w.file, w.env, ["2", "2", "1", "1", "1", "s", "s", "s"]);
     assert.equal(
       parse(readFileSync(w.file, "utf8")).bots[0].agent.env.FIO_PROFILE,
       PERSONAL,
@@ -869,7 +869,7 @@ test("guided setup root save rollback suppresses premature switch output and onl
       return { ask, read };
     };
     try {
-      const ioFail = makeIo(["2", "2", "1", "1", "2", "s", "s", "s"]);
+      const ioFail = makeIo(["2", "2", "1", "1", "1", "s", "s", "s"]);
       await assert.rejects(
         administer(w.file, ioFail.ask, ioFail.read),
         (error) => {
@@ -886,7 +886,7 @@ test("guided setup root save rollback suppresses premature switch output and onl
       // Now allow restart to succeed: switch summary and restart confirmation appear.
       logs.length = 0;
       failRestart = false;
-      const io = makeIo(["2", "2", "1", "1", "2", "s", "s", "s"]);
+      const io = makeIo(["2", "2", "1", "1", "1", "s", "s", "s"]);
       await administer(w.file, io.ask, io.read);
       const okOut = logs.join("\n");
       assert.match(okOut, /Fio restarted\./);
