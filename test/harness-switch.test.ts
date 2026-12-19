@@ -2385,6 +2385,7 @@ test("Telegram model picker opens the new harness's model options after a confir
       );
       const models = r.menus.at(-1)!;
       assert.equal(models.messageId, first.id);
+      assert.ok(models.rows.flat().some(({ text }) => text === "← Harness"));
       assert.equal(r.restarts(), 1);
       assert.ok(
         r.log("claude").some((entry) => entry.method === "session/new"),

@@ -77,6 +77,28 @@ const telegram = [
 const telegramLegacy = [...telegram.slice(0, -1), "claude legacy"];
 // Editor s, Bots s, root s.
 const apply = ["s", "s", "s"];
+test("switching from Telegram to WhatsApp drops the Telegram menu setting", async (t) =>
+  isolated("fio-wa-menu-", async (dir) => {
+    const output: string[] = [];
+    t.mock.method(console, "log", (line: string) => output.push(line));
+    const file = fixture(dir);
+    await listening(t, file);
+    await session(file, ...profiles, ...telegram, "t", "complete", ...apply);
+    assert.equal(
+      parse(readFileSync(file, "utf8")).bots[0].channel.menu,
+      "complete",
+    );
+
+    output.length = 0;
+    await session(file, "2", "2", "1", "2", "2", "synthetic-wa", "t", ...apply);
+    const channel = parse(readFileSync(file, "utf8")).bots[0].channel;
+    assert.equal(channel.type, "whatsapp_agent");
+    assert.equal(channel.menu, undefined);
+    const editorViews = output.filter((line) => line.includes("Bot · one"));
+    assert.match(editorViews[0]!, /Telegram menu complete/);
+    assert.doesNotMatch(editorViews.at(-1)!, /Telegram menu/);
+  }));
+
 test("first run, independent Claude profiles, hidden gateways, discard, root save, edit and retire", async (t) =>
   isolated("fio-flow-", async (dir) => {
     const output: string[] = [];

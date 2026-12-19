@@ -47,7 +47,11 @@ export interface HarnessHost {
   currentTemporaryOffer(chatId: string): symbol | undefined;
   say(chat: ChatState, text: string): number;
   notify(chat: ChatState, text: string): void;
-  openModelOptions(chat: ChatState, messageId?: string): void;
+  openModelOptions(
+    chat: ChatState,
+    messageId?: string,
+    backToHarness?: boolean,
+  ): void;
   schedule(chat: ChatState, task: () => Promise<void>, busy?: boolean): void;
   pinChat(chat: ChatState): () => void;
 }
@@ -616,6 +620,10 @@ export class HarnessController {
         legacy: false,
       });
     }
+    if (modelPicker && state.options.length === 1) {
+      this.host.openModelOptions(chat, messageId);
+      return;
+    }
     if (!this.host.channel.showMenu) {
       if (modelPicker) this.host.openModelOptions(chat);
       else if (!messageId)
@@ -661,7 +669,7 @@ export class HarnessController {
     if (this.host.now() >= menu.expiresAt) return;
     const showMenu = this.host.channel.showMenu?.bind(this.host.channel);
     if (action.kind === "models") {
-      this.host.openModelOptions(chat, menu.messageId);
+      this.host.openModelOptions(chat, menu.messageId, true);
       return;
     }
     if (action.kind === "close") {
@@ -771,7 +779,7 @@ export class HarnessController {
             : undefined,
           menu.modelPicker ? modelGuard : undefined,
           menu.modelPicker
-            ? () => this.host.openModelOptions(chat, menu.messageId)
+            ? () => this.host.openModelOptions(chat, menu.messageId, true)
             : undefined,
         );
       },

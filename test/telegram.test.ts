@@ -577,15 +577,7 @@ test("startup replaces the recycled bot's default and private command menu", asy
         const names = (update.body.commands as { command: string }[]).map(
           (item) => item.command,
         );
-        assert.deepEqual(names, [
-          "model",
-          "thinking",
-          "menu",
-          "start",
-          "stop",
-          "status",
-          "help",
-        ]);
+        assert.deepEqual(names, ["menu"]);
       }
       const groupUpdate = tg.calls.find(
         (c) =>
@@ -595,7 +587,7 @@ test("startup replaces the recycled bot's default and private command menu", asy
       const groupNames = (
         groupUpdate?.body.commands as { command: string }[]
       ).map((item) => item.command);
-      assert.ok(!groupNames.includes("harness"));
+      assert.deepEqual(groupNames, ["menu"]);
     } finally {
       await channel.stop();
       store.close();
@@ -759,10 +751,8 @@ async function menuChat(
     button,
     last,
     calls: tg.calls,
-    async send(text: string, chooseHarness = true) {
+    async send(text: string) {
       await poll(message(++inbound, { text }));
-      if (text === "/model" && chooseHarness)
-        await click(button(/Current harness/));
     },
     click,
     changes: () =>
@@ -780,17 +770,20 @@ test("inline model and thinking menus use live ACP labels, current marks and sep
   await withDir("fio-inline-", async (dir) => {
     const h = await menuChat(dir);
     try {
-      await h.send("/model", false);
-      assert.match(String(h.last().text), /Choose a harness/);
-      assert.equal(h.relay.liveAgents(), 0);
-      await h.click(h.button(/Current harness/));
+      await h.send("/model");
+      assert.match(String(h.last().text), /Choose model/);
+      assert.equal(
+        h.calls.filter(({ method }) => method === "sendMessage").length,
+        1,
+      );
       assert.ok(
         h.calls.find((c) => c.method === "sendMessage")?.body.reply_markup,
       );
       h.button(/✓ tiny/);
-      await h.click(h.button(/← Harness/));
-      assert.match(String(h.last().text), /Choose a harness/);
-      await h.click(h.button(/Current harness/));
+      assert.doesNotMatch(
+        JSON.stringify(h.last().reply_markup),
+        /← Harness|Close/,
+      );
       const deep = h.button(/Deep reasoning.*deep/);
       assert.doesNotMatch(deep, /deep/);
       assert.doesNotMatch(JSON.stringify(h.last()), /autopilot/);

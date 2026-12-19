@@ -74,6 +74,7 @@ export interface SelectionMenu {
   configs: acp.SessionConfigOption[];
   field: keyof Choices;
   modelPicker?: boolean;
+  backToHarness?: boolean;
   expiresAt: number;
   actions: ReturnType<typeof selectionMenu>["actions"];
 }

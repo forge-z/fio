@@ -30,7 +30,7 @@ bots:
       # Your numeric Telegram user id. Empty refuses everyone and logs the
       # sender id, so you can start empty, message the bot, and copy it.
       allowed_user_ids: []
-      menu: essential # Or complete; hidden commands can still be typed.
+      menu: essential # Only /menu in Telegram's command list; or complete.
     agent:
       command: npx
       args: ["-y", "@agentclientprotocol/claude-agent-acp@0.118.1"]

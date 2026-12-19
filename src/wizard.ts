@@ -708,7 +708,7 @@ ${SECTION_END}`);
     else if (telegram && key === telegramMenuKey) {
       const menu = (
         await io.ask(
-          `Telegram menu (essential or complete; Enter keeps ${telegramMenu})`,
+          `Telegram command list: essential (only /menu) or complete (all menu commands); Enter keeps ${telegramMenu}`,
         )
       )
         .trim()

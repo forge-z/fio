@@ -406,13 +406,14 @@ test("WA stale approval command cannot go to a model", () =>
   }));
 
 import { telegramMenuCommands } from "../src/relay/commands.js";
-test("WA inventory matches Telegram, no slash control sent to ACP", () =>
+test("WA keeps textual help and does not handle Telegram's /menu", () =>
   withDir("wac-", async (dir) => {
     const f = fixture(dir);
     const h = await f.start();
     try {
       const help = await h.say("/start");
       assert.equal(await h.say("/help"), help);
+      assert.doesNotMatch(help, /\/menu\b/);
       for (const { command } of telegramMenuCommands("complete", true))
         if (command !== "menu")
           assert.ok(help.includes("/" + command), command);
@@ -420,6 +421,8 @@ test("WA inventory matches Telegram, no slash control sent to ACP", () =>
       assert.match(await h.say("/stop"), /Nothing to stop/);
       assert.match(await h.say("/memory status"), /Automatic/);
       assert.equal(prompts(dir).length, 0);
+      assert.equal(await h.say("/menu"), "reply 1 to: /menu");
+      assert.equal(prompts(dir).length, 1);
     } finally {
       await h.close();
     }
@@ -488,7 +491,10 @@ test("WA textual model and thinking lists, explicit values and reset", () =>
     const h = await f.start();
     try {
       assert.match(await h.say("/model"), /\/model deep/);
-      assert.match(await h.say("/model deep"), /Model set to deep/);
+      assert.match(
+        await h.say("/model deep"),
+        /Model set to deep[\s\S]*\/thinking high/,
+      );
       assert.match(await h.say("/thinking"), /\/thinking high/);
       assert.match(await h.say("/thinking high"), /Effort set to high/);
       assert.match(
