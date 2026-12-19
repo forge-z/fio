@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -12,6 +18,78 @@ import { TSX, withDir } from "./helpers.js";
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const unclassified =
   "Cause unavailable: unclassified stored diagnostic (details omitted).";
+
+test("doctor checks per-bot skill readiness without running binaries or printing body and env values", () =>
+  withDir("fio-doctor-skills-", async (dir) => {
+    const root = join(dir, "data", "skills", "release-notes");
+    const bin = join(dir, "bin");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(bin);
+    writeFileSync(
+      join(root, "SKILL.md"),
+      "---\nname: release-notes\ndescription: Draft release notes.\nmetadata:\n  requires-bins: publishing-tool\n  requires-env: RELEASE_PROJECT\n---\nPrivate body marker.\n",
+    );
+    writeFileSync(
+      join(bin, "publishing-tool"),
+      '#!/bin/sh\necho ran > "$0.ran"\nexit 1\n',
+      { mode: 0o700 },
+    );
+    const bot = { teams: ["ops"], agent: { command: process.execPath } };
+    writeFileSync(
+      join(dir, "fio.yaml"),
+      stringify({
+        bots: [
+          {
+            ...bot,
+            name: "writer",
+            skills: { enabled: true, catalog: ["release-notes"] },
+            agent: {
+              ...bot.agent,
+              env: { PATH: bin, RELEASE_PROJECT: "never-print-this" },
+            },
+          },
+          {
+            ...bot,
+            name: "reviewer",
+            skills: {
+              enabled: false,
+              catalog: ["release-notes", "missing", "missing"],
+            },
+            agent: { ...bot.agent, env: { PATH: join(dir, "empty") } },
+          },
+        ],
+      }),
+    );
+    const json = doctor(dir, ["--json"]);
+    assert.equal(json.status, 0, json.stderr);
+    assert.doesNotMatch(
+      json.stdout,
+      /never-print-this|Private body marker|Draft release notes/,
+    );
+    const [writer, reviewer] = JSON.parse(json.stdout).bots;
+    assert.deepEqual(writer.skills, {
+      enabled: true,
+      entries: [{ name: "release-notes", ready: true, issues: [] }],
+    });
+    assert.equal(reviewer.skills.enabled, false);
+    assert.equal(reviewer.skills.entries[0].ready, false);
+    assert.match(
+      reviewer.skills.entries[0].issues.join(" "),
+      /publishing-tool.*RELEASE_PROJECT/,
+    );
+    assert.match(
+      reviewer.skills.entries[1].issues.join(" "),
+      /Install this skill.*duplicate/,
+    );
+    const text = doctor(dir, []);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(
+      text.stdout,
+      /Skills: enabled \(1 configured\)\n    release-notes: ready/,
+    );
+    assert.match(text.stdout, /Skills: disabled \(2 configured\)/);
+    assert.equal(existsSync(join(bin, "publishing-tool.ran")), false);
+  }));
 
 function doctor(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
   return spawnSync(

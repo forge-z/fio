@@ -31,6 +31,7 @@ import { MemoryFiles } from "../memory/files.js";
 import { handoffMinTime } from "../memory/handoff.js";
 import { listProfiles } from "../profiles.js";
 import { startReactions } from "../reactions/server.js";
+import { skillIndex } from "../skills.js";
 import type { SessionRow, Store } from "../store.js";
 import { turnMetrics } from "../telemetry.js";
 import { startTeam, TeamTool, type TeamTaskRequest } from "../team.js";
@@ -114,6 +115,24 @@ export class SessionController {
     return { name: "fio-memory", command: process.execPath, args, env: [] };
   }
 
+  private skillServers(): acp.McpServerStdio[] {
+    const config = this.host.bot.skills;
+    return config?.enabled
+      ? [
+          {
+            name: "fio-skills",
+            command: process.execPath,
+            args: [
+              ...this.serverScript("skills"),
+              config.root,
+              ...config.catalog,
+            ],
+            env: [],
+          },
+        ]
+      : [];
+  }
+
   private async teamServer(agent: AcpAgent, signal?: AbortSignal) {
     const { bot, options } = this.host;
     if (!bot.teams.length || !options.teamPeers) return;
@@ -151,7 +170,11 @@ export class SessionController {
     let onAbort: (() => void) | undefined;
     try {
       team = await this.teamServer(agent, signal);
-      const servers = [this.memoryServer(), ...(team ? [team.spec] : [])];
+      const servers = [
+        this.memoryServer(),
+        ...this.skillServers(),
+        ...(team ? [team.spec] : []),
+      ];
       const { sessionId } = await agent.newSession(
         bot.agent.cwd,
         servers,
@@ -164,7 +187,7 @@ export class SessionController {
       signal.addEventListener("abort", onAbort, { once: true });
       team?.tool.begin(request.path, request.origin, request.id);
       const prompt = [
-        this.header("team", 1) + this.soulBlock(),
+        this.header("team", 1) + this.soulBlock() + this.skillBlock(),
         `Task #${request.id} delegated by teammate ${request.path.at(-2)}. Return the result to that teammate. Do not include credentials or unrelated private information.`,
         "",
         request.task,
@@ -203,7 +226,10 @@ export class SessionController {
   }
 
   async mcpServers(agent: AcpAgent, chat?: ChatState, signal?: AbortSignal) {
-    const servers: acp.McpServer[] = [this.memoryServer(chat)];
+    const servers: acp.McpServer[] = [
+      this.memoryServer(chat),
+      ...this.skillServers(),
+    ];
     if (this.host.options.webSocket)
       servers.push({
         name: "fio-web",
@@ -710,6 +736,14 @@ export class SessionController {
       : "";
   }
 
+  skillBlock() {
+    const index = skillIndex(this.host.bot.skills);
+    return index.length
+      ? "\nLocal skills (guidance only, not permissions). Use fio-skills skill_read for a relevant skill's Markdown body. Catalog: " +
+          JSON.stringify(index)
+      : "";
+  }
+
   /** The handoff remains first, then recent turns another harness handled.
    * Relevant private facts immediately precede the header. */
   buildPrompt(
@@ -760,7 +794,7 @@ export class SessionController {
     const lead = handoff ? `${HANDOFF_INTRO}\n${handoff}\n\n` : "";
     const identity = `Your bot name is ${JSON.stringify(this.host.bot.name)}, not the underlying agent or model. Keep your configured persona and role.${this.soulBlock()}`;
     const reaction = canReact ? "\n" + REACTION_INSTRUCTION : "";
-    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${reaction}\n${bodies.join("\n\n")}`;
+    const text = `${lead}${recent}${recall}${this.header(batch[0]!.channel, batch.length)}\n${identity}${this.skillBlock()}${reaction}\n${bodies.join("\n\n")}`;
     return [{ type: "text", text }, ...media];
   }
 

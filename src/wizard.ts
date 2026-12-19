@@ -31,6 +31,12 @@ import { mcpMenu, warnPiHttp } from "./mcp-wizard.js";
 import { newRef, readSecret } from "./secrets.js";
 import { SECTION_END, sectionAction } from "./setup-menu.js";
 import { parseAcpArgs, parseTelegramUserIds } from "./setup-shared.js";
+import {
+  inspectSkill,
+  MAX_SKILLS,
+  skillsRoot,
+  validSkillName,
+} from "./skills.js";
 import type { webMenu } from "./web/setup.js";
 
 export type Ask = (label: string, fallback?: string) => Promise<string>;
@@ -41,6 +47,81 @@ export type Input = {
   read: Parameters<typeof webMenu>[2];
 };
 export type Status = ReturnType<typeof inspectConfig>;
+
+function skillsDraft(bot: YAMLMap) {
+  const config = bot.get("skills");
+  const catalog = isMap(config) ? config.get("catalog") : undefined;
+  return {
+    enabled: isMap(config) && config.get("enabled") === true,
+    catalog: isSeq(catalog)
+      ? catalog.items.flatMap((_, i) => {
+          const name = catalog.get(i);
+          return typeof name === "string" ? [name] : [];
+        })
+      : [],
+  };
+}
+
+async function editSkills(
+  io: Input,
+  doc: Document,
+  bot: YAMLMap,
+  root: string,
+) {
+  const draft = skillsDraft(bot);
+  const initial = JSON.stringify(draft);
+  for (;;) {
+    console.log(`\nSkills · ${draft.enabled ? "On" : "Off"}\nCatalog: ${root}`);
+    if (!draft.catalog.length) console.log("No skills in this bot's catalog.");
+    for (const [i, name] of draft.catalog.entries()) {
+      const { entry, issues } = inspectSkill(root, name);
+      console.log(
+        `  ${i + 1}. ${JSON.stringify(name)} — ${entry?.description ?? issues.join(" ")}`,
+      );
+    }
+    console.log(
+      `1 - ${draft.enabled ? "Disable" : "Enable"} skills\n2 - Add skill\n3 - Remove skill\n${SECTION_END}`,
+    );
+    const choice = (await io.ask("Choice")).trim();
+    const action = sectionAction(choice);
+    if (action === "back") return;
+    if (action === "save") {
+      if (JSON.stringify(draft) !== initial)
+        bot.set("skills", doc.createNode(draft));
+      return;
+    }
+    if (choice === "1") draft.enabled = !draft.enabled;
+    else if (choice === "2") {
+      const name = (
+        await io.ask("Skill directory name (Enter cancels)")
+      ).trim();
+      if (!name) continue;
+      if (!validSkillName(name))
+        console.log(
+          "Use 1–64 lowercase letters, digits or single hyphens, starting and ending with a letter or digit.",
+        );
+      else if (draft.catalog.includes(name))
+        console.log("That skill is already in this bot's catalog.");
+      else if (draft.catalog.length >= MAX_SKILLS)
+        console.log(`A bot can have up to ${MAX_SKILLS} skills.`);
+      else draft.catalog.push(name);
+    } else if (choice === "3" && draft.catalog.length) {
+      const value = (
+        await io.ask("Skill number to remove (Enter cancels)")
+      ).trim();
+      if (!value) continue;
+      const index = Number(value) - 1;
+      if (
+        !/^\d+$/.test(value) ||
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= draft.catalog.length
+      )
+        console.log("Choose a number from this bot's catalog.");
+      else draft.catalog.splice(index, 1);
+    }
+  }
+}
 
 export const GATEWAY_LABELS: Record<string, string> = {
   telegram: "Telegram",
@@ -558,12 +639,14 @@ export async function editBot(
     ? ["2", "3", "4", "5", "6"]
     : ["1", "2", "3", "4", "5"];
   const reviewKey = "r";
+  const skillsKey = "k";
   for (;;) {
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
     const teams = bot.get("teams");
     const tags = isSeq(teams) ? teams.toJSON().join(", ") : "";
     const reviewer = bot.get("memory_review");
+    const skills = skillsDraft(bot);
     const heading = creating
       ? `New bot\n1 - Name       ${name() ?? "Required"}`
       : `Bot · ${name()}`;
@@ -574,6 +657,7 @@ ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "N
 ${teamKey} - Team       ${tags || "None"}
 ${handoffKey} - Handoff TTL ${bot.get("handoff_ttl_hours") ?? DEFAULT_HANDOFF_TTL_HOURS} h
 ${reviewKey} - Model review ${reviewer === "off" ? "Off" : validMemoryReview(reviewer) ? reviewer : "Auto"}
+${skillsKey} - Skills     ${skills.enabled ? "On" : "Off"} · ${skills.catalog.length} in catalog
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
@@ -675,7 +759,9 @@ ${SECTION_END}`);
           ? "Model review configured (login not checked)."
           : "Model review off: " + review.reason,
       );
-    } else if (action === "save") {
+    } else if (key === skillsKey)
+      await editSkills(io, doc, bot, skillsRoot(status.dataDir));
+    else if (action === "save") {
       const hasChannel = !!bot.getIn(["channel", "type"]);
       const rawTeams = bot.get("teams");
       const hasTeams = isSeq(rawTeams) && rawTeams.items.length > 0;

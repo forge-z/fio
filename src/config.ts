@@ -27,6 +27,12 @@ import {
   type Document,
 } from "yaml";
 import { webVariables } from "./web/config.js";
+import {
+  MAX_SKILLS,
+  skillsRoot,
+  validSkillName,
+  type SkillsConfig,
+} from "./skills.js";
 import { ATTACHMENT_URL_DEFAULTS } from "./channels/channel.js";
 import {
   DEFAULT_HANDOFF_TTL_HOURS,
@@ -121,6 +127,7 @@ export interface BotConfig {
   readonly reservedTokenEnvs?: readonly string[];
   agent: AgentConfig;
   mcpServers: McpServerConfig[];
+  skills?: SkillsConfig;
   memoryDir: string;
   memoryReview?: string;
   handoffTtlHours: number;
@@ -469,6 +476,7 @@ function channelConfig(
 export const MCP_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 export const RESERVED_MCP_NAMES = [
   "fio-memory",
+  "fio-skills",
   "fio-schedule",
   "fio-web",
   "fio-files",
@@ -821,6 +829,7 @@ export function inspectConfig(
         "channel",
         "agent",
         "mcp_servers",
+        "skills",
         "memory_dir",
         "memory_review",
         "handoff_ttl_hours",
@@ -832,6 +841,25 @@ export function inspectConfig(
       ],
       problems,
     );
+    let skills: SkillsConfig | undefined;
+    if (value.skills !== undefined) {
+      const settings = value.skills;
+      const key = `${path}.skills`;
+      if (!isMap(settings)) problems.push(`${key} must be a map`);
+      else {
+        checkKeys(settings, key, ["enabled", "catalog"], problems);
+        const catalog = strings(settings.catalog, `${key}.catalog`, problems);
+        if (catalog.length > MAX_SKILLS || !catalog.every(validSkillName))
+          problems.push(
+            `${key}.catalog must list at most ${MAX_SKILLS} Agent Skills directory names`,
+          );
+        skills = {
+          enabled: bool(settings.enabled, `${key}.enabled`, problems, false),
+          root: skillsRoot(dataDir),
+          catalog,
+        };
+      }
+    }
     const memoryReview = value.memory_review;
     if (memoryReview !== undefined && !validMemoryReview(memoryReview))
       problems.push(
@@ -1038,6 +1066,7 @@ export function inspectConfig(
         problems,
         false,
       ),
+      ...(skills ? { skills } : {}),
       ...(value.soul === undefined
         ? {}
         : typeof value.soul === "string" && SOUL_NAME.test(value.soul)

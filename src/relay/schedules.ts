@@ -72,6 +72,7 @@ export interface ScheduleHost {
   ): Promise<{ servers: acp.McpServer[]; notice?: string }>;
   header(channel: string, count: number): string;
   soulBlock(): string;
+  skillBlock(): string;
   flush(): Promise<void>;
   chat(message: InboundMessage): ChatState;
   say(chat: ChatState, text: string): number;
@@ -460,7 +461,8 @@ export class ScheduleController {
       const text = [
         context +
           this.host.header(this.host.channel.id, 1) +
-          this.host.soulBlock(),
+          this.host.soulBlock() +
+          this.host.skillBlock(),
         "Execute this scheduled task now. Return only the finished result for this chat, without progress, credentials, raw tool data or diagnostic traces. Do not repeat the prompt, schedule more work or send messages yourself.",
         instruction,
         ...(monitor

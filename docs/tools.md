@@ -66,6 +66,28 @@ fio setup mcp --bot desk --add docs --url https://tools.example/mcp --bearer-env
 
 `fio setup mcp --bot desk --check` starts programs or contacts servers to initialize and list tools. It does not call the listed tools. A successful check does not prove the harness supports HTTP MCP or that an operation is authorized. Check `/status` after a session starts. Legacy Pi is not equivalent to **Pi with MCP**; prefer the latter for MCP and expect approval prompts. Do not depend on interactive approvals in [unattended tasks](crons.md).
 
+## Local Agent Skills
+
+Copy each trusted [Agent Skills](https://agentskills.io/specification) directory to `<data_dir>/skills/<name>/` (by default `data/skills/<name>/` next to `fio.yaml`). For example, save this as `data/skills/release-notes/SKILL.md`:
+
+```markdown
+---
+name: release-notes
+description: Draft release notes from a changelog.
+metadata:
+  requires-bins: git
+  requires-env: RELEASE_PROJECT
+---
+
+Group changes by feature and mention breaking changes first.
+```
+
+Go to **fio setup → Bots → Edit bot → Skills** (also available while creating a bot). Add the directory name to that bot's catalog and enable Skills, then save each menu and choose **Save and restart**. The catalog is listed in the Skills menu; remove an entry without deleting its files, or disable Skills without clearing the list. Each bot opts in separately, even if it shares a skill directory with another bot.
+
+Only names and descriptions are indexed in ordinary prompts. In chat, `/skill` lists the bot's available skills and `/skill release-notes` displays the Markdown body without starting an agent turn. Agents whose harness forwards MCP can use the read-only `fio-skills` server: `skill_list` returns the same index and `skill_read` reads a body by name. Skill files are guidance only: they do not grant permissions, change approvals, install tools, or execute scripts. Fio does not download skills or serve other bundled files. Use regular UTF-8 Markdown files, not symlinks; each bot can list up to 32 skills and each `SKILL.md` can be up to 32 KiB.
+
+Run `fio doctor` to check catalog entries, including disabled catalogs. The optional `metadata.requires-bins` and `metadata.requires-env` are space-separated names. Doctor checks for executables on the bot's PATH and nonempty variables in the bot's effective agent environment without executing prerequisites, printing their values, or changing the catalog.
+
 ## Search and extraction for all bots
 
 Open **Search & extract → Primary provider**, choose a service such as Tavily and enter its key privately. Optionally choose a different fallback. Press `s` in **Search & extract**, then `s` at the root. Both operations use the selected order. Selecting **None** for the primary clears the fallback and disables both operations. This is not a per-bot switch.

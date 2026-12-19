@@ -60,6 +60,7 @@ import {
 } from "./relay/types.js";
 import { SwitchBusy, type HarnessSwitchRequest } from "./restart.js";
 import { digest } from "./schedule/schedules.js";
+import { readSkill, skillIndex } from "./skills.js";
 import { transaction, type Store } from "./store.js";
 import {
   cancelTeamTaskTree,
@@ -227,6 +228,7 @@ export class Relay {
       mcpServers: (agent, chat, signal) => this.mcpServers(agent, chat, signal),
       header: (channel, count) => this.sessions.header(channel, count),
       soulBlock: () => this.sessions.soulBlock(),
+      skillBlock: () => this.sessions.skillBlock(),
       flush: () => this.flush(),
       chat: (message) => this.chat(message),
       say: (chat, text) => this.say(chat, text),
@@ -834,6 +836,7 @@ export class Relay {
       this.say(chat, text, replyTo, [message.senderId]);
     // Forwarded text is someone else's: never a command or an approval answer.
     const text = message.forwarded ? "" : message.text.trim();
+    const parsed = parseSlashCommand(text);
     if (this.isWhatsApp && this.allowedWhatsAppOwner(message.chatId)) {
       const waHarnessControl =
         !message.unsupported &&
@@ -852,6 +855,11 @@ export class Relay {
     ) {
       // Privacy is checked before command dispatch (including /remember).
       // Keep only explicit controls available during temporary conversations.
+      if (parsed?.name === "skill" && !message.unsupported) {
+        if (admit())
+          replyToSender("Skills are unavailable in temporary context.");
+        return;
+      }
       if (
         !message.unsupported &&
         !temporaryRequest.test(text.normalize("NFC")) &&
@@ -916,9 +924,9 @@ export class Relay {
         return;
       }
     }
-    const parsed = parseSlashCommand(text);
     if (
       authorized() &&
+      parsed?.name !== "skill" &&
       !(parsed?.name === "crons" && !parsed.hasArgs) &&
       isCronReply(this.store, scope, message)
     ) {
@@ -1110,6 +1118,34 @@ export class Relay {
           );
         }
         return true;
+      case "skill": {
+        if (message.unsupported) return false;
+        if (!admit()) return true;
+        const config = this.bot.skills;
+        if (!config?.enabled)
+          replyToSender("Skills are disabled for this bot.");
+        else if (!hasArgs) {
+          const list = skillIndex(config);
+          replyToSender(
+            list.length
+              ? "Local skills:\n" +
+                  list
+                    .map(({ name, description }) => `${name} — ${description}`)
+                    .join("\n")
+              : "No available skills in this bot's catalog.",
+          );
+        } else {
+          try {
+            const body = readSkill(config, args.trim());
+            replyToSender(
+              body.trim() ? body : "This skill has no Markdown body.",
+            );
+          } catch (error) {
+            replyToSender((error as Error).message);
+          }
+        }
+        return true;
+      }
       case "model":
       case "thinking": {
         if (

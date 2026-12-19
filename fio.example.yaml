@@ -52,6 +52,11 @@ bots:
     # Optional operator persona read once at start from <data_dir>/souls/<name>.md
     # (regular file, at most 2048 bytes, not writable by group or others).
     # soul: editor
+    # Optional local Agent Skills, managed in fio setup → Bots → Edit bot → Skills.
+    # Each entry is a directory name under <data_dir>/skills with a SKILL.md.
+    # skills:
+    #   enabled: true
+    #   catalog: [release-notes]
     # Extra stdio or native HTTP MCP servers for session/new and session/load.
     # fio setup mcp --bot claude --add docs --url https://tools.example/mcp --bearer-env DOCS_TOKEN
     # Or the official Executor CLI bridge (fio setup > Bots > MCP > Executor CLI):
