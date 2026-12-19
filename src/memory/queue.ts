@@ -1,4 +1,5 @@
 import { eligibleEvidence } from "./extract.js";
+import { ReviewFailure } from "./reviewer.js";
 import { type Store, transaction } from "../store.js";
 
 export interface Evidence {
@@ -17,6 +18,7 @@ export class SemanticQueue {
   private active?: { owner: number; controller: AbortController };
   private timer?: NodeJS.Timeout;
   private reschedule = false;
+  private readonly outcomes = new Map<number, string | null>();
 
   constructor(
     private readonly store: Store,
@@ -60,6 +62,18 @@ export class SemanticQueue {
     return !this.closed && Boolean(this.run);
   }
 
+  outcome(owner: number) {
+    return this.outcomes.get(owner);
+  }
+
+  private recordOutcome(owner: number, error: ReviewFailure | null) {
+    this.outcomes.delete(owner);
+    this.outcomes.set(owner, error?.detail ?? null);
+    if (this.outcomes.size > 100)
+      this.outcomes.delete(this.outcomes.keys().next().value!);
+    if (error) this.warn("Semantic memory batch skipped.");
+  }
+
   schedule() {
     if (this.closed || !this.run || this.active || this.timer) return;
     this.timer = setTimeout(() => {
@@ -83,6 +97,7 @@ export class SemanticQueue {
   setRunner(run?: (prompt: string, signal: AbortSignal) => Promise<string>) {
     this.run = run;
     this.generation++;
+    this.outcomes.clear();
     if (this.closed) return;
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -103,6 +118,7 @@ export class SemanticQueue {
   }
 
   invalidate(owner: number, keepRevision?: number) {
+    this.outcomes.delete(owner);
     if (this.active?.owner === owner) this.abortActive();
     if (keepRevision !== undefined) {
       // The transcript deletion already cascaded to matching work. Carry
@@ -217,31 +233,56 @@ export class SemanticQueue {
     const controller = new AbortController();
     const { signal } = controller;
     this.active = { owner: batch.owner, controller };
-    const timeout = setTimeout(() => controller.abort(), 15_000).unref();
+    const current = () => !this.closed && this.generation === generation;
+    const timeout = setTimeout(() => {
+      if (current())
+        this.recordOutcome(batch.owner, new ReviewFailure("timeout"));
+      controller.abort();
+    }, 15_000).unref();
     try {
       const aborted = new Promise<void>((resolve) =>
         signal.addEventListener("abort", () => resolve(), { once: true }),
       );
-      const output = await Promise.race([run(prompt, signal), aborted]);
-      if (
-        signal.aborted ||
-        this.closed ||
-        this.generation !== generation ||
-        typeof output !== "string" ||
-        Buffer.byteLength(output) > 8_000
-      )
+      let output;
+      try {
+        output = await Promise.race([run(prompt, signal), aborted]);
+      } catch (error) {
+        if (current() && !signal.aborted)
+          this.recordOutcome(
+            batch.owner,
+            error instanceof ReviewFailure
+              ? error
+              : new ReviewFailure("execution"),
+          );
         return;
-      transaction(this.store.db, () => {
+      }
+      if (!current() || signal.aborted) return;
+      if (typeof output !== "string" || Buffer.byteLength(output) > 8_000) {
+        this.recordOutcome(
+          batch.owner,
+          new ReviewFailure(typeof output === "string" ? "limit" : "output"),
+        );
+        return;
+      }
+      const applied = transaction(this.store.db, () => {
         if (
           !batch.inputs.every(
             ({ id, text }) =>
               this.evidence(batch.owner, batch.revision, id)?.text === text,
           )
         )
-          return;
+          return "stale";
         // A storage error rolls the whole transaction back and propagates.
-        apply(output);
+        return apply(output);
       });
+      if (applied !== "stale")
+        this.recordOutcome(
+          batch.owner,
+          applied === false ? new ReviewFailure("output") : null,
+        );
+    } catch {
+      if (current() && !signal.aborted)
+        this.recordOutcome(batch.owner, new ReviewFailure("storage"));
     } finally {
       clearTimeout(timeout);
       const reschedule = this.reschedule;

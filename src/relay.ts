@@ -20,7 +20,7 @@ import { harnessKey } from "./harness-switch.js";
 import { drainMcpOauth } from "./mcp-oauth.js";
 import { AutomaticMemory } from "./memory/automatic.js";
 import { MemoryFiles } from "./memory/files.js";
-import { memoryHarness } from "./memory/harness.js";
+import { resolveMemoryHarness } from "./memory/harness.js";
 import {
   privateText,
   TemporaryContext,
@@ -163,13 +163,15 @@ export class Relay {
         this.approvals.permission(chat, request, options),
     });
     const relay = this;
+    const review = resolveMemoryHarness(this.bot, this.sessions.agentEnv());
     this.automatic = new AutomaticMemory(
       this.store,
       this.bot.name,
       this.now,
       this.zone,
       (line) => this.log.warn(line),
-      memoryHarness(this.bot, this.sessions.agentEnv()),
+      review.run,
+      review.reason,
     );
     this.harnessControl = new HarnessController({
       bot: this.bot,
@@ -549,8 +551,13 @@ export class Relay {
       "reservedTokenEnvs",
       { value: this.bot.reservedTokenEnvs },
     );
+    const review = resolveMemoryHarness(
+      previewBot,
+      this.sessions.agentEnv(previewBot),
+    );
     const commitMemory = this.automatic.prepareHarness(
-      memoryHarness(previewBot, this.sessions.agentEnv(previewBot)),
+      review.run,
+      review.reason,
     );
     for (const chat of this.chats.values())
       this.schedules.revokeScheduleGrant(chat);

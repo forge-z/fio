@@ -21,6 +21,9 @@ bots:
     timezone: Europe/Lisbon
     # Continuity summaries can be recalled for this many hours (default: 24).
     handoff_ttl_hours: 24
+    # This npx chat launcher does not enable model review in Auto mode.
+    # Set a trusted installed CLI in fio setup → Bots → Edit bot → Model review.
+    # memory_review: /usr/local/bin/claude
     channel:
       type: telegram
       token_env: TELEGRAM_BOT_TOKEN

@@ -14,6 +14,7 @@ import { canonicalPath, overlaps, type BotConfig } from "../config.js";
 import {
   completed,
   invocation,
+  ReviewFailure,
   supportsClaudeReview,
   supportsCodexReview,
   type Provider,
@@ -25,20 +26,50 @@ const adapters = new Map<string, Provider>([
   ["claude-agent-acp", "claude"],
 ]);
 
-export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
+const reviewProviders = new Map<string, Provider>([
+  ["pi", "pi"],
+  ["codex", "codex"],
+  ["claude", "claude"],
+]);
+
+export function resolveMemoryHarness(
+  bot: BotConfig,
+  env: Record<string, string>,
+) {
   const agent = { ...bot.agent };
   const { command, args } = agent;
-  const provider = adapters.get(basename(command));
-  if (!isAbsolute(command) || !provider || args.length) return;
-  if (provider === "claude" && !supportsClaudeReview(agent, env)) return;
-  if (provider === "codex" && !supportsCodexReview(agent, env)) return;
+  const selected = bot.memoryReview;
+  if (selected === "off") return { reason: "disabled in bot setup." };
+  const provider = selected
+    ? reviewProviders.get(basename(selected))
+    : adapters.get(basename(command));
+  if (
+    !provider ||
+    !isAbsolute(selected ?? command) ||
+    (!selected && args.length)
+  )
+    return { reason: "the chat launcher is not supported in Auto mode." };
+  if (selected) {
+    agent.model = undefined;
+    agent.effort = undefined;
+  }
+  if (provider === "claude" && !supportsClaudeReview(agent, env))
+    return {
+      reason:
+        "Claude review requires a configured Anthropic API key and compatible provider settings.",
+    };
+  if (provider === "codex" && !supportsCodexReview(agent, env))
+    return {
+      reason:
+        "Codex review requires CLI profile login without API keys or custom routing.",
+    };
   if (
     provider !== "pi" &&
     agent.model &&
     !/^[a-z0-9][a-z0-9._:/-]*$/i.test(agent.model)
   )
-    return;
-  const cli = join(dirname(command), provider);
+    return { reason: "the configured model name is not supported." };
+  const cli = selected ?? join(dirname(command), provider);
   // CLI login can live in its own profile, never expose an entire HOME.
   const codexHome =
     provider === "codex"
@@ -58,7 +89,10 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
   try {
     const workspace = canonicalPath(agent.cwd);
     const temp = canonicalPath(tmpdir());
-    if (overlaps(workspace, temp) && temp.startsWith(workspace)) return;
+    if (overlaps(workspace, temp) && temp.startsWith(workspace))
+      return {
+        reason: "the review temp directory must be outside the bot workspace.",
+      };
     if (
       (profile &&
         (!isAbsolute(profile) ||
@@ -66,35 +100,44 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
           overlaps(workspace, canonicalPath(profile)))) ||
       !safeProfile()
     )
-      return;
-    for (const path of [command, cli]) {
+      return {
+        reason:
+          "the Codex profile must be separate from HOME and the workspace, without config.toml or global instructions.",
+      };
+    for (const path of selected ? [cli] : [command, cli]) {
       if (overlaps(workspace, path) || overlaps(workspace, canonicalPath(path)))
-        return;
-      if (!statSync(path).isFile()) return;
+        return {
+          reason:
+            "the reviewer and its executable must be outside the bot workspace.",
+        };
+      if (!statSync(path).isFile())
+        return { reason: "the review executable is not a regular file." };
       accessSync(path, constants.X_OK);
     }
   } catch {
-    return;
+    return {
+      reason: "the review executable or profile is missing or inaccessible.",
+    };
   }
   const run = async (prompt: string, signal: AbortSignal) => {
     if (signal.aborted || !safeProfile())
-      throw new Error("Memory harness failed.");
+      throw new ReviewFailure("configuration");
     const cwd = mkdtempSync(join(tmpdir(), "fio-memory-"));
     try {
       return await new Promise<string>((resolve, reject) => {
         const options = invocation(provider, agent, env, cwd, profile);
-        if (!options) throw new Error("Memory harness failed.");
+        if (!options) throw new ReviewFailure("configuration");
         const child = spawn(cli, options.args, {
           cwd,
           env: options.env,
-          stdio: ["pipe", "pipe", "ignore"],
+          stdio: ["pipe", "pipe", "pipe"],
           detached: true,
         });
         const chunks: Buffer[] = [];
-        let failed = false;
-        const fail = () => {
+        let failed: ReviewFailure | undefined;
+        const fail = (reason: ReviewFailure) => {
           if (failed) return;
-          failed = true;
+          failed = reason;
           if (child.pid) {
             try {
               process.kill(-child.pid, "SIGKILL");
@@ -103,21 +146,40 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
             }
           }
         };
+        const ioFailure = () => fail(new ReviewFailure("launch"));
+        const abort = () => fail(new ReviewFailure("timeout"));
+        const diagnostics: Buffer[] = [];
+        let diagnosticBytes = 0;
+        child.stderr.on("data", (chunk: Buffer) => {
+          const kept = chunk.subarray(0, 4096 - diagnosticBytes);
+          if (!kept.length) return;
+          diagnostics.push(kept);
+          diagnosticBytes += kept.length;
+        });
         let bytes = 0;
         child.stdout.on("data", (chunk: Buffer) => {
           bytes += chunk.length;
-          if (bytes > 65536) fail();
+          if (bytes > 65536) fail(new ReviewFailure("limit"));
           else chunks.push(chunk);
         });
-        child.on("error", fail);
-        child.stdin.on("error", fail);
-        child.stdout.on("error", fail);
-        const timeout = setTimeout(fail, 30_000);
-        signal.addEventListener("abort", fail, { once: true });
+        child.on("error", ioFailure);
+        child.stdin.on("error", ioFailure);
+        child.stdout.on("error", ioFailure);
+        child.stderr.on("error", ioFailure);
+        const timeout = setTimeout(abort, 30_000);
+        signal.addEventListener("abort", abort, { once: true });
         child.on("close", (code) => {
           clearTimeout(timeout);
-          signal.removeEventListener("abort", fail);
-          if (!failed && code === 0) {
+          signal.removeEventListener("abort", abort);
+          if (failed) return reject(failed);
+          if (
+            code !== 0 &&
+            /\b(?:no api key (?:found|configured)|not authenticated|not logged in|authentication failed)\b/i.test(
+              Buffer.concat(diagnostics).toString(),
+            )
+          )
+            return reject(new ReviewFailure("authentication"));
+          if (code === 0) {
             try {
               const output = completed(
                 provider,
@@ -128,7 +190,7 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
               /* Discard malformed events and potentially private diagnostics. */
             }
           }
-          reject(new Error("Memory harness failed."));
+          reject(new ReviewFailure(code === 0 ? "output" : "execution"));
         });
         child.stdin.end(prompt);
       });
@@ -136,5 +198,7 @@ export function memoryHarness(bot: BotConfig, env: Record<string, string>) {
       rmSync(cwd, { recursive: true, force: true });
     }
   };
-  return Object.assign(run, { rank: provider === "pi" ? undefined : run });
+  return {
+    run: Object.assign(run, { rank: provider === "pi" ? undefined : run }),
+  };
 }

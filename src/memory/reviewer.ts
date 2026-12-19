@@ -3,6 +3,28 @@ import type { AgentConfig } from "../config.js";
 
 export type Provider = "pi" | "codex" | "claude";
 
+const reviewFailures = {
+  authentication:
+    "Authentication failed. Check the reviewer CLI's login or API key.",
+  configuration: "The reviewer's isolation settings are no longer compatible.",
+  launch: "The reviewer executable could not be started or contacted.",
+  output: "The reviewer did not return a valid text-only result.",
+  limit: "The reviewer exceeded the output limit.",
+  timeout: "The reviewer timed out.",
+  execution:
+    "The reviewer exited unsuccessfully. Check its login and model configuration.",
+  storage: "Fio could not save the review result.",
+} as const;
+
+export class ReviewFailure extends Error {
+  constructor(reason: keyof typeof reviewFailures) {
+    super("Memory harness failed.");
+    this.detail = reviewFailures[reason];
+  }
+
+  readonly detail: string;
+}
+
 // Only accept ACP restrictions also enforced by the isolated CLI. Unknown
 // settings may select a provider, profile or endpoint that review would skip.
 function restrictiveConfig(raw: string) {

@@ -14,6 +14,8 @@ In an authorized direct conversation, automatic memory is scoped by bot, channel
 | Clear searchable history | `/recall clear`                                        | Removes transcript entries but keeps derived facts.                                                                                                                                       |
 | Remove private records   | `/forget violet`, `/forget all`                        | Delete matching or all automatic facts (including inactive revisions) and transcript entries for this identity, plus recorded handoff summaries for this bot and chat, even while paused. |
 
+`/memory` and `/memory status` show transcript capture, local fact extraction and optional model review separately. “No automatic facts” does not mean capture is off. Try sending a fresh, non-forwarded message like “Prefiro café sem açúcar.” in the bot's private chat. Fio can learn that preference without the agent writing a file or calling a tool. `/recall user café` checks the transcript independently.
+
 For handoffs, `/forget <words>` matches the summary text and removes both the database record and its Markdown file. `/forget all` removes all recorded handoffs in the requesting chat, including expired ones. `/recall clear` and `/memory off` do not erase handoffs. These controls do not erase provider records, native sessions, shared notes, delivery records or backups. Never use chat to transmit secrets.
 
 ## Correct a recurring Telegram task
@@ -46,7 +48,13 @@ When the owner describes how they recurrently carry out a named task, for exampl
 
 ## Model review: isolation and cost
 
-Review runs in the background. Relay never waits for it to answer the owner. The configured adapter must be an absolute executable with no extra arguments and a matching executable beside it, both outside the workspace. Each call uses a temporary working directory and stdin. No ACP session, shared memory server, persona or provider fallback participates.
+Review runs in the background. Relay never waits for it to answer the owner. In `fio setup` → **Bots** → **Edit bot** → **Model review**, choose:
+
+- **Auto** (default): use a supported chat adapter configured as an absolute executable without arguments, with its matching CLI installed beside it. Both must be outside the workspace.
+- **Installed CLI**: enter the absolute path to a trusted, locally installed `codex`, `claude` or `pi` executable outside the workspace. This works with `npx` and other chat launchers without changing the chat harness. Fio never runs or installs a package through the chat launcher for review. The review CLI uses its own default model and effort and the compatible profile or credentials described below. Select this only if that provider may receive eligible private messages from this bot.
+- **Off**: disable model review for this bot, without disabling the transcript or local fact extraction.
+
+Save at each level and apply the changes. `fio doctor` lists model-review configuration for each bot. Each call uses a temporary working directory and stdin. No ACP session, shared memory server, persona or provider fallback participates.
 
 | Adapter            | Review CLI | Isolation and limitations                                                                                                                                                                                                                                                                                                                                                                          |
 | ------------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -61,7 +69,7 @@ Codex and Claude must emit a completed text-only event stream. Tool activity, un
 - At most one call per batch, 24 calls per bot in any rolling 24 hours (failures, timeouts and crashes included, never retried), 15 seconds apart, up to 6 queued messages and 3,000 bytes of new evidence, an optional episode of up to 3,000 bytes, an 8,000-byte prompt, 8,000 bytes of accepted output and a 15-second abort.
 - The prompt is serialized before anything is consumed. An oversized batch shrinks and leaves the rest queued; a single message that can never fit is dropped without spending a call. Each owner keeps at most 24 queued messages (the newest), and owners alternate.
 - Ordinary review inputs need at least 10 bytes and two words by Unicode segmentation. A short confirmation can complete an episode. All evidence must pass privacy filters.
-- `/memory status` shows only whether learning review is available and its static limit (at most 24 calls per 24 hours per bot). The budget and queue are shared by every private chat of the bot, so it reports no usage or outcome counters that could reveal another owner's activity.
+- `/memory` and `/memory status` show reviewer availability and any failure from this chat's latest review attempt. Fio reports a short reason, not raw CLI diagnostics. Outcomes reset on restart or a harness change. The budget and queue are shared by every private chat of the bot, so Fio reports no usage or outcomes from other owners.
 - Byte limits do not cap provider tokens or price. Both review and selection can incur provider charges.
 
 ### Checking automatic memory

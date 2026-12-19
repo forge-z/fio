@@ -82,6 +82,7 @@ export class AutomaticMemory {
     zone: string,
     private readonly warn: (line: string) => void,
     classify?: Reviewer,
+    private reviewOffReason = "no isolated classifier runner is configured.",
   ) {
     this.transcript = new Transcript(store.db);
     this.curator = new Curator(store, bot, zone);
@@ -195,7 +196,10 @@ export class AutomaticMemory {
     clearImmediate(this.work);
   }
 
-  prepareHarness(classify?: Reviewer): () => void {
+  prepareHarness(
+    classify?: Reviewer,
+    reason = "no isolated classifier runner is configured.",
+  ): () => void {
     if (this.closed) return () => {};
     const prepared =
       classify && !this.semantic
@@ -211,6 +215,7 @@ export class AutomaticMemory {
     return () => {
       if (this.closed) return;
       this.cancelRanking();
+      this.reviewOffReason = reason;
       this.rank = classify?.rank;
       this.windows.clear();
       if (prepared && !this.semantic) {
@@ -735,16 +740,37 @@ export class AutomaticMemory {
           );
         });
       }
-      if (!owner.enabled)
-        return "Automatic memory and transcript off. Use /memory on to resume or /forget all to erase.";
+      if (!owner.enabled) {
+        const controls = "Use /memory on to resume or /forget all to erase.";
+        if (command === "memory" && ["", "status"].includes(option))
+          return (
+            "Total Recall (transcript): off.\n" +
+            "Local facts: off.\n" +
+            "Learning review (model): off while memory is paused.\n" +
+            controls
+          );
+        return "Automatic memory and transcript off. " + controls;
+      }
       if (command === "recall") return this.search(scope, arg);
       if (!["", "status", "profile", "digest"].includes(option)) return USAGE;
       this.curator.curate(owner.id);
+      const header =
+        "Automatic memory on. Total Recall (transcript): up to 2,000 messages for 90 days.";
+      if (option === "profile" || option === "digest")
+        return header + "\n" + this.curator.show(owner.id, option);
+      const states =
+        header +
+        "\nLocal facts: on. Only clear statements you send here, such as preferences, standing instructions or decisions, can become local facts.\n" +
+        this.reviewStatus(owner.id);
+      if (option === "status") return states + "\n" + USAGE;
+      const facts = this.curator.show(owner.id, option);
       return (
-        "Automatic memory on. Total Recall keeps up to 2,000 messages for 90 days.\n" +
-        (option === "status"
-          ? USAGE + "\n" + this.reviewStatus()
-          : this.curator.show(owner.id, option))
+        states +
+        "\n\n" +
+        facts +
+        (facts === "No automatic facts."
+          ? " Only active facts from this chat appear here. Try a direct message like “Prefiro café sem açúcar.” Fio can learn it without the agent saving anything."
+          : "")
       );
     } catch {
       this.warn("Memory command failed.");
@@ -752,12 +778,18 @@ export class AutomaticMemory {
     }
   }
 
-  /** Availability and static limits only: the queue is shared by every owner of this bot. */
-  private reviewStatus() {
+  private reviewStatus(owner: number) {
     if (!this.semantic?.available)
-      return "Learning review: unavailable (no isolated classifier runner). Only explicit local wording becomes facts; procedures are not learned.";
+      return (
+        "Learning review: unavailable (off) — " +
+        this.reviewOffReason +
+        " To enable it, open fio setup → Bots → Edit bot → Model review."
+      );
+    const outcome = this.semantic.outcome(owner);
+    if (outcome) return "Learning review: last review failed — " + outcome;
     return (
       `Learning review: on, at most ${DAILY_CALLS} calls per 24h for this bot, shared by all its private chats.` +
+      (outcome === undefined ? " Model login not checked." : "") +
       (this.rank
         ? ` Procedure lookup: up to ${DAILY_CALLS} additional calls per 24h.`
         : "")
