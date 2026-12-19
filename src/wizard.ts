@@ -563,6 +563,7 @@ export async function editBot(
     const count = isSeq(servers) ? servers.items.length : 0;
     const teams = bot.get("teams");
     const tags = isSeq(teams) ? teams.toJSON().join(", ") : "";
+    const reviewer = bot.get("memory_review");
     const heading = creating
       ? `New bot\n1 - Name       ${name() ?? "Required"}`
       : `Bot · ${name()}`;
@@ -572,7 +573,7 @@ ${gatewayKey} - Gateway    ${gatewayLabel()}
 ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "None"}
 ${teamKey} - Team       ${tags || "None"}
 ${handoffKey} - Handoff TTL ${bot.get("handoff_ttl_hours") ?? DEFAULT_HANDOFF_TTL_HOURS} h
-${reviewKey} - Model review ${bot.get("memory_review") === "off" ? "Off" : bot.has("memory_review") ? "Installed CLI" : "Auto"}
+${reviewKey} - Model review ${reviewer === "off" ? "Off" : validMemoryReview(reviewer) ? reviewer : "Auto"}
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
@@ -642,7 +643,7 @@ ${SECTION_END}`);
     } else if (key === reviewKey) {
       const value = (
         await io.ask(
-          "Model review: auto uses a compatible chat harness; off disables review; or enter the absolute path to a trusted installed codex, claude or pi CLI (Enter keeps current)",
+          "Model review: enter auto, off or the absolute path to a trusted installed codex, claude or pi CLI. Bare names are not looked up on PATH; use command -v pi (or codex/claude) to find its path. Enter keeps current",
         )
       ).trim();
       if (!value) continue;
@@ -653,7 +654,7 @@ ${SECTION_END}`);
         bot.set("memory_review", selection);
       else {
         console.log(
-          "Enter auto, off or an absolute path ending in codex, claude or pi.",
+          "Enter auto, off or an absolute path ending in codex, claude or pi. Bare names are not looked up on PATH.",
         );
         continue;
       }

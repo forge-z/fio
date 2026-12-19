@@ -48,7 +48,7 @@ test("doctor lists a bot without a gateway in text and JSON", () =>
       const report = JSON.parse(json.stdout);
       assert.equal(report.config.status, "valid");
       assert.deepEqual(report.bots[0], {
-        bot: 1,
+        bot: "headless",
         enabled: true,
         configProblems: 0,
         gateway: "none",
@@ -70,7 +70,7 @@ test("doctor lists a bot without a gateway in text and JSON", () =>
       assert.match(text.stdout, /Model review: off .* launcher .* Auto mode/);
       assert.match(
         text.stdout,
-        /Bot #1 \(none\):\n  Missing environment variables: none/,
+        /Bot headless \(none\):\n  Missing environment variables: none/,
       );
     }
   }));
@@ -80,7 +80,7 @@ test("doctor is paste-safe in both formats and reads live and checkpointed SQLit
     const file = join(dir, "custom.yaml");
     const data = join(dir, "state");
     const sqlite = join(data, "fio.sqlite");
-    const botName = "private-bot-name";
+    const botName = "Worker";
     const privateText = "private message and OAuth credential " + SECRET;
     mkdirSync(data);
     writeFileSync(
@@ -194,7 +194,7 @@ test("doctor is paste-safe in both formats and reads live and checkpointed SQLit
         status: "present",
         gateways: [
           {
-            bot: 1,
+            bot: botName,
             gateway: "telegram",
             status: "degraded",
             reason: "recorded detail withheld",
@@ -262,6 +262,8 @@ test("doctor is paste-safe in both formats and reads live and checkpointed SQLit
     assert.match(result.stdout, /fio\.sqlite: readable/);
     assert.match(result.stdout, /Outbox: 1 pending, 2 sending \(1 stuck/);
     assert.match(result.stdout, /MCP #1: connected \(2 tools\)/);
+    assert.match(result.stdout, /Bot Worker \(telegram\): degraded/);
+    assert.match(result.stdout, /^Bot Worker \(telegram\):$/m);
     assert.doesNotMatch(
       result.stdout,
       /private[-.]|private message|do-not-leak|123456789/i,

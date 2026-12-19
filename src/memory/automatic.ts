@@ -761,7 +761,7 @@ export class AutomaticMemory {
       const states =
         header +
         "\nLocal facts: on. Only clear statements you send here, such as preferences, standing instructions or decisions, can become local facts.\n" +
-        this.reviewStatus();
+        this.reviewStatus(owner.id);
       if (option === "status") return states + "\n" + USAGE;
       const facts = this.curator.show(owner.id, option);
       return (
@@ -778,17 +778,18 @@ export class AutomaticMemory {
     }
   }
 
-  /** Availability and static limits only: the queue is shared by every owner of this bot. */
-  private reviewStatus() {
+  private reviewStatus(owner: number) {
     if (!this.semantic?.available)
       return (
         "Learning review: unavailable (off) — " +
         this.reviewOffReason +
         " To enable it, open fio setup → Bots → Edit bot → Model review."
       );
+    const outcome = this.semantic.outcome(owner);
+    if (outcome) return "Learning review: last review failed — " + outcome;
     return (
       `Learning review: on, at most ${DAILY_CALLS} calls per 24h for this bot, shared by all its private chats.` +
-      " Model login not checked." +
+      (outcome === undefined ? " Model login not checked." : "") +
       (this.rank
         ? ` Procedure lookup: up to ${DAILY_CALLS} additional calls per 24h.`
         : "")

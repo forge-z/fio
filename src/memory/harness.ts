@@ -14,6 +14,7 @@ import { canonicalPath, overlaps, type BotConfig } from "../config.js";
 import {
   completed,
   invocation,
+  ReviewFailure,
   supportsClaudeReview,
   supportsCodexReview,
   type Provider,
@@ -120,23 +121,23 @@ export function resolveMemoryHarness(
   }
   const run = async (prompt: string, signal: AbortSignal) => {
     if (signal.aborted || !safeProfile())
-      throw new Error("Memory harness failed.");
+      throw new ReviewFailure("configuration");
     const cwd = mkdtempSync(join(tmpdir(), "fio-memory-"));
     try {
       return await new Promise<string>((resolve, reject) => {
         const options = invocation(provider, agent, env, cwd, profile);
-        if (!options) throw new Error("Memory harness failed.");
+        if (!options) throw new ReviewFailure("configuration");
         const child = spawn(cli, options.args, {
           cwd,
           env: options.env,
-          stdio: ["pipe", "pipe", "ignore"],
+          stdio: ["pipe", "pipe", "pipe"],
           detached: true,
         });
         const chunks: Buffer[] = [];
-        let failed = false;
-        const fail = () => {
+        let failed: ReviewFailure | undefined;
+        const fail = (reason: ReviewFailure) => {
           if (failed) return;
-          failed = true;
+          failed = reason;
           if (child.pid) {
             try {
               process.kill(-child.pid, "SIGKILL");
@@ -145,21 +146,40 @@ export function resolveMemoryHarness(
             }
           }
         };
+        const ioFailure = () => fail(new ReviewFailure("launch"));
+        const abort = () => fail(new ReviewFailure("timeout"));
+        const diagnostics: Buffer[] = [];
+        let diagnosticBytes = 0;
+        child.stderr.on("data", (chunk: Buffer) => {
+          const kept = chunk.subarray(0, 4096 - diagnosticBytes);
+          if (!kept.length) return;
+          diagnostics.push(kept);
+          diagnosticBytes += kept.length;
+        });
         let bytes = 0;
         child.stdout.on("data", (chunk: Buffer) => {
           bytes += chunk.length;
-          if (bytes > 65536) fail();
+          if (bytes > 65536) fail(new ReviewFailure("limit"));
           else chunks.push(chunk);
         });
-        child.on("error", fail);
-        child.stdin.on("error", fail);
-        child.stdout.on("error", fail);
-        const timeout = setTimeout(fail, 30_000);
-        signal.addEventListener("abort", fail, { once: true });
+        child.on("error", ioFailure);
+        child.stdin.on("error", ioFailure);
+        child.stdout.on("error", ioFailure);
+        child.stderr.on("error", ioFailure);
+        const timeout = setTimeout(abort, 30_000);
+        signal.addEventListener("abort", abort, { once: true });
         child.on("close", (code) => {
           clearTimeout(timeout);
-          signal.removeEventListener("abort", fail);
-          if (!failed && code === 0) {
+          signal.removeEventListener("abort", abort);
+          if (failed) return reject(failed);
+          if (
+            code !== 0 &&
+            /\b(?:no api key (?:found|configured)|not authenticated|not logged in|authentication failed)\b/i.test(
+              Buffer.concat(diagnostics).toString(),
+            )
+          )
+            return reject(new ReviewFailure("authentication"));
+          if (code === 0) {
             try {
               const output = completed(
                 provider,
@@ -170,7 +190,7 @@ export function resolveMemoryHarness(
               /* Discard malformed events and potentially private diagnostics. */
             }
           }
-          reject(new Error("Memory harness failed."));
+          reject(new ReviewFailure(code === 0 ? "output" : "execution"));
         });
         child.stdin.end(prompt);
       });

@@ -69,7 +69,7 @@ Codex and Claude must emit a completed text-only event stream. Tool activity, un
 - At most one call per batch, 24 calls per bot in any rolling 24 hours (failures, timeouts and crashes included, never retried), 15 seconds apart, up to 6 queued messages and 3,000 bytes of new evidence, an optional episode of up to 3,000 bytes, an 8,000-byte prompt, 8,000 bytes of accepted output and a 15-second abort.
 - The prompt is serialized before anything is consumed. An oversized batch shrinks and leaves the rest queued; a single message that can never fit is dropped without spending a call. Each owner keeps at most 24 queued messages (the newest), and owners alternate.
 - Ordinary review inputs need at least 10 bytes and two words by Unicode segmentation. A short confirmation can complete an episode. All evidence must pass privacy filters.
-- `/memory status` shows only whether learning review is available and its static limit (at most 24 calls per 24 hours per bot). The budget and queue are shared by every private chat of the bot, so it reports no usage or outcome counters that could reveal another owner's activity.
+- `/memory` and `/memory status` show reviewer availability and any failure from this chat's latest review attempt. Fio reports a short reason, not raw CLI diagnostics. Outcomes reset on restart or a harness change. The budget and queue are shared by every private chat of the bot, so Fio reports no usage or outcomes from other owners.
 - Byte limits do not cap provider tokens or price. Both review and selection can incur provider charges.
 
 ### Checking automatic memory

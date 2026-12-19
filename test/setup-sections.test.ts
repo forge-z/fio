@@ -198,8 +198,9 @@ test("bot setup selects a local reviewer for an npx launcher and can turn it off
     const save = ["s", "s", "s"];
     const server = await restarts(file);
     try {
-      await drive(file, [...edit, "npx", "r", cli, ...save]);
+      await drive(file, [...edit, "pi", "r", cli, ...save]);
       assert.match(output.join("\n"), /Enter auto, off or an absolute path/);
+      assert.match(output.join("\n"), /Bare names are not looked up on PATH/);
       assert.match(
         output.join("\n"),
         /Model review configured \(login not checked\)/,
@@ -207,7 +208,9 @@ test("bot setup selects a local reviewer for an npx launcher and can turn it off
       const bot = () => loadConfig(file, {}).bots[0];
       assert.equal(bot().memoryReview, cli);
       assert.equal(bot().agent.command, "npx");
+      output.length = 0;
       await drive(file, [...edit, "off", ...save]);
+      assert.ok(output.join("\n").includes("r - Model review " + cli));
       assert.equal(bot().memoryReview, "off");
       await drive(file, [...edit, "auto", ...save]);
       assert.equal(bot().memoryReview, undefined);

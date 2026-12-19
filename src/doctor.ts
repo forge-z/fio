@@ -85,7 +85,7 @@ function time(value: unknown) {
   return new Date(value).toISOString();
 }
 
-function readReadiness(dataDir: string, indexByName: Map<string, number>) {
+function readReadiness(dataDir: string, names: ReadonlySet<string>) {
   let text: string;
   try {
     text = readFile(join(dataDir, "readiness.json"));
@@ -116,7 +116,7 @@ function readReadiness(dataDir: string, indexByName: Map<string, number>) {
       )
         throw new Error();
       return {
-        bot: indexByName.get(name) ?? null,
+        bot: names.has(name) ? name : null,
         gateway,
         status,
         reason: readinessReasons.has(reason) ? reason : HIDDEN,
@@ -431,7 +431,7 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
   return Promise.all(
     config.bots.map(async (bot, index) => {
       const summary = {
-        bot: index + 1,
+        bot: /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(bot.name) ? bot.name : null,
         enabled: bot.enabled,
         configProblems: config.errors[index].length,
         gateway: bot.channel?.type ?? "none",
@@ -468,18 +468,17 @@ async function diagnose(file: string, env: NodeJS.ProcessEnv) {
   const dataDir = resolve(dirname(file), env.FIO_DATA_DIR ?? "data");
   const result = configStatus(file, env);
   const config = "config" in result ? result.config : undefined;
-  const indexes = new Map(
-    config?.bots.map(({ name }, index) => [name, index + 1]),
-  );
+  const bots = await checkBots(config, env);
+  const names = new Set(bots.flatMap(({ bot }) => (bot ? [bot] : [])));
   return {
     config: {
       status: result.status,
       ...("issue" in result ? { issue: result.issue } : {}),
       mcpPrivateHosts: result.privateHosts,
     },
-    readiness: readReadiness(dataDir, indexes),
+    readiness: readReadiness(dataDir, names),
     sqlite: readDatabase(dataDir, Date.now()),
-    bots: await checkBots(config, env),
+    bots,
   };
 }
 
@@ -494,7 +493,7 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
   ];
   for (const entry of readiness.gateways)
     lines.push(
-      `  ${entry.bot === null ? "Unmatched bot" : `Bot #${entry.bot}`} (${entry.gateway}): ${entry.status} (${entry.reason}, since ${entry.since})`,
+      `  ${entry.bot === null ? "Unmatched bot" : `Bot ${entry.bot}`} (${entry.gateway}): ${entry.status} (${entry.reason}, since ${entry.since})`,
     );
   lines.push(`fio.sqlite: ${sqlite.status}`);
   if (sqlite.status === "readable") {
@@ -521,7 +520,7 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
   }
   for (const bot of bots) {
     lines.push(
-      `Bot #${bot.bot} (${bot.gateway}${bot.enabled ? "" : ", disabled"}):`,
+      `Bot ${bot.bot ?? "(invalid name)"} (${bot.gateway}${bot.enabled ? "" : ", disabled"}):`,
     );
     lines.push(
       `  Missing environment variables: ${bot.missingEnv.join(", ") || "none"}`,

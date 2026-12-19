@@ -12,7 +12,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { botDefaults } from "../src/config.js";
 import { resolveMemoryHarness } from "../src/memory/harness.js";
-import { completed, invocation } from "../src/memory/reviewer.js";
+import {
+  completed,
+  invocation,
+  ReviewFailure,
+} from "../src/memory/reviewer.js";
 
 const memoryHarness = (...args: Parameters<typeof resolveMemoryHarness>) =>
   resolveMemoryHarness(...args).run;
@@ -246,6 +250,22 @@ test("failed CLI discards diagnostics and partial results", async (t) => {
   await assert.rejects(
     memoryHarness(bot, env)!("synthetic", new AbortController().signal),
     { message: "Memory harness failed." },
+  );
+});
+
+test("reviewer authentication failures expose only a fixed diagnostic", async (t) => {
+  const { bot, env } = fixture(
+    t,
+    'console.error("No API key found for provider synthetic-private");process.exitCode=1',
+  );
+  await assert.rejects(
+    memoryHarness(bot, env)!("synthetic", new AbortController().signal),
+    (error: unknown) => {
+      assert.ok(error instanceof ReviewFailure);
+      assert.match(error.detail, /Authentication failed/);
+      assert.doesNotMatch(error.detail, /synthetic-private/);
+      return true;
+    },
   );
 });
 

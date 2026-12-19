@@ -807,7 +807,7 @@ test("scheduled tasks never receive a learned procedure body", async (t) => {
   );
 });
 
-test("/memory status reports only availability and static limits, never activity from other owners", async (t) => {
+test("/memory reports the latest review failure only to the affected owner and clears it after success", async (t) => {
   const ctx = setup(t);
   const before = ctx.memory.command(msg("/memory status", "43"))!;
   assert.match(before, /Learning review: on, at most 24 calls per 24h/);
@@ -815,10 +815,24 @@ test("/memory status reports only availability and static limits, never activity
   job.finish("not json");
   await ctx.settle();
   assert.equal(ctx.memory.command(msg("/memory status", "43"))!, before);
-  const status = ctx.memory.command(msg("/memory status"))!;
+  for (const command of ["/memory", "/memory status"]) {
+    const status = ctx.memory.command(msg(command))!;
+    assert.match(status, /last review failed .* valid text-only result/);
+    assert.doesNotMatch(
+      status,
+      /Model login not checked|not json|ritual|Worker/,
+    );
+  }
+  const next = await ctx.dispatch("Prefiro respostas curtas.");
+  next.finish("[]");
+  await ctx.settle();
+  assert.match(
+    ctx.memory.command(msg("/memory status"))!,
+    /Learning review: on/,
+  );
   assert.doesNotMatch(
-    status,
-    /\d+ of 24|committed|rejected|failed|timeouts|stale|ritual|Worker/,
+    ctx.memory.command(msg("/memory"))!,
+    /last review failed|Model login not checked/,
   );
   const store = new Store(":memory:");
   const plain = new AutomaticMemory(
