@@ -20,15 +20,16 @@ import {
   describeHarnesses,
   formatTelegramHarnessList,
   harnessPickerChoicesAsync,
+  harnessKey,
   HarnessSwitchError,
   prepareSwitch,
+  type HarnessPickerState,
 } from "../harness-switch.js";
 import { SwitchBusy, type HarnessSwitchRequest } from "../restart.js";
 import {
   BUSY_SWITCH,
   MENU_TTL_MS,
   type ChatState,
-  type HarnessMenu,
   type RelayOptions,
 } from "./types.js";
 
@@ -46,6 +47,7 @@ export interface HarnessHost {
   currentTemporaryOffer(chatId: string): symbol | undefined;
   say(chat: ChatState, text: string): number;
   notify(chat: ChatState, text: string): void;
+  openModelOptions(chat: ChatState, messageId?: string): void;
   schedule(chat: ChatState, task: () => Promise<void>, busy?: boolean): void;
   pinChat(chat: ChatState): () => void;
 }
@@ -61,17 +63,13 @@ export class HarnessController {
     HarnessSwitchRequest,
     { key: string; consent: symbol }
   >();
-  private harnessMenu?: HarnessMenu;
-  private harnessMenuGen = 0;
+  private readonly pickerGenerations = new WeakMap<ChatState, symbol>();
+  private switchGeneration = 0;
   private waHarnessConfirm?: WhatsAppHarnessConfirm;
   private waHarnessConfirmGen = 0;
   private cancelSwitch?: () => void;
 
   constructor(private readonly host: HarnessHost) {}
-
-  get activePicker() {
-    return this.harnessMenu;
-  }
 
   get activeConfirm() {
     return this.waHarnessConfirm;
@@ -97,8 +95,7 @@ export class HarnessController {
   }
 
   clearMenusAfterSwitch() {
-    this.harnessMenu = undefined;
-    this.harnessMenuGen++;
+    this.switchGeneration++;
     this.clearWhatsAppHarnessConfirm();
   }
 
@@ -378,6 +375,7 @@ export class HarnessController {
     displayLabel?: string,
     transfer?: { key: string; consent: symbol },
     guard?: () => boolean,
+    onSwitched?: () => void,
   ) {
     const control = this.host.options.harness;
     if (!control) {
@@ -523,6 +521,7 @@ export class HarnessController {
                   this.host.allowedWhatsAppOwner(chat.chatId)
                 )
                   this.host.notify(chat, text);
+                if (!this.host.isStopped()) onSwitched?.();
               },
               (error: unknown) => {
                 if (
@@ -553,25 +552,77 @@ export class HarnessController {
     });
   }
 
+  async showModelPicker(chat: ChatState, messageId?: string) {
+    const canSwitch =
+      this.host.bot.channel?.type === "telegram" &&
+      this.host.bot.channel.allowedUserIds.length === 1;
+    await this.showHarnessPicker(
+      chat,
+      canSwitch ? this.telegramPickerOptions() : undefined,
+      messageId,
+      true,
+    );
+  }
+
+  private telegramPickerOptions() {
+    const control = this.host.options.harness;
+    if (!control) return;
+    return {
+      configFile: control.configFile,
+      bot: this.host.bot.name,
+      env: this.host.options.env ?? process.env,
+      accountsDir: control.accountsDir,
+    };
+  }
+
+  private startPickerAction(chat: ChatState) {
+    chat.harnessMenu = undefined;
+    const generation = Symbol();
+    const switchGeneration = this.switchGeneration;
+    this.pickerGenerations.set(chat, generation);
+    return () =>
+      !this.host.isStopped() &&
+      switchGeneration === this.switchGeneration &&
+      this.pickerGenerations.get(chat) === generation;
+  }
+
   private async showHarnessPicker(
     chat: ChatState,
-    options: {
-      configFile: string;
-      bot: string;
-      env: Record<string, string | undefined>;
-      accountsDir?: string;
-    },
+    options: ReturnType<HarnessController["telegramPickerOptions"]>,
     messageId?: string,
+    modelPicker = false,
   ) {
-    this.harnessMenu = undefined;
-    const gen = ++this.harnessMenuGen;
-    const state = await harnessPickerChoicesAsync(options);
-    if (this.host.isStopped() || gen !== this.harnessMenuGen) return;
+    const active = this.startPickerAction(chat);
+    let state: HarnessPickerState | undefined;
+    if (options) {
+      try {
+        state = await harnessPickerChoicesAsync(options);
+      } catch (error) {
+        if (!modelPicker) throw error;
+      }
+    }
+    if (!active()) return;
+    const currentKey =
+      state?.currentKey ??
+      harnessKey(this.host.bot.agent, options?.accountsDir);
+    state ??= { bot: this.host.bot.name, currentKey, options: [] };
+    if (modelPicker && !state.options.some((choice) => choice.current)) {
+      state.options.push({
+        key: currentKey,
+        label: "Current harness",
+        current: true,
+        selector: "",
+        target: "",
+        legacy: false,
+      });
+    }
     if (!this.host.channel.showMenu) {
-      if (!messageId) this.host.say(chat, formatTelegramHarnessList(state));
+      if (modelPicker) this.host.openModelOptions(chat);
+      else if (!messageId)
+        this.host.say(chat, formatTelegramHarnessList(state));
       return;
     }
-    const view = harnessPickerMenu(state);
+    const view = harnessPickerMenu(state, modelPicker);
     try {
       const id = await this.host.channel.showMenu(
         chat.chatId,
@@ -579,9 +630,9 @@ export class HarnessController {
         view.rows,
         messageId,
       );
-      if (this.host.isStopped() || gen !== this.harnessMenuGen) return;
-      this.harnessMenu = {
-        chatId: chat.chatId,
+      if (!active()) return;
+      chat.harnessMenu = {
+        modelPicker,
         messageId: id,
         botId: this.host.channel.telegramBotId,
         currentKey: state.currentKey,
@@ -589,29 +640,30 @@ export class HarnessController {
         actions: view.actions,
       };
     } catch {
-      if (!messageId) this.host.say(chat, formatTelegramHarnessList(state));
+      if (!active()) return;
+      if (modelPicker) this.host.openModelOptions(chat);
+      else if (!messageId)
+        this.host.say(chat, formatTelegramHarnessList(state));
     }
   }
 
   clickHarness(chat: ChatState, message: InboundMessage, token: string) {
-    const menu = this.harnessMenu;
+    const menu = chat.harnessMenu;
     if (
       !menu ||
-      menu.chatId !== message.chatId ||
       menu.messageId !== message.messageId ||
       menu.botId !== message.telegramCallbackBotId
     )
       return;
     const action = menu.actions.get(token);
     if (!action) return;
-    if (this.host.now() >= menu.expiresAt) {
-      this.harnessMenu = undefined;
-      this.harnessMenuGen++;
+    const active = this.startPickerAction(chat);
+    if (this.host.now() >= menu.expiresAt) return;
+    const showMenu = this.host.channel.showMenu?.bind(this.host.channel);
+    if (action.kind === "models") {
+      this.host.openModelOptions(chat, menu.messageId);
       return;
     }
-    this.harnessMenu = undefined;
-    const gen = ++this.harnessMenuGen;
-    const showMenu = this.host.channel.showMenu?.bind(this.host.channel);
     if (action.kind === "close") {
       void showMenu?.(
         chat.chatId,
@@ -621,24 +673,26 @@ export class HarnessController {
       ).catch(() => {});
       return;
     }
-    const control = this.host.options.harness;
-    if (!control) return;
-    const options = {
-      configFile: control.configFile,
-      bot: this.host.bot.name,
-      env: this.host.options.env ?? process.env,
-      accountsDir: control.accountsDir,
-    };
+    if (
+      this.host.bot.channel?.type !== "telegram" ||
+      this.host.bot.channel.allowedUserIds.length !== 1
+    )
+      return;
+    const options = this.telegramPickerOptions();
+    if (!options) return;
     if (action.kind === "back") {
-      return this.showHarnessPicker(chat, options, menu.messageId).catch(
-        () => {},
-      );
+      return this.showHarnessPicker(
+        chat,
+        options,
+        menu.messageId,
+        menu.modelPicker,
+      ).catch(() => {});
     }
     // Bind the confirmation to the chat as it was when the target was picked.
     const lastInputId = chat.lastInputId;
     return harnessPickerChoicesAsync(options).then(
-      (state) => {
-        if (this.host.isStopped() || gen !== this.harnessMenuGen) return;
+      async (state) => {
+        if (!active()) return;
         const matched =
           state.currentKey === menu.currentKey
             ? state.options.find(
@@ -657,13 +711,16 @@ export class HarnessController {
               action.consent !== this.host.currentTemporaryOffer(chat.chatId)))
         ) {
           if (action.kind === "pick")
-            return this.showHarnessPicker(chat, options, menu.messageId).catch(
-              () => {},
-            );
+            return this.showHarnessPicker(
+              chat,
+              options,
+              menu.messageId,
+              menu.modelPicker,
+            ).catch(() => {});
           else
             void showMenu?.(
               chat.chatId,
-              `Harness · ${state.bot}\nSelection changed. Run /harness again.`,
+              `Harness · ${state.bot}\nSelection changed. Run ${menu.modelPicker ? "/model" : "/harness"} again.`,
               [],
               menu.messageId,
             ).catch(() => {});
@@ -678,10 +735,10 @@ export class HarnessController {
           );
           return showMenu(chat.chatId, view.text, view.rows, menu.messageId)
             .then((id) => {
-              if (this.host.isStopped() || gen !== this.harnessMenuGen) return;
-              this.harnessMenu = {
+              if (!active()) return;
+              chat.harnessMenu = {
                 lastInputId,
-                chatId: chat.chatId,
+                modelPicker: menu.modelPicker,
                 messageId: id,
                 botId: this.host.channel.telegramBotId,
                 currentKey: state.currentKey,
@@ -691,6 +748,20 @@ export class HarnessController {
             })
             .catch(() => {});
         }
+        const switching = showMenu?.(
+          chat.chatId,
+          `Harness · ${state.bot}\nSwitching to ${matched.label}…`,
+          [],
+          menu.messageId,
+        ).catch(() => {});
+        const modelGuard = () =>
+          active() &&
+          menu.lastInputId === chat.lastInputId &&
+          !this.host.currentTemporaryOffer(chat.chatId);
+        if (menu.modelPicker) {
+          await switching;
+          if (!modelGuard()) return;
+        }
         this.harnessCommand(
           chat,
           `use ${matched.target}`,
@@ -698,19 +769,17 @@ export class HarnessController {
           action.consent
             ? { key: matched.key, consent: action.consent }
             : undefined,
+          menu.modelPicker ? modelGuard : undefined,
+          menu.modelPicker
+            ? () => this.host.openModelOptions(chat, menu.messageId)
+            : undefined,
         );
-        void showMenu?.(
-          chat.chatId,
-          `Harness · ${state.bot}\nSwitching to ${matched.label}…`,
-          [],
-          menu.messageId,
-        ).catch(() => {});
       },
       () => {
-        if (this.host.isStopped() || gen !== this.harnessMenuGen) return;
+        if (!active()) return;
         void showMenu?.(
           chat.chatId,
-          `Harness · ${this.host.bot.name}\nSelection unavailable. Run /harness again.`,
+          `Harness · ${this.host.bot.name}\nSelection unavailable. Run ${menu.modelPicker ? "/model" : "/harness"} again.`,
           [],
           menu.messageId,
         ).catch(() => {});

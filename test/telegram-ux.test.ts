@@ -144,6 +144,8 @@ async function relayChat(
     botName: bot.name,
     token: TOKEN,
     allowedUserIds: [OWNER, 2002],
+    menu: bot.channel?.type === "telegram" ? bot.channel.menu : undefined,
+    skillsEnabled: bot.skills?.enabled,
     store,
     fetchImpl: tg.fetchImpl,
     autoPoll: false,
@@ -1179,22 +1181,15 @@ test("command menus sync per scope, only change what differs and clear stale rec
       .sort((a, b) =>
         JSON.stringify(a.target) < JSON.stringify(b.target) ? -1 : 1,
       );
-  const everywhere = ["new", "stop", "remember", "status", "help", "skill"];
+  const everywhere = ["start", "stop", "status", "help"];
   const privately = [
     "model",
     "thinking",
-    "harness",
-    "crons",
-    "new",
+    "menu",
+    "start",
     "stop",
-    "remember",
-    "recall",
-    "forget",
-    "memory",
     "status",
-    "telemetry",
     "help",
-    "skill",
   ];
   assert.deepEqual(writes(), [
     {
@@ -1271,12 +1266,13 @@ test("every menu command is handled by Fio and appears in /help", async () => {
           )!.body.commands as { command: string }[]
         ).map((item) => item.command);
       const group = { id: -100888, type: "supergroup" };
-      assert.ok(listed("all_private_chats").includes("harness"));
+      assert.ok(!listed("all_private_chats").includes("harness"));
       assert.ok(!listed("all_group_chats").includes("harness"));
       for (const command of listed("all_private_chats"))
         await h.deliver(update({ text: `/${command}` }));
       for (const command of listed("all_group_chats"))
         await h.deliver(update({ chat: group, text: `/${command}` }));
+      await h.deliver(update({ text: "/harness" }));
       // /new may ask the agent for its own handoff; no command is a user turn.
       assert.deepEqual(
         prompts(dir)
@@ -1302,6 +1298,159 @@ test("every menu command is handled by Fio and appears in /help", async () => {
       );
     } finally {
       await h.close();
+    }
+  });
+});
+
+test("inline command menu respects mode and skills, and keeps Status and Help last", async () => {
+  await withDir("fio-ux-inline-menu-", async (dir) => {
+    for (const [menu, enabled] of [
+      ["essential", true],
+      ["complete", false],
+      ["complete", true],
+    ] as const) {
+      const h = await relayChat(
+        dir,
+        {},
+        {
+          channel: {
+            type: "telegram",
+            tokenEnv: "BOT_TOKEN",
+            allowedUserIds: [OWNER, 2002],
+            menu,
+          },
+          skills: { enabled, root: dir, catalog: [] },
+        },
+      );
+      const labels = (call: Call) =>
+        (
+          call.body.reply_markup as {
+            inline_keyboard: { text: string; callback_data: string }[][];
+          }
+        ).inline_keyboard.flat();
+      try {
+        const registered = h.tg.calls.find(
+          (call) =>
+            call.method === "setMyCommands" &&
+            (call.body.scope as { type: string }).type === "all_private_chats",
+        )!.body.commands as { command: string }[];
+        assert.deepEqual(
+          registered.slice(-2).map(({ command }) => command),
+          ["status", "help"],
+        );
+        assert.equal(
+          registered.some(({ command }) => command === "skill"),
+          menu === "complete" && enabled,
+        );
+
+        await h.deliver(update({ text: "/menu" }));
+        const opened = h.tg
+          .sends()
+          .find((call) => call.body.text === "Fio menu")!;
+        const main = labels(opened);
+        const messageId = 1;
+        assert.deepEqual(
+          main.map(({ text }) => text),
+          [
+            "Model",
+            "Thinking",
+            "Session",
+            ...(menu === "complete" ? ["Memory", "Tools"] : []),
+            "Status",
+            "Help",
+          ],
+        );
+        await h.deliver(
+          press(
+            main.find(({ text }) => text === "Session")!.callback_data,
+            messageId,
+          ),
+        );
+        const session = h.tg.calls.findLast(
+          (call) => call.method === "editMessageText",
+        )!;
+        assert.deepEqual(
+          labels(session).map(({ text }) => text),
+          [
+            "Start",
+            "Stop",
+            ...(menu === "complete" ? ["New"] : []),
+            "← Menu",
+            "Status",
+            "Help",
+          ],
+        );
+        await h.deliver(
+          press(
+            labels(session).find(({ text }) => text === "Start")!.callback_data,
+            messageId,
+          ),
+        );
+        assert.match(String(h.tg.sends().at(-1)!.body.text), /Welcome to Fio/);
+        await h.deliver(
+          press(
+            labels(session).find(({ text }) => text === "← Menu")!
+              .callback_data,
+            messageId,
+          ),
+        );
+        if (menu === "complete") {
+          const root = h.tg.calls.findLast(
+            (call) => call.method === "editMessageText",
+          )!;
+          const tools = labels(root).find(({ text }) => text === "Tools")!;
+          await h.deliver(press(tools.callback_data, messageId));
+          const category = h.tg.calls.findLast(
+            (call) => call.method === "editMessageText",
+          )!;
+          assert.equal(category.body.text, "Fio menu · Tools");
+          assert.deepEqual(
+            labels(category).map(({ text }) => text),
+            [
+              "Crons",
+              "Telemetry",
+              ...(enabled ? ["Skill"] : []),
+              "← Menu",
+              "Status",
+              "Help",
+            ],
+          );
+          await h.deliver(
+            press(
+              labels(category).find(({ text }) => text === "← Menu")!
+                .callback_data,
+              messageId,
+            ),
+          );
+        }
+        const current = h.tg.calls.findLast(
+          (call) => call.body.text === "Fio menu" && call.body.reply_markup,
+        )!;
+        const model = labels(current).find(({ text }) => text === "Model")!;
+        await h.deliver(
+          press(model.callback_data, messageId, OWNER, {
+            from: { id: 999999, is_bot: true },
+          }),
+        );
+        assert.ok(
+          !h.tg
+            .sends()
+            .some((call) =>
+              String(call.body.text).includes("Choose a harness"),
+            ),
+        );
+        await h.deliver(press(model.callback_data, messageId));
+        assert.ok(
+          h.tg
+            .sends()
+            .some((call) =>
+              String(call.body.text).includes("Choose a harness"),
+            ),
+        );
+        assert.deepEqual(prompts(dir), []);
+      } finally {
+        await h.close();
+      }
     }
   });
 });

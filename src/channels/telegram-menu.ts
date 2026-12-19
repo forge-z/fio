@@ -4,10 +4,11 @@ import type {
   HarnessPickerOption,
   HarnessPickerState,
 } from "../harness-switch.js";
+import type { CommandName, TelegramMenuEntry } from "../relay/commands.js";
 import type { InlineKeyboard } from "./channel.js";
 
 const PAGE_SIZE = 8;
-type Action = { value: string } | { page: number } | "cancel";
+type Action = { value: string } | { page: number } | "back" | "cancel";
 
 export type HarnessMenuAction =
   | {
@@ -26,6 +27,7 @@ export type HarnessMenuAction =
       label: string;
     }
   | { kind: "back" }
+  | { kind: "models" }
   | { kind: "close" };
 
 export function buttonFactory<T>(prefix = "") {
@@ -38,10 +40,55 @@ export function buttonFactory<T>(prefix = "") {
   return { actions, button };
 }
 
+const COMMAND_CATEGORIES = {
+  Session: ["start", "stop", "new"],
+  Memory: ["remember", "recall", "forget", "memory"],
+  Tools: ["crons", "telemetry", "skill"],
+} as const satisfies Record<string, readonly CommandName[]>;
+
+export type CommandCategory = keyof typeof COMMAND_CATEGORIES;
+type CommandMenuAction =
+  { command: CommandName } | { category?: CommandCategory };
+
+export function commandMenu(
+  entries: readonly TelegramMenuEntry[],
+  category?: CommandCategory,
+) {
+  const { actions, button } = buttonFactory<CommandMenuAction>("menu:");
+  const rows: InlineKeyboard = [];
+  const commands = new Set(entries.map((item) => item.command));
+  const buttons = (names: readonly CommandName[]) =>
+    names
+      .filter((name) => commands.has(name))
+      .map((command) =>
+        button(command[0]!.toUpperCase() + command.slice(1), { command }),
+      );
+  if (category) {
+    for (const action of buttons(COMMAND_CATEGORIES[category]))
+      rows.push([action]);
+    rows.push([button("← Menu", {})]);
+  } else {
+    const primary = buttons(["model", "thinking"]);
+    if (primary.length) rows.push(primary);
+    for (const name of Object.keys(COMMAND_CATEGORIES) as CommandCategory[]) {
+      const members: readonly CommandName[] = COMMAND_CATEGORIES[name];
+      if (members.some((command) => commands.has(command)))
+        rows.push([button(name, { category: name })]);
+    }
+  }
+  rows.push(buttons(["status", "help"]));
+  return {
+    text: category ? `Fio menu · ${category}` : "Fio menu",
+    rows,
+    actions,
+  };
+}
+
 export function selectionMenu(
   field: keyof Choices,
   option: NonNullable<ReturnType<typeof selector>>,
   page = 0,
+  modelPicker = false,
 ) {
   const { actions, button } = buttonFactory<Action>();
   const pages = Math.ceil(option.items.length / PAGE_SIZE);
@@ -59,29 +106,46 @@ export function selectionMenu(
   if (page > 0) nav.push(button("← Previous", { page: page - 1 }));
   if (page + 1 < pages) nav.push(button("Next →", { page: page + 1 }));
   if (nav.length) rows.push(nav);
-  rows.push([button("Cancel", "cancel")]);
+  rows.push([
+    ...(modelPicker ? [button("← Harness", "back")] : []),
+    button("Cancel", "cancel"),
+  ]);
   const count = pages > 1 ? ` · ${page + 1}/${pages}` : "";
   const text = `Current ${field}: ${option.current}\nChoose ${field}${count}`;
   return { text, rows, actions };
 }
 
-export function harnessPickerMenu(state: HarnessPickerState) {
+export function harnessPickerMenu(
+  state: HarnessPickerState,
+  modelPicker = false,
+) {
   const { actions, button } = buttonFactory<HarnessMenuAction>("harness:");
   const rows: InlineKeyboard = [...state.options]
     .sort((a, b) =>
       a.label.localeCompare(b.label, "en", { sensitivity: "base" }),
     )
     .map((opt) => [
-      button(`${opt.current ? "✓ " : ""}${opt.label}`, {
-        kind: "pick",
-        key: opt.key,
-        selector: opt.selector,
-        target: opt.target,
-        label: opt.label,
-      }),
+      button(
+        `${opt.current ? "✓ " : ""}${opt.label}`,
+        opt.current && modelPicker
+          ? { kind: "models" }
+          : {
+              kind: "pick",
+              key: opt.key,
+              selector: opt.selector,
+              target: opt.target,
+              label: opt.label,
+            },
+      ),
     ]);
   rows.push([button("Close", { kind: "close" })]);
-  return { text: `Harness · ${state.bot}`, rows, actions };
+  return {
+    text: modelPicker
+      ? `Model · ${state.bot}\nChoose a harness`
+      : `Harness · ${state.bot}`,
+    rows,
+    actions,
+  };
 }
 
 export function harnessConfirmMenu(

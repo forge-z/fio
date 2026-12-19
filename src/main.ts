@@ -129,6 +129,8 @@ function channelFor(
         token: credential,
         tokenEnv: bot.channel.tokenEnv,
         allowedUserIds: bot.channel.allowedUserIds,
+        menu: bot.channel.menu,
+        skillsEnabled: bot.skills?.enabled,
         transcribe: localTranscriber(process.env.FIO_TRANSCRIBE_COMMAND),
         store,
         log,

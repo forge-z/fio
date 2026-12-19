@@ -1,3 +1,5 @@
+import type { TelegramMenuMode } from "../config.js";
+
 export type CommandChannel = "telegram" | "whatsapp" | "console";
 
 export type CommandName =
@@ -16,12 +18,13 @@ export type CommandName =
   | "model"
   | "thinking"
   | "harness"
+  | "menu"
   | "help";
 
 export type BasicCommand = "new" | "stop" | "status" | "help";
 
 export interface TelegramMenuEntry {
-  command: string;
+  command: CommandName;
   description: string;
   group: boolean;
 }
@@ -53,10 +56,16 @@ export interface CommandSpec {
 export const COMMAND_REGISTRY: readonly CommandSpec[] = [
   {
     name: "start",
-    channels: ["whatsapp"],
+    channels: ["telegram", "whatsapp"],
     acceptsArgs: true,
     ownerOnlyWhatsApp: true,
+    telegramMenu: {
+      description: "Start using Fio",
+      group: true,
+      order: 4,
+    },
     help: {
+      default: ["/start - start using Fio (Telegram)"],
       whatsapp: ["/start - show commands"],
     },
   },
@@ -77,7 +86,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     telegramMenu: {
       description: "Start a new session",
       group: true,
-      order: 5,
+      order: 6,
     },
     help: {
       default: [
@@ -93,7 +102,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     telegramMenu: {
       description: "Cancel the current turn",
       group: true,
-      order: 6,
+      order: 5,
     },
     help: {
       default: ["/stop - cancel the running turn and drop queued messages"],
@@ -107,7 +116,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     telegramMenu: {
       description: "Show harness, model, memory, tools and session",
       group: true,
-      order: 11,
+      order: 90,
     },
     help: {
       default: [
@@ -139,7 +148,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     telegramMenu: {
       description: "Manage reminders and agent tasks in this private chat",
       group: false,
-      order: 4,
+      order: 11,
     },
     help: {
       default: ["/crons - manage reminders and agent tasks (private Telegram)"],
@@ -264,15 +273,24 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     },
   },
   {
+    name: "menu",
+    channels: ["telegram"],
+    acceptsArgs: false,
+    ownerOnlyWhatsApp: false,
+    telegramMenu: {
+      description: "Open the inline command menu",
+      group: false,
+      order: 3,
+    },
+    help: {
+      default: ["/menu - open the inline command menu (private Telegram)"],
+    },
+  },
+  {
     name: "harness",
     channels: ["telegram", "whatsapp"],
     acceptsArgs: true,
     ownerOnlyWhatsApp: true,
-    telegramMenu: {
-      description: "List or switch the bot harness",
-      group: false,
-      order: 3,
-    },
     help: {
       default: [
         "/harness [list|current|use <name>] - list or switch the bot harness (private Telegram)",
@@ -291,7 +309,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     telegramMenu: {
       description: "Show Fio commands",
       group: true,
-      order: 13,
+      order: 91,
     },
     help: {
       default: ["/help - this list"],
@@ -351,6 +369,7 @@ export function formatHelp(target: "default" | "whatsapp"): string {
     target === "whatsapp" ? "Private WhatsApp commands:" : "Commands:",
   ];
   for (const spec of COMMAND_REGISTRY) {
+    if (target === "whatsapp" && !spec.channels.includes("whatsapp")) continue;
     const entries =
       target === "whatsapp"
         ? (spec.help.whatsapp ?? spec.help.default)
@@ -362,13 +381,29 @@ export function formatHelp(target: "default" | "whatsapp"): string {
 }
 
 /** Derives Telegram's Bot API `setMyCommands` menu from `COMMAND_REGISTRY`. */
-export function telegramMenuCommands(): TelegramMenuEntry[] {
+const ESSENTIAL = new Set<CommandName>([
+  "model",
+  "thinking",
+  "menu",
+  "start",
+  "stop",
+  "status",
+  "help",
+]);
+
+export function telegramMenuCommands(
+  mode: TelegramMenuMode = "essential",
+  skillsEnabled = false,
+): TelegramMenuEntry[] {
   return COMMAND_REGISTRY.filter(
     (
       spec,
     ): spec is CommandSpec & {
       telegramMenu: NonNullable<CommandSpec["telegramMenu"]>;
-    } => spec.telegramMenu !== undefined,
+    } =>
+      spec.telegramMenu !== undefined &&
+      (mode === "complete" || ESSENTIAL.has(spec.name)) &&
+      (spec.name !== "skill" || skillsEnabled),
   )
     .sort((a, b) => a.telegramMenu.order - b.telegramMenu.order)
     .map((spec) => ({

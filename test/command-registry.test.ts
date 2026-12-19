@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TELEGRAM_COMMANDS } from "../src/channels/telegram.js";
 import {
   COMMAND_REGISTRY,
   formatHelp,
@@ -13,20 +12,36 @@ import {
 } from "../src/relay/commands.js";
 
 test("command registry drives Telegram menu, default help, and WhatsApp help without string replacement", () => {
-  assert.deepEqual(TELEGRAM_COMMANDS, telegramMenuCommands());
+  assert.deepEqual(
+    telegramMenuCommands().map(({ command }) => command),
+    ["model", "thinking", "menu", "start", "stop", "status", "help"],
+  );
   assert.equal(HELP_TEXT, formatHelp("default"));
   assert.equal(WHATSAPP_HELP, formatHelp("whatsapp"));
 
-  for (const { command } of TELEGRAM_COMMANDS) {
+  const complete = telegramMenuCommands("complete", true);
+  assert.deepEqual(
+    complete.slice(-2).map(({ command }) => command),
+    ["status", "help"],
+  );
+  assert.ok(complete.some(({ command }) => command === "skill"));
+  assert.ok(!complete.some(({ command }) => command === "harness"));
+  assert.ok(
+    !telegramMenuCommands("complete").some(
+      ({ command }) => command === "skill",
+    ),
+  );
+  for (const { command } of complete) {
     assert.ok(
       HELP_TEXT.includes(`/${command}`),
       `HELP_TEXT missing /${command}`,
     );
     assert.ok(
-      WHATSAPP_HELP.includes(`/${command}`),
+      command === "menu" || WHATSAPP_HELP.includes(`/${command}`),
       `WHATSAPP_HELP missing /${command}`,
     );
   }
+  assert.doesNotMatch(WHATSAPP_HELP, /\/menu\b/);
   assert.doesNotMatch(WHATSAPP_HELP, /\(Telegram\)|\(private Telegram\)/);
   assert.match(WHATSAPP_HELP, /^Private WhatsApp commands:/);
   assert.match(WHATSAPP_HELP, /\/start - show commands/);

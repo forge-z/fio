@@ -577,24 +577,15 @@ test("startup replaces the recycled bot's default and private command menu", asy
         const names = (update.body.commands as { command: string }[]).map(
           (item) => item.command,
         );
-        assert.ok(
-          names.includes("model") &&
-            names.includes("thinking") &&
-            names.includes("harness") &&
-            names.includes("telemetry") &&
-            names.includes("crons") &&
-            names.includes("help"),
-        );
-        assert.match(
-          JSON.stringify(update.body.commands),
-          /reminders and agent tasks/i,
-        );
-        assert.ok(
-          !names.includes("resume") &&
-            !names.includes("compact") &&
-            !names.includes("effort") &&
-            !names.includes("start"),
-        );
+        assert.deepEqual(names, [
+          "model",
+          "thinking",
+          "menu",
+          "start",
+          "stop",
+          "status",
+          "help",
+        ]);
       }
       const groupUpdate = tg.calls.find(
         (c) =>
@@ -627,6 +618,7 @@ function callback(
       from: { id: sender, is_bot: false },
       message: {
         message_id: messageId,
+        date: 1_800_000_000,
         chat: { id: chat, type },
         from: { id: 123456, is_bot: true },
         text: "never a prompt",
@@ -758,6 +750,8 @@ async function menuChat(
     assert.ok(Buffer.byteLength(found.callback_data) <= 64);
     return found.callback_data;
   }
+  const click = (data: string, id = menuId, sender = OWNER, chat = sender) =>
+    poll(callback(++inbound, data, id, sender, chat));
   return {
     clock,
     relay,
@@ -765,9 +759,12 @@ async function menuChat(
     button,
     last,
     calls: tg.calls,
-    send: (text: string) => poll(message(++inbound, { text })),
-    click: (data: string, id = menuId, sender = OWNER, chat = sender) =>
-      poll(callback(++inbound, data, id, sender, chat)),
+    async send(text: string, chooseHarness = true) {
+      await poll(message(++inbound, { text }));
+      if (text === "/model" && chooseHarness)
+        await click(button(/Current harness/));
+    },
+    click,
     changes: () =>
       readAgentLog(dir)
         .filter((l) => l.method === "session/set_config_option")
@@ -779,20 +776,28 @@ async function menuChat(
   };
 }
 
-test("inline model and thinking menus use live ACP labels, current marks and refreshed effort choices", async () => {
+test("inline model and thinking menus use live ACP labels, current marks and separate pickers", async () => {
   await withDir("fio-inline-", async (dir) => {
     const h = await menuChat(dir);
     try {
-      await h.send("/model");
+      await h.send("/model", false);
+      assert.match(String(h.last().text), /Choose a harness/);
+      assert.equal(h.relay.liveAgents(), 0);
+      await h.click(h.button(/Current harness/));
       assert.ok(
         h.calls.find((c) => c.method === "sendMessage")?.body.reply_markup,
       );
       h.button(/✓ tiny/);
+      await h.click(h.button(/← Harness/));
+      assert.match(String(h.last().text), /Choose a harness/);
+      await h.click(h.button(/Current harness/));
       const deep = h.button(/Deep reasoning.*deep/);
       assert.doesNotMatch(deep, /deep/);
       assert.doesNotMatch(JSON.stringify(h.last()), /autopilot/);
       await h.click(deep);
       assert.match(String(h.last().text), /Model set to deep/);
+      assert.deepEqual(h.last().reply_markup, { inline_keyboard: [] });
+      await h.send("/thinking");
       h.button(/✓ low/);
       await h.click(h.button(/high/));
       assert.match(String(h.last().text), /Effort set to high/);
@@ -843,6 +848,7 @@ test("inline model and thinking menus survive equivalent Antigravity ACP config 
       await refreshConfig();
       await h.click(deep);
       assert.match(String(h.last().text), /Model set to deep/);
+      await h.send("/thinking");
       const high = h.button(/high/);
       await refreshConfig();
       await h.click(high);

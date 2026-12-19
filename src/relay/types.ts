@@ -8,6 +8,7 @@ import type {
   Logger,
 } from "../channels/channel.js";
 import type {
+  commandMenu,
   HarnessMenuAction,
   selectionMenu,
 } from "../channels/telegram-menu.js";
@@ -72,13 +73,14 @@ export interface SelectionMenu {
   sessionRowId: number;
   configs: acp.SessionConfigOption[];
   field: keyof Choices;
+  modelPicker?: boolean;
   expiresAt: number;
   actions: ReturnType<typeof selectionMenu>["actions"];
 }
 
 export interface HarnessMenu {
   lastInputId?: string;
-  chatId: string;
+  modelPicker: boolean;
   messageId: string;
   botId?: string;
   currentKey: string;
@@ -87,6 +89,12 @@ export interface HarnessMenu {
 }
 
 export interface ChatState {
+  harnessMenu?: HarnessMenu;
+  commandMenu?: {
+    messageId: string;
+    expiresAt: number;
+    actions: ReturnType<typeof commandMenu>["actions"];
+  };
   lastInputId?: string;
   key: string;
   threadId?: number;

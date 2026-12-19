@@ -405,7 +405,7 @@ test("WA stale approval command cannot go to a model", () =>
     }
   }));
 
-import { TELEGRAM_COMMANDS } from "../src/channels/telegram.js";
+import { telegramMenuCommands } from "../src/relay/commands.js";
 test("WA inventory matches Telegram, no slash control sent to ACP", () =>
   withDir("wac-", async (dir) => {
     const f = fixture(dir);
@@ -413,8 +413,9 @@ test("WA inventory matches Telegram, no slash control sent to ACP", () =>
     try {
       const help = await h.say("/start");
       assert.equal(await h.say("/help"), help);
-      for (const { command } of TELEGRAM_COMMANDS)
-        assert.ok(help.includes("/" + command), command);
+      for (const { command } of telegramMenuCommands("complete", true))
+        if (command !== "menu")
+          assert.ok(help.includes("/" + command), command);
       assert.match(await h.say("/telemetry"), /usage|turn|token/i);
       assert.match(await h.say("/stop"), /Nothing to stop/);
       assert.match(await h.say("/memory status"), /Automatic/);

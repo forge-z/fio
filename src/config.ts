@@ -50,11 +50,14 @@ import {
  * that look like secrets must be `${VAR}` references.
  */
 
+export type TelegramMenuMode = "essential" | "complete";
+
 export interface TelegramChannelConfig {
   type: "telegram";
   tokenEnv: string;
   /** Empty refuses everyone and logs the sender id. */
   allowedUserIds: number[];
+  menu?: TelegramMenuMode;
 }
 
 export type WhatsAppChannelConfig = {
@@ -325,7 +328,7 @@ function tokenEnv(
 }
 
 export const CHANNEL_KEYS = {
-  telegram: ["type", "token_env", "allowed_user_ids"],
+  telegram: ["type", "token_env", "allowed_user_ids", "menu"],
   whatsapp_agent: [
     "type",
     "token_env",
@@ -352,6 +355,9 @@ function channelConfig(
   const type = value.type;
   if (type === "telegram") {
     checkKeys(value, path, CHANNEL_KEYS[type], problems);
+    const menu = value.menu === undefined ? "essential" : value.menu;
+    if (menu !== "essential" && menu !== "complete")
+      problems.push(`${path}.menu must be essential or complete`);
     const ids = value.allowed_user_ids ?? [];
     let allowedUserIds: number[] = [];
     if (
@@ -372,6 +378,7 @@ function channelConfig(
         "TELEGRAM_BOT_TOKEN",
       ),
       allowedUserIds,
+      menu: menu === "complete" ? "complete" : "essential",
     };
   }
   if (type === "whatsapp_agent") {

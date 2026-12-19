@@ -11,6 +11,7 @@ import type {
   WhatsAppFormat,
 } from "./channels/channel.js";
 import { isCronReply } from "./channels/telegram-crons.js";
+import { commandMenu, type CommandCategory } from "./channels/telegram-menu.js";
 import { parseWhatsAppHarnessControl } from "./channels/whatsapp-selection.js";
 import type { AgentConfig, BotConfig } from "./config.js";
 import { deliverFile } from "./files/delivery.js";
@@ -33,6 +34,7 @@ import {
   isTemporaryControlCommand,
   isWhatsAppControlCommand,
   parseSlashCommand,
+  telegramMenuCommands,
   WHATSAPP_HELP,
   type BasicCommand,
 } from "./relay/commands.js";
@@ -51,6 +53,7 @@ import {
   CHAT_CAP,
   FAILED_CRASH,
   HANDOFF_PROMPT,
+  MENU_TTL_MS,
   OUTBOX_RETRY_MS,
   TELEGRAM_GROUP_ID,
   TYPING_EVERY_MS,
@@ -191,6 +194,18 @@ export class Relay {
       currentTemporaryOffer: (chatId) => this.currentContext(chatId)?.offer,
       say: (chat, text) => this.say(chat, text),
       notify: (chat, text) => this.notify(chat, text),
+      openModelOptions: (chat, messageId) => {
+        this.selections.scheduleSelection(chat, async () => {
+          if (!this.temporary)
+            await this.selections.select(
+              chat,
+              "model",
+              undefined,
+              undefined,
+              messageId,
+            );
+        });
+      },
       schedule: (chat, task, busy) => this.schedule(chat, task, busy),
       pinChat: (chat) => this.pinChat(chat),
     });
@@ -204,6 +219,8 @@ export class Relay {
       allowedWhatsAppOwner: (id) => this.allowedWhatsAppOwner(id),
       clearWhatsAppHarnessConfirm: () =>
         this.harnessControl.clearWhatsAppHarnessConfirm(),
+      showModelPicker: (chat, messageId) =>
+        this.harnessControl.showModelPicker(chat, messageId),
       say: (chat, text) => this.say(chat, text),
       schedule: (chat, task, busy) => this.schedule(chat, task, busy),
       withSessionSetup: (chat, run) =>
@@ -614,6 +631,7 @@ export class Relay {
     const detached: AcpAgent[] = [];
     for (const chat of this.chats.values()) {
       clearTimeout(chat.idleTimer);
+      chat.harnessMenu = undefined;
       chat.idleTimer = undefined;
       try {
         chat.files?.close();
@@ -787,6 +805,43 @@ export class Relay {
       message.senderId === message.chatId &&
       this.allowedTelegramUser(message.chatId);
     if (token !== undefined) {
+      if (token.startsWith("menu:")) {
+        if (
+          !authorized() ||
+          this.channel.telegramBotId !== message.telegramCallbackBotId ||
+          this.temporary
+        )
+          return;
+        const chat = this.chat(message);
+        const menu = chat.commandMenu;
+        const action = menu?.actions.get(token);
+        if (
+          !menu ||
+          !action ||
+          menu.messageId !== message.messageId ||
+          menu.expiresAt <= this.now()
+        )
+          return;
+        if (!("command" in action))
+          return this.showCommandMenu(chat, action.category, menu.messageId);
+        const text = `/${action.command}`;
+        const result = this.dispatchCommand(
+          chat,
+          { ...message, text },
+          action.command,
+          "",
+          false,
+          text,
+          scope,
+          authorized,
+          (reply) => this.say(chat, reply),
+          chat.lastInputId,
+          this.now(),
+          () => true,
+        );
+        if (typeof result !== "boolean") await result;
+        return;
+      }
       if (token.startsWith("cron:")) {
         if (authorized())
           await this.schedules.openCronMenu(message, scope, false, authorized);
@@ -796,10 +851,10 @@ export class Relay {
         if (
           authorized() &&
           this.isTelegram &&
-          this.bot.channel?.type === "telegram" &&
-          this.bot.channel.allowedUserIds.length === 1
+          this.bot.channel?.type === "telegram"
         ) {
           const chat = this.chat(message);
+          if (chat.harnessMenu?.modelPicker && this.temporary) return;
           const pending = this.harnessControl.clickHarness(
             chat,
             message,
@@ -817,7 +872,7 @@ export class Relay {
         // The turn that asked holds the chat queue; answer right away.
         if (APPROVAL_BUTTON.test(token))
           this.approvals.press(chat, message, token);
-        else
+        else if (!this.temporary || !this.selections.get(chat.key)?.modelPicker)
           this.scheduleSelection(chat, () =>
             this.selections.click(chat, message.messageId, token),
           );
@@ -1004,6 +1059,38 @@ export class Relay {
     this.queueMessage(chat, message);
   }
 
+  private async showCommandMenu(
+    chat: ChatState,
+    category?: CommandCategory,
+    messageId?: string,
+  ) {
+    if (this.bot.channel?.type !== "telegram") return;
+    const view = commandMenu(
+      telegramMenuCommands(this.bot.channel.menu, this.bot.skills?.enabled),
+      category,
+    );
+    const pending = {
+      messageId: "",
+      expiresAt: 0,
+      actions: view.actions,
+    };
+    chat.commandMenu = pending;
+    try {
+      const id = await this.channel.showMenu?.(
+        chat.chatId,
+        view.text,
+        view.rows,
+        messageId,
+      );
+      if (!id) throw new Error();
+      pending.messageId = id;
+      pending.expiresAt = this.now() + MENU_TTL_MS;
+    } catch {
+      if (chat.commandMenu === pending) chat.commandMenu = undefined;
+      this.say(chat, "Could not open the inline menu. Use /help for commands.");
+    }
+  }
+
   private queueMessage(chat: ChatState, message: InboundMessage) {
     chat.queue.push(message);
     if (!chat.draining) {
@@ -1029,9 +1116,24 @@ export class Relay {
   ): boolean | Promise<void> {
     switch (name) {
       case "start":
-        if (!this.isWhatsApp || message.unsupported) return false;
+        if ((!this.isWhatsApp && !this.isTelegram) || message.unsupported)
+          return false;
         if (!admit()) return true;
+        if (this.isTelegram) {
+          replyToSender(
+            authorized()
+              ? "Welcome to Fio. Use /menu to open controls or /help to see all commands."
+              : "Welcome to Fio. Use /help to see available commands.",
+          );
+          return true;
+        }
         return this.command(chat, "help", replyToSender, message.senderId);
+      case "menu":
+        if (!this.isTelegram || message.unsupported) return false;
+        if (!admit()) return true;
+        if (authorized()) return this.showCommandMenu(chat);
+        replyToSender("Open a private chat with this bot to use /menu.");
+        return true;
       case "crons":
         if (!admit()) return true;
         return this.schedules.handleCronCommand(
@@ -1222,9 +1324,26 @@ export class Relay {
           );
           return true;
         }
-        this.selections.scheduleSelection(chat, () =>
-          this.selections.select(chat, field, hasArgs ? args : undefined),
-        );
+        this.selections.scheduleSelection(chat, async () => {
+          if (
+            field === "model" &&
+            !hasArgs &&
+            authorized() &&
+            this.isTelegram &&
+            this.channel.showMenu &&
+            this.channel.telegramBotId
+          ) {
+            if (this.temporary) return;
+            this.selections.delete(chat.key);
+            await this.harnessControl.showModelPicker(chat);
+          } else {
+            await this.selections.select(
+              chat,
+              field,
+              hasArgs ? args : undefined,
+            );
+          }
+        });
         return true;
       }
       case "new":
@@ -1304,11 +1423,11 @@ export class Relay {
   private trimChats(keep?: ChatState) {
     if (this.stopped || this.chats.size <= CHAT_CAP) return;
     const now = this.now();
-    const picker = this.harnessControl.activePicker;
     const confirm = this.harnessControl.activeConfirm;
     for (const [key, chat] of this.chats) {
       if (this.chats.size <= CHAT_CAP) break;
       const menu = this.menus.get(key);
+      const picker = chat.harnessMenu;
       if (
         chat === keep ||
         chat.agent ||
@@ -1322,9 +1441,10 @@ export class Relay {
         chat.starting ||
         chat.forceRotate ||
         chat.pendingSelections.size ||
+        (chat.commandMenu && chat.commandMenu.expiresAt > now) ||
         (menu && menu.expiresAt > now) ||
         (chat.threadId === undefined &&
-          ((picker?.chatId === chat.chatId && picker.expiresAt > now) ||
+          ((picker && picker.expiresAt > now) ||
             (confirm?.chatId === chat.chatId && confirm.expiresAt > now)))
       )
         continue;
