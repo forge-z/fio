@@ -1,4 +1,8 @@
-import type { ChannelId, WhatsAppFormat } from "./channels/channel.js";
+import type {
+  ChannelId,
+  InboundMessage,
+  WhatsAppFormat,
+} from "./channels/channel.js";
 import type { Choices } from "./agents/options.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -108,6 +112,9 @@ CREATE TABLE IF NOT EXISTS inbound (
   chat_id TEXT NOT NULL,
   message_id TEXT NOT NULL,
   received_at INTEGER NOT NULL,
+  channel TEXT,
+  payload TEXT,
+  state TEXT NOT NULL DEFAULT 'done',
   PRIMARY KEY (bot, chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS inbound_retention ON inbound (bot, received_at);
@@ -295,6 +302,21 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
+    for (const [name, type] of Object.entries({
+      channel: "TEXT",
+      payload: "TEXT",
+      state: "TEXT NOT NULL DEFAULT 'done'",
+    }))
+      if (
+        !this.get(
+          "SELECT 1 FROM pragma_table_info('inbound') WHERE name=?",
+          name,
+        )
+      )
+        this.db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS inbound_active ON inbound(bot,channel,state) WHERE state IN ('queued','running')",
+    );
     if (
       !this.get(
         "SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='routine'",
@@ -478,16 +500,68 @@ export class Store {
     );
   }
 
-  /** Records an inbound id. False when it was already seen. */
-  markInbound(bot: string, chatId: string, messageId: string, now: number) {
+  hasInbound(bot: string, chatId: string, messageId: string) {
+    return !!this.get(
+      "SELECT 1 FROM inbound WHERE bot=? AND chat_id=? AND message_id=?",
+      bot,
+      chatId,
+      messageId,
+    );
+  }
+
+  /** Records an inbound id and, for an agent turn, its queued payload. */
+  markInbound(
+    bot: string,
+    chatId: string,
+    messageId: string,
+    now: number,
+    message?: InboundMessage,
+  ) {
     const result = this.run(
-      "INSERT OR IGNORE INTO inbound (bot, chat_id, message_id, received_at) VALUES (?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO inbound (bot, chat_id, message_id, received_at, channel, payload, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
       bot,
       chatId,
       messageId,
       now,
+      message?.channel ?? null,
+      message ? JSON.stringify(message) : null,
+      message ? "queued" : "done",
     );
     return result.changes > 0;
+  }
+
+  recoverInbound(bot: string, channel: ChannelId) {
+    const interrupted = this.run(
+      "UPDATE inbound SET state='uncertain', payload=NULL WHERE bot=? AND channel=? AND state='running'",
+      bot,
+      channel,
+    ).changes;
+    const queued = this.all<{ payload: string }>(
+      "SELECT payload FROM inbound WHERE bot=? AND channel=? AND state='queued' ORDER BY rowid",
+      bot,
+      channel,
+    ).map(({ payload }) => JSON.parse(payload) as InboundMessage);
+    return { interrupted, queued };
+  }
+
+  transitionInbound(
+    bot: string,
+    batch: InboundMessage[],
+    from: "queued" | "running",
+    to: "running" | "done",
+  ) {
+    for (const message of batch) {
+      const { changes } = this.run(
+        "UPDATE inbound SET state=?, payload=CASE WHEN ?='done' THEN NULL ELSE payload END WHERE bot=? AND chat_id=? AND message_id=? AND state=?",
+        to,
+        to,
+        bot,
+        message.chatId,
+        message.messageId,
+        from,
+      );
+      if (!changes) throw new Error("Interactive inbox transition failed.");
+    }
   }
 
   touchChat(bot: string, chatId: string, channel: string, now: number) {
@@ -507,7 +581,7 @@ export class Store {
     const history = now - 90 * 86_400_000;
     transaction(this.db, () => {
       this.run(
-        "DELETE FROM inbound WHERE bot=? AND received_at<?",
+        "DELETE FROM inbound WHERE bot=? AND received_at<? AND state NOT IN ('queued','running')",
         bot,
         recent,
       );
