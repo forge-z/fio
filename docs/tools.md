@@ -88,6 +88,17 @@ Only names and descriptions are indexed in ordinary prompts. In chat, `/skill` l
 
 Run `fio doctor` to check catalog entries, including disabled catalogs. The optional `metadata.requires-bins` and `metadata.requires-env` are space-separated names. Doctor checks for executables on the bot's PATH and nonempty variables in the bot's effective agent environment without executing prerequisites, printing their values, or changing the catalog.
 
+### Promote a learned procedure
+
+In **fio setup → Bots → Edit bot → Skills**, enable Skills and **Enable procedure promotion** for the bot, then save and restart. Promotion is off by default (`skills.procedure_promotion: false`). Use the local console or the owner's private chat (the sole allowed Telegram user or private WhatsApp owner). Find an active procedure's source `#ID` under **Procedures** in `/memory`.
+
+- `/skill promote #ID private` previews a skill available only in this bot's owner chat, not in groups or background tasks.
+- `/skill promote #ID shared` previews a skill available throughout this bot, including groups, scheduled tasks and tasks delegated to it by teammates. It is not installed on other bots.
+
+Fio displays the new-file diff and source provenance. Send the exact `/skill promote confirm <code>` shown within five minutes, or send `/skill promote cancel` to discard the preview. If the source is no longer active or its contents or memory revision changed, preview it again. Learning and previewing never write a skill, and promotion never overwrites one.
+
+On confirmation, `procedure-<ID>/SKILL.md` appears in the selected scope without a restart. The file contains the reviewed steps and provenance (source ID, bot and scope), not the whole conversation. It lives under `<data_dir>/skills/.promoted/<bot>/shared/` or `<data_dir>/skills/.promoted/<bot>/private/<owner-key>/`. The owner key is derived from the channel and owner chat. Promoted skills count toward the catalog limit and are independent copies: changing or forgetting the source or turning off promotion does not remove an existing skill. Delete its promoted directory to unpublish it, or disable Skills to stop serving the catalog.
+
 ## Search and extraction for all bots
 
 Open **Search & extract → Primary provider**, choose a service such as Tavily and enter its key privately. Optionally choose a different fallback. Press `s` in **Search & extract**, then `s` at the root. Both operations use the selected order. Selecting **None** for the primary clears the fallback and disables both operations. This is not a per-bot switch.

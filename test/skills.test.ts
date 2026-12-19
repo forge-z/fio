@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { stringify } from "yaml";
 import { parseConfig } from "../src/config.js";
+import { procedureSpans } from "../src/memory/procedure.js";
 import {
   readSkill,
   skillIndex,
@@ -49,6 +56,15 @@ test("skills config defaults off, only accepts directory names, and reserves fio
       { baseDir: "/srv/fio", env: { FIO_DATA_DIR: "state" } },
     ).bots[0];
   assert.equal(parsed({}).skills, undefined);
+  assert.equal(
+    parsed({ skills: { enabled: true, procedure_promotion: true } }).skills
+      ?.procedurePromotion,
+    true,
+  );
+  assert.throws(
+    () => parsed({ skills: { procedure_promotion: "true" } }),
+    /\.skills\.procedure_promotion/,
+  );
   assert.deepEqual(parsed({ skills: { catalog: ["release-notes"] } }).skills, {
     enabled: false,
     root: "/srv/fio/state/skills",
@@ -261,6 +277,176 @@ test("slash skill reads stay out of agent turns; prompts and scoped stdio MCP ex
       assert.equal((await read("../release-notes")).isError, true);
     } finally {
       await client.close();
+      await h.close();
+    }
+  }));
+
+test("only the owner can confirm an active procedure; private and shared skills reach the correct chat and MCP catalog", () =>
+  withDir("fio-skill-promotion-", async (dir) => {
+    const root = skillsRoot(dir);
+    const bot = fakeBot(dir, {
+      channel: {
+        type: "telegram",
+        tokenEnv: "BOT_TOKEN",
+        allowedUserIds: [42],
+      },
+      skills: { enabled: true, root, catalog: [], procedurePromotion: true },
+    });
+    const h = await harness(dir, bot);
+    const clients: Client[] = [];
+    const trigger = "Release ritual";
+    const step = "Start with the release checklist.";
+    const text = `${trigger}. ${step}`;
+    const seed = (source: number) => {
+      h.store.run(
+        "INSERT OR IGNORE INTO memory_owners(bot,channel,chat_id,sender_id) VALUES('test','telegram','42','42')",
+      );
+      h.store.run(
+        `INSERT INTO memory_facts(owner,source,kind,topic,text,meta)
+         SELECT id,?,'procedure',?,?,? FROM memory_owners WHERE bot='test' AND chat_id='42'`,
+        source,
+        "lineage-" + source,
+        text,
+        JSON.stringify(
+          procedureSpans(
+            text,
+            [0, trigger.length],
+            [[text.indexOf(step), text.length]],
+          ),
+        ),
+      );
+    };
+    const push = async (text: string, chatId = "42", senderId = "42") => {
+      const index = h.channel.sent.length;
+      await h.relay.receive({
+        channel: "telegram",
+        chatId,
+        senderId,
+        text,
+        messageId: String(index + 100),
+      });
+      await h.relay.idle();
+      return h.channel.sent[index]?.text ?? "";
+    };
+    const preview = async (id: number, scope: string) => {
+      const draft = await push(`/skill promote #${id} ${scope}`);
+      const confirm = /\/skill promote confirm [\da-f]{16}/.exec(draft)?.[0];
+      assert.ok(confirm, draft);
+      return { draft, confirm };
+    };
+    try {
+      for (const source of [11, 12, 13, 14, 15]) seed(source);
+      bot.skills!.procedurePromotion = false;
+      assert.match(await push("/skill promote #11 private"), /disabled/);
+      assert.ok(!existsSync(root));
+      bot.skills!.procedurePromotion = true;
+      assert.match(
+        await push("/skill promote #11 shared", "-100123"),
+        /owner's private chat/,
+      );
+      assert.match(
+        await push("/skill promote confirm 1234"),
+        /No valid promotion preview/,
+      );
+      const { draft, confirm } = await preview(11, "private");
+      assert.match(draft, /Preview only — learned procedure #11/);
+      assert.match(draft, /\+\+\+ procedure-11\/SKILL\.md/);
+      assert.match(draft, /\+1\. Start with the release checklist\./);
+      assert.match(draft, /\+  fio-scope: private/);
+      assert.ok(!existsSync(root));
+      assert.match(await push(confirm, "-100123"), /owner's private chat/);
+      assert.ok(!existsSync(root));
+      assert.match(
+        await push(confirm.replace(/[\da-f]{16}$/, "bad")),
+        /does not match/,
+      );
+      assert.match(await push(confirm), /Promoted procedure-11/);
+      assert.match(await push(confirm), /No valid promotion preview/);
+      assert.match(
+        await push("/skill procedure-11"),
+        /Start with the release checklist/,
+      );
+      assert.match(
+        await push("/skill procedure-11", "-100123"),
+        /not available/,
+      );
+
+      const stale = await preview(12, "shared");
+      h.store.run("UPDATE memory_facts SET active=0 WHERE source=12");
+      assert.match(await push(stale.confirm), /no longer available/);
+      const expired = await preview(13, "shared");
+      h.clock.now += 5 * 60_000;
+      assert.match(await push(expired.confirm), /No valid promotion preview/);
+      const cancelled = await preview(14, "shared");
+      assert.match(await push("/skill promote cancel"), /cancelled/);
+      assert.match(await push(cancelled.confirm), /No valid promotion preview/);
+      const shared = await preview(15, "shared");
+      assert.match(shared.draft, /Shared on this bot/);
+      assert.match(await push(shared.confirm), /Promoted procedure-15/);
+      assert.match(
+        await push("/skill procedure-15", "-100123"),
+        /Start with the release checklist/,
+      );
+      const file = join(
+        root,
+        ".promoted",
+        "test",
+        "shared",
+        "procedure-15",
+        "SKILL.md",
+      );
+      const saved = readFileSync(file, "utf8");
+      assert.match(saved, /fio-source: "#15"/);
+      assert.match(saved, /fio-bot: test/);
+      assert.match(saved, /fio-scope: shared/);
+      assert.match(
+        await push("/skill promote #15 private"),
+        /never overwrites/,
+      );
+      assert.equal(readFileSync(file, "utf8"), saved);
+      assert.deepEqual(prompts(dir), []);
+
+      await push("Plan releases");
+      await push("Plan releases", "-100123");
+      const [ownerPrompt, groupPrompt] = prompts(dir).map(promptText);
+      assert.match(ownerPrompt!, /procedure-11/);
+      assert.match(ownerPrompt!, /procedure-15/);
+      assert.doesNotMatch(groupPrompt!, /procedure-11/);
+      assert.match(groupPrompt!, /procedure-15/);
+      const sessions = readAgentLog(dir).filter(
+        (line) => line.method === "session/new",
+      );
+      for (const [index, session] of sessions.entries()) {
+        const servers = session.params.mcpServers as {
+          name: string;
+          command: string;
+          args: string[];
+        }[];
+        const spec = servers.find(({ name }) => name === "fio-skills")!;
+        const client = new Client({ name: "promotion-test", version: "1" });
+        clients.push(client);
+        await client.connect(
+          new StdioClientTransport({ command: spec.command, args: spec.args }),
+        );
+        const read = (name: string) =>
+          client.callTool({ name: "skill_read", arguments: { name } });
+        assert.equal(
+          (await read("procedure-11")).isError === true,
+          index !== 0,
+        );
+        assert.notEqual((await read("procedure-15")).isError, true);
+      }
+      assert.equal(sessions.length, 2);
+
+      const other = await harness(dir, { ...bot, name: "other" });
+      try {
+        await other.channel.push("/skill");
+        await other.channel.waitFor(/No available skills/);
+      } finally {
+        await other.close();
+      }
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
       await h.close();
     }
   }));

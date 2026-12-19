@@ -847,7 +847,12 @@ export function inspectConfig(
       const key = `${path}.skills`;
       if (!isMap(settings)) problems.push(`${key} must be a map`);
       else {
-        checkKeys(settings, key, ["enabled", "catalog"], problems);
+        checkKeys(
+          settings,
+          key,
+          ["enabled", "catalog", "procedure_promotion"],
+          problems,
+        );
         const catalog = strings(settings.catalog, `${key}.catalog`, problems);
         if (catalog.length > MAX_SKILLS || !catalog.every(validSkillName))
           problems.push(
@@ -857,6 +862,14 @@ export function inspectConfig(
           enabled: bool(settings.enabled, `${key}.enabled`, problems, false),
           root: skillsRoot(dataDir),
           catalog,
+          ...(settings.procedure_promotion !== undefined && {
+            procedurePromotion: bool(
+              settings.procedure_promotion,
+              `${key}.procedure_promotion`,
+              problems,
+              false,
+            ),
+          }),
         };
       }
     }

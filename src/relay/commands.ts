@@ -220,7 +220,12 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
       group: true,
       order: 14,
     },
-    help: { default: ["/skill [name] - list or read local skills"] },
+    help: {
+      default: [
+        "/skill [name] - list or read local skills",
+        "/skill promote #ID private|shared - preview promotion (owner opt-in)",
+      ],
+    },
   },
   {
     name: "model",
