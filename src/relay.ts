@@ -401,11 +401,21 @@ export class Relay {
     this.cleanupTimer = setInterval(clean, 60 * 60_000);
     this.cleanupTimer.unref();
     this.schedules.prepareStart();
+    let recovered = false;
+    const recover = () => {
+      if (recovered) return;
+      this.recoverInbox();
+      recovered = true;
+    };
     await this.channel.start(
-      (message) => this.receive(message),
+      async (message) => {
+        recover();
+        await this.receive(message);
+      },
       this.isTelegram ? this.bot.agent.cwd : undefined,
       this.options.onReadiness,
     );
+    recover();
     if (this.isTelegram || this.isWhatsApp) this.schedules.startPolling();
     else void this.flush();
     this.automatic.start();
@@ -682,9 +692,7 @@ export class Relay {
     );
   }
 
-  /** Entry point for every inbound message. Returns quickly; turns run on the chat's queue. */
-  async receive(message: InboundMessage) {
-    if (this.stopped) return;
+  private acceptsInbound(message: InboundMessage) {
     if (
       this.isWhatsApp &&
       (message.channel !== "whatsapp" ||
@@ -692,7 +700,7 @@ export class Relay {
         message.senderId !== message.chatId ||
         message.callbackData !== undefined)
     )
-      return;
+      return false;
     if (
       this.isTelegram &&
       (message.channel !== "telegram" ||
@@ -702,7 +710,42 @@ export class Relay {
         (message.chatId !== message.senderId &&
           !TELEGRAM_GROUP_ID.test(message.chatId)))
     )
-      return;
+      return false;
+    return true;
+  }
+
+  private recoverInbox() {
+    const channel = this.channel.id;
+    if (channel === "none") return;
+    const { interrupted, queued } = this.store.recoverInbound(
+      this.bot.name,
+      channel,
+    );
+    if (interrupted)
+      this.log.warn(
+        `Interactive inbox: ${interrupted} interrupted message(s) marked uncertain; not resent.`,
+      );
+    for (const message of queued) {
+      if (
+        !this.acceptsInbound(message) ||
+        (this.bot.channel?.type === "whatsapp_agent" &&
+          channel === "whatsapp" &&
+          !(this.bot.channel.allowedUsers.length
+            ? this.bot.channel.allowedUsers.includes(message.senderId)
+            : this.allowedWhatsAppOwner(message.senderId)))
+      ) {
+        this.transitionInbox([message], "queued", "done");
+        continue;
+      }
+      const chat = this.chat(message);
+      chat.lastInputId = message.messageId;
+      this.queueMessage(chat, message);
+    }
+  }
+
+  /** Entry point for every inbound message. Returns quickly; turns run on the chat's queue. */
+  async receive(message: InboundMessage) {
+    if (this.stopped || !this.acceptsInbound(message)) return;
     // A callback refers to an existing bot message. Never dedupe it as user
     // text, answer an approval with it, or add it to the prompt queue.
     const token = message.callbackData;
@@ -756,25 +799,33 @@ export class Relay {
       return;
     }
     const now = this.now();
-    const admit = () => {
-      if (
-        !this.store.markInbound(
+    if (this.store.hasInbound(this.bot.name, message.chatId, message.messageId))
+      return;
+    const admit = (payload?: InboundMessage) =>
+      transaction(this.store.db, () => {
+        if (
+          !this.store.markInbound(
+            this.bot.name,
+            message.chatId,
+            message.messageId,
+            now,
+            payload,
+          )
+        )
+          return false;
+        if (message.mediaGroupId)
+          for (const id of message.albumMessageIds ?? []) {
+            if (id !== message.messageId)
+              this.store.markInbound(this.bot.name, message.chatId, id, now);
+          }
+        this.store.touchChat(
           this.bot.name,
           message.chatId,
-          message.messageId,
+          message.channel,
           now,
-        )
-      )
-        return false;
-      if (message.mediaGroupId)
-        for (const id of message.albumMessageIds ?? []) {
-          if (id !== message.messageId)
-            this.store.markInbound(this.bot.name, message.chatId, id, now);
-        }
-      this.store.touchChat(this.bot.name, message.chatId, message.channel, now);
-      return true;
-    };
-    if (!transaction(this.store.db, admit)) return;
+        );
+        return true;
+      });
     const chat = this.chat(message);
     const previousInputId = chat.lastInputId;
     chat.lastInputId = message.messageId;
@@ -809,6 +860,7 @@ export class Relay {
         if (!/^\/harness(?:@[\w.]+)?(?:\s|$)/i.test(text))
           this.clearTemporary();
       } else {
+        admit();
         const reject = async (reason: string) => {
           await this.channel
             .sendText(chat.chatId, reason + " A nova mensagem não foi enviada.")
@@ -852,9 +904,12 @@ export class Relay {
       if (
         !this.allowedWhatsAppOwner(message.chatId) &&
         (isWhatsAppControlCommand(text) || chat.approval)
-      )
+      ) {
+        admit();
         return;
+      }
       if (temporaryRequest.test(message.text.normalize("NFC"))) {
+        admit();
         replyToSender(
           "Temporary context is unavailable. Message not forwarded.",
         );
@@ -866,10 +921,12 @@ export class Relay {
       authorized() &&
       !(parsed?.name === "crons" && !parsed.hasArgs) &&
       isCronReply(this.store, scope, message)
-    )
+    ) {
+      admit();
       return this.schedules.openCronMenu(message, scope, false, authorized);
+    }
     if (parsed) {
-      const handled = await this.dispatchCommand(
+      const handled = this.dispatchCommand(
         chat,
         message,
         parsed.name,
@@ -881,15 +938,20 @@ export class Relay {
         replyToSender,
         previousInputId,
         now,
+        admit,
       );
-      if (handled) return;
+      if (handled === true) return;
+      if (handled !== false) return handled;
     }
     if (
       !message.reaction &&
       this.approvals.handleTextReply(chat, message, text, replyToSender, now)
-    )
+    ) {
+      admit();
       return;
+    }
     if (message.unsupported) {
+      admit();
       replyToSender(message.text, message.messageId);
       return;
     }
@@ -899,11 +961,17 @@ export class Relay {
         this.channel.telegramBotId,
       );
       if (feedback !== undefined) {
+        admit();
         replyToSender(feedback, message.messageId);
         return;
       }
     }
+    if (!admit(message)) return;
     this.automatic.capture(message);
+    this.queueMessage(chat, message);
+  }
+
+  private queueMessage(chat: ChatState, message: InboundMessage) {
     chat.queue.push(message);
     if (!chat.draining) {
       chat.draining = true;
@@ -912,7 +980,7 @@ export class Relay {
   }
 
   /** Unified slash command dispatch backed by `COMMAND_REGISTRY`. */
-  private async dispatchCommand(
+  private dispatchCommand(
     chat: ChatState,
     message: InboundMessage,
     name: NonNullable<ReturnType<typeof parseSlashCommand>>["name"],
@@ -924,14 +992,16 @@ export class Relay {
     replyToSender: (text: string, replyTo?: string) => void,
     previousInputId: string | undefined,
     now: number,
-  ): Promise<boolean> {
+    admit: () => boolean,
+  ): boolean | Promise<void> {
     switch (name) {
       case "start":
         if (!this.isWhatsApp || message.unsupported) return false;
-        await this.command(chat, "help", replyToSender, message.senderId);
-        return true;
+        if (!admit()) return true;
+        return this.command(chat, "help", replyToSender, message.senderId);
       case "crons":
-        await this.schedules.handleCronCommand(
+        if (!admit()) return true;
+        return this.schedules.handleCronCommand(
           chat,
           message,
           hasArgs ? args : "",
@@ -940,9 +1010,9 @@ export class Relay {
           replyToSender,
           now,
         );
-        return true;
       case "harness":
         if (message.unsupported) return false;
+        if (!admit()) return true;
         if (this.isWhatsApp) {
           if (
             message.channel !== "whatsapp" ||
@@ -982,6 +1052,7 @@ export class Relay {
       case "recall":
       case "forget": {
         if (message.unsupported) return false;
+        if (!admit()) return true;
         const response = this.automatic.command(message, (query) => {
           const files = this.sessions.handoffFiles(chat);
           const count = this.store.forgetHandoffs(
@@ -1006,14 +1077,12 @@ export class Relay {
           )
         )
           this.schedules.forgetUnverifiedReports(message.chatId);
-        if (response !== undefined) {
-          if (response) replyToSender(response);
-          return true;
-        }
-        return false;
+        if (response) replyToSender(response);
+        return true;
       }
       case "telemetry": {
         if (message.unsupported) return false;
+        if (!admit()) return true;
         // Channels enforce sender admission. Never publish a report to a group.
         if (message.senderId !== message.chatId) return true;
         const hours = telemetryHours(hasArgs ? args : undefined);
@@ -1032,6 +1101,7 @@ export class Relay {
       }
       case "remember":
         if (message.unsupported) return false;
+        if (!admit()) return true;
         try {
           replyToSender(this.memory.remember(message.text));
         } catch {
@@ -1050,6 +1120,7 @@ export class Relay {
           )
         )
           return false;
+        if (!admit()) return true;
         const field = name === "model" ? "model" : "effort";
         if (this.isWhatsApp) {
           if (
@@ -1073,8 +1144,8 @@ export class Relay {
       case "stop":
       case "status":
       case "help":
-        await this.command(chat, name, replyToSender, message.senderId);
-        return true;
+        if (!admit()) return true;
+        return this.command(chat, name, replyToSender, message.senderId);
       case "approve":
         // Handled by ApprovalController.handleTextReply immediately after.
         return false;
@@ -1282,19 +1353,32 @@ export class Relay {
     senders = chat.batchSenders,
     waFormat?: WhatsAppFormat,
     delivery?: InteractiveDelivery,
+    completedBatch?: InboundMessage[],
   ) {
-    const id = this.store.enqueue(
-      this.bot.name,
-      chat.chatId,
-      text,
-      this.isWhatsApp ? undefined : replyTo,
-      this.now(),
-      undefined,
-      this.isTelegram && chat.chatId.startsWith("-") ? senders : undefined,
-      chat.channel,
-      chat.threadId,
-      this.isWhatsApp ? waFormat : undefined,
-    );
+    const enqueue = () =>
+      this.store.enqueue(
+        this.bot.name,
+        chat.chatId,
+        text,
+        this.isWhatsApp ? undefined : replyTo,
+        this.now(),
+        undefined,
+        this.isTelegram && chat.chatId.startsWith("-") ? senders : undefined,
+        chat.channel,
+        chat.threadId,
+        this.isWhatsApp ? waFormat : undefined,
+      );
+    const id = completedBatch
+      ? transaction(this.store.db, () => {
+          this.store.transitionInbound(
+            this.bot.name,
+            completedBatch,
+            "running",
+            "done",
+          );
+          return enqueue();
+        })
+      : enqueue();
     if (delivery) this.deliveries.set(id, delivery);
     if (!this.stopped) void this.flush();
     return id;
@@ -1379,6 +1463,7 @@ export class Relay {
           for (const row of openTeamTasks)
             cancelTeamTaskTree(this.store, peers, row.id, this.now());
         }
+        this.transitionInbox(chat.queue, "queued", "done");
         chat.queue.length = 0;
         chat.stopTyping?.();
         this.approvals.cancelApproval(chat);
@@ -1423,7 +1508,9 @@ export class Relay {
   private async drain(chat: ChatState) {
     try {
       while (chat.queue.length && !this.stopped) {
-        const batch = chat.queue.splice(0);
+        const batch = chat.queue.slice();
+        this.transitionInbox(batch, "queued", "running");
+        chat.queue.length = 0;
         chat.batchSenders = [
           ...new Set(batch.map((message) => message.senderId)),
         ];
@@ -1437,6 +1524,17 @@ export class Relay {
       chat.draining = false;
       this.sessions.armIdleExit(chat);
     }
+  }
+
+  private transitionInbox(
+    batch: InboundMessage[],
+    from: "queued" | "running",
+    to: "running" | "done",
+  ) {
+    if (batch.length)
+      transaction(this.store.db, () =>
+        this.store.transitionInbound(this.bot.name, batch, from, to),
+      );
   }
 
   private typing(chat: ChatState) {
@@ -1482,23 +1580,36 @@ export class Relay {
 
   // The outbox owns retries and multipart outcomes. Never put a block back
   // into the reply, even if the transport could only confirm part of it.
-  private async sendBlock(chat: ChatState, text: string, format?: "markdown") {
+  private async sendBlock(
+    chat: ChatState,
+    text: string,
+    format?: "markdown",
+    completedBatch?: InboundMessage[],
+  ) {
     const turn = chat.turn;
     const senders = chat.batchSenders;
-    const id = this.say(chat, text, undefined, senders, format ?? "plain", {
-      // The completed final is queued after chat.turn is cleared and survives shutdown.
-      active: () => !turn || (!this.stopped && !turn.stopped),
-      done: (id, sent) => {
-        turn?.pendingRows.delete(id);
-        if (!sent && !this.stopped)
-          this.say(
-            chat,
-            "A message may not have been delivered in full. It won't be resent automatically.",
-            undefined,
-            senders,
-          );
+    const id = this.say(
+      chat,
+      text,
+      undefined,
+      senders,
+      format ?? "plain",
+      {
+        // The completed final is queued after chat.turn is cleared and survives shutdown.
+        active: () => !turn || (!this.stopped && !turn.stopped),
+        done: (id, sent) => {
+          turn?.pendingRows.delete(id);
+          if (!sent && !this.stopped)
+            this.say(
+              chat,
+              "A message may not have been delivered in full. It won't be resent automatically.",
+              undefined,
+              senders,
+            );
+        },
       },
-    });
+      completedBatch,
+    );
     if (this.deliveries.has(id)) turn?.pendingRows.add(id);
     await this.flushing;
   }
@@ -1524,6 +1635,11 @@ export class Relay {
       this.channel.id === "telegram" || latest.reaction
         ? undefined
         : latest.messageId;
+    const completeWithoutReply = () => {
+      if (!this.stopped) this.transitionInbox(batch, "running", "done");
+    };
+    const sendFinal = (text: string, format?: "markdown") =>
+      this.say(chat, text, replyTo, undefined, format, undefined, batch);
     chat.lastTyping = 0;
     if (this.channel.id === "telegram") this.startTelegramTyping(chat);
     else this.typing(chat);
@@ -1574,7 +1690,7 @@ export class Relay {
         chat,
         (signal) => this.sessions.session(chat, signal),
       );
-      if (chat.cancelled || this.stopped) return;
+      if (chat.cancelled || this.stopped) return completeWithoutReply();
       sessionId = row.session_id;
       // Only after a harness switch, and never for a Telegram topic.
       const since =
@@ -1582,7 +1698,7 @@ export class Relay {
           ? this.store.continuitySince(this.bot.name, chat.key)
           : undefined;
       const recall = await this.automatic.recall(batch);
-      if (chat.cancelled || this.stopped) return;
+      if (chat.cancelled || this.stopped) return completeWithoutReply();
       const cronContext = interactive
         ? this.automatic.cronContext(batch)
         : undefined;
@@ -1785,7 +1901,7 @@ export class Relay {
       });
       this.store.countTurn(row.id, this.now(), result.context);
     } catch (error) {
-      if (chat.cancelled && !chat.turn) return;
+      if (chat.cancelled && !chat.turn) return completeWithoutReply();
       // A prompt error can echo tool arguments or credentials.
       failure =
         interactive && sessionId && !(error instanceof AgentExited)
@@ -1839,7 +1955,7 @@ export class Relay {
     });
     if (failure) {
       // /stop, or fio shutting down (its agents are closed on purpose).
-      if (stopped || this.stopped) return;
+      if (stopped || this.stopped) return completeWithoutReply();
       const message =
         failure instanceof AgentExited
           ? FAILED_CRASH
@@ -1849,10 +1965,10 @@ export class Relay {
           ? "turn failed: agent exited; not retried."
           : "turn failed: agent error; not retried.",
       );
-      this.say(chat, message, replyTo);
+      sendFinal(message);
       return;
     }
-    if (!result || stopped) return;
+    if (!result || stopped) return completeWithoutReply();
     pending = stripDirectives(pending);
     if (sentEmoji && isShortAcknowledgement(pending)) {
       pending = "";
@@ -1867,7 +1983,9 @@ export class Relay {
     // Persist only the remaining answer; do not restart the stopped channel.
     if (this.stopped) {
       const final = completedBeforeShutdown ? finish(pending) : "";
-      if (final) this.say(chat, final, replyTo, undefined, "markdown");
+      if (final) sendFinal(final, "markdown");
+      else if (completedBeforeShutdown)
+        this.transitionInbox(batch, "running", "done");
       return;
     }
     const empty = "(The agent finished without a reply.)";
@@ -1888,7 +2006,8 @@ export class Relay {
     });
     const reply = finish(interactive ? pending : transcript);
     if (!hasProgress && (reply || (!reactionAttempted && !removedDirective)))
-      this.say(chat, reply || empty, replyTo, undefined, "markdown");
-    else if (reply) await this.sendBlock(chat, reply, "markdown");
+      sendFinal(reply || empty, "markdown");
+    else if (reply) await this.sendBlock(chat, reply, "markdown", batch);
+    else completeWithoutReply();
   }
 }

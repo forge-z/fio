@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { ChannelNotSent, ChannelOffline } from "../src/channels/channel.js";
 import { Store } from "../src/store.js";
 import {
@@ -29,7 +30,7 @@ test("/stop cancels the running turn and clears the queue", async () => {
     try {
       await h.channel.push("SLOW job");
       await until(() => prompts(dir).length === 1);
-      await h.channel.push("queued one");
+      await h.channel.push("queued one", "42", "queued");
       await h.channel.push("/stop");
       await h.relay.idle();
       const log = readAgentLog(dir);
@@ -37,6 +38,12 @@ test("/stop cancels the running turn and clears the queue", async () => {
       assert.ok(cancel, "session/cancel was sent");
       assert.equal(cancel.params.sessionId, prompts(dir)[0]!.params.sessionId);
       assert.equal(prompts(dir).length, 1, "the queued message was dropped");
+      assert.equal(
+        h.store.get<{ state: string }>(
+          "SELECT state FROM inbound WHERE message_id='queued'",
+        )?.state,
+        "done",
+      );
       assert.deepEqual(h.channel.texts(), ["Stopped."]);
       const turn = h.store.get<{ stop_reason: string }>(
         "SELECT stop_reason FROM turns",
@@ -47,6 +54,119 @@ test("/stop cancels the running turn and clears the queue", async () => {
       assert.equal(h.channel.texts().at(-1), "Nothing to stop.");
     } finally {
       await h.close();
+    }
+  });
+});
+
+test("the interactive inbox replays queued payloads in order but never resends a running message", async () => {
+  await withDir("fio-inbox-recovery-", async (dir) => {
+    const bot = fakeBot(dir);
+    const first = await harness(dir, bot);
+    const states = (store: Store) =>
+      store
+        .all<{ state: string }>("SELECT state FROM inbound ORDER BY rowid")
+        .map(({ state }) => state);
+    try {
+      await first.channel.push("SLOW interrupted", "42", "running");
+      await until(() => prompts(dir).length === 1);
+      await first.relay.receive({
+        channel: "telegram",
+        chatId: "42",
+        senderId: "42",
+        messageId: "one",
+        text: "queued first",
+        forwarded: true,
+      });
+      await first.channel.push("queued second", "42", "two");
+      assert.deepEqual(states(first.store), ["running", "queued", "queued"]);
+    } finally {
+      await first.close();
+    }
+
+    const second = await harness(dir, bot);
+    try {
+      await second.channel.push("SLOW interrupted", "42", "running");
+      await second.channel.push("duplicate", "42", "one");
+      await second.relay.idle();
+      assert.deepEqual(states(second.store), ["uncertain", "done", "done"]);
+      assert.match(
+        second.logs.join("\n"),
+        /1 interrupted message\(s\) marked uncertain; not resent/,
+      );
+      const prompt = prompts(dir).slice(1).map(promptText);
+      assert.equal(prompt.length, 1);
+      assert.match(
+        prompt[0]!,
+        /Forwarded Telegram message[^]*queued first[^]*queued second/,
+      );
+      assert.doesNotMatch(prompt[0]!, /interrupted|duplicate/);
+      assert.equal(second.channel.sent.length, 1);
+    } finally {
+      await second.close();
+    }
+  });
+});
+
+test("the final outbox insert and inbox completion commit or roll back together", async () => {
+  await withDir("fio-inbox-atomic-", async (dir) => {
+    const h = await harness(dir, fakeBot(dir));
+    try {
+      const state = (id: string) =>
+        h.store.get<{ state: string }>(
+          "SELECT state FROM inbound WHERE message_id=?",
+          id,
+        )?.state;
+      h.store.db.exec(`
+        CREATE TRIGGER fail_final AFTER INSERT ON outbox
+        BEGIN SELECT RAISE(ABORT, 'synthetic outbox failure'); END
+      `);
+      await h.channel.push("reply transaction fails", "42", "failed");
+      await h.relay.idle();
+      assert.match(h.logs.join("\n"), /synthetic outbox failure/);
+      assert.equal(state("failed"), "running");
+      assert.deepEqual(h.store.all("SELECT id FROM outbox"), []);
+      assert.deepEqual(h.channel.texts(), []);
+
+      h.store.db.exec("DROP TRIGGER fail_final");
+      h.channel.offline = true;
+      await h.channel.push("reply transaction commits", "42", "success");
+      await h.relay.idle();
+      assert.equal(state("success"), "done");
+      assert.deepEqual(
+        h.store
+          .all<{ text: string; state: string }>(
+            "SELECT text, state FROM outbox",
+          )
+          .map((row) => ({ ...row })),
+        [{ text: "reply 2 to: reply transaction commits", state: "pending" }],
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("legacy interactive dedupe rows migrate without becoming replayable", async () => {
+  await withDir("fio-inbox-upgrade-", async (dir) => {
+    const file = join(dir, "fio.sqlite");
+    const db = new DatabaseSync(file);
+    db.exec(`
+      CREATE TABLE inbound (
+        bot TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        received_at INTEGER NOT NULL, PRIMARY KEY (bot, chat_id, message_id)
+      );
+      INSERT INTO inbound VALUES ('test', '42', 'seen', 0);
+    `);
+    db.close();
+    const store = new Store(file);
+    try {
+      assert.equal(store.markInbound("test", "42", "seen", 1), false);
+      assert.deepEqual(store.recoverInbound("test", "telegram"), {
+        interrupted: 0,
+        queued: [],
+      });
+    } finally {
+      store.close();
     }
   });
 });
