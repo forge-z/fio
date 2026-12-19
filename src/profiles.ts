@@ -16,7 +16,8 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { writeAntigravityMode } from "./agy.js";
+import { readAntigravityMode, writeAntigravityMode } from "./agy.js";
+import { readDevinMode, writeDevinMode } from "./devin.js";
 import {
   agentEnv,
   botDefaults,
@@ -1029,6 +1030,51 @@ export async function profileMenu(
       available.splice(index, 1);
     }
   }
+  async function configureHarnessApprovals(
+    preset: "agy" | "devin",
+    showCurrent = false,
+  ) {
+    if (preset === "agy") {
+      const current = readAntigravityMode(dir);
+      console.log(
+        `\nAntigravity approvals${showCurrent ? ` (current: ${current ?? "Agent-managed"})` : ""}\n1 - Default (Antigravity asks for approvals as needed)\n2 - Auto (allows workspace edits and sandboxed commands without asking)\n3 - Agent-managed (keep the agent's current mode; Enter keeps this option)`,
+      );
+      for (;;) {
+        const choice = (await io.ask("Approval mode", "3")).trim();
+        if (!choice || ["1", "2", "3"].includes(choice)) {
+          edit.requireCurrent(true, "save");
+          writeAntigravityMode(
+            dir,
+            choice === "1" ? "default" : choice === "2" ? "auto" : undefined,
+          );
+          return;
+        }
+        console.log("Invalid choice.");
+      }
+    }
+    const current = readDevinMode(dir);
+    console.log(
+      `\nDevin approvals${showCurrent ? ` (current: ${current ?? "Agent-managed"})` : ""}\n1 - Code (accept edits; ask for commands and other tools)\n2 - Smart (auto-approve actions Devin judges safe)\n3 - Bypass (auto-approve all tool calls)\n4 - Agent-managed (keep Devin's current mode; Enter keeps this option)`,
+    );
+    for (;;) {
+      const choice = (await io.ask("Approval mode", "4")).trim();
+      if (!choice || ["1", "2", "3", "4"].includes(choice)) {
+        edit.requireCurrent(true, "save");
+        writeDevinMode(
+          dir,
+          choice === "1"
+            ? "accept-edits"
+            : choice === "2"
+              ? "smart"
+              : choice === "3"
+                ? "bypass"
+                : undefined,
+        );
+        return;
+      }
+      console.log("Invalid choice.");
+    }
+  }
   for (;;) {
     console.log("\nHarnesses");
     showHarnesses();
@@ -1037,6 +1083,9 @@ export async function profileMenu(
       (id) => NEW_PRESETS.includes(id) && !removals.has(id),
     );
     const updatable = installed.filter((id) => !removals.has(id));
+    const approvalHarnesses = installed.filter(
+      (id) => (id === "agy" || id === "devin") && !removals.has(id),
+    );
     const shared = (p: Profile) =>
       draft.filter((other) => other.preset === p.preset).length > 1;
     const actions = [
@@ -1046,6 +1095,7 @@ export async function profileMenu(
       ...(draft.length || renameDefaults().length ? [["5", "Rename tag"]] : []),
       ...(installed.length ? [["6", "Uninstall harness"]] : []),
       ...(updatable.length ? [["7", "Check for updates"]] : []),
+      ...(approvalHarnesses.length ? [["8", "Approval mode"]] : []),
     ];
     console.log(
       actions.map(([, name], i) => `${i + 1} - ${name}`).join("\n") +
@@ -1070,8 +1120,13 @@ export async function profileMenu(
     }
     const create = key === "1";
     const uninstall = key === "6";
-    const pickHarness = key === "2" || uninstall;
-    const harnesses = uninstall ? installed : addable;
+    const configureApprovals = key === "8";
+    const pickHarness = key === "2" || uninstall || configureApprovals;
+    const harnesses = uninstall
+      ? installed
+      : configureApprovals
+        ? approvalHarnesses
+        : addable;
     const candidates = key === "3" ? draft.filter(shared) : draft;
     if (create)
       NEW_PRESETS.forEach((id, i) =>
@@ -1138,6 +1193,20 @@ export async function profileMenu(
       console.log(
         "Uninstall already staged. Ctrl+C exits setup without saving.",
       );
+      continue;
+    }
+    if (configureApprovals && (preset === "agy" || preset === "devin")) {
+      try {
+        await configureHarnessApprovals(preset, true);
+        console.log(`Saved ${PRESETS[preset].label} approval mode.`);
+      } catch (error) {
+        io.signal?.throwIfAborted();
+        console.log(
+          error instanceof Error
+            ? error.message
+            : "Could not save approval mode.",
+        );
+      }
       continue;
     }
     if (uninstall) {
@@ -1276,26 +1345,8 @@ export async function profileMenu(
           }
           continue;
         }
-        if (preset === "agy") {
-          console.log(
-            "\nAntigravity approvals\n1 - Default (Antigravity asks for approvals as needed)\n2 - Auto (allows workspace edits and sandboxed commands without asking)\n3 - Agent-managed (keep the agent's current mode; Enter keeps this option)",
-          );
-          for (;;) {
-            const choice = (await io.ask("Approval mode", "3")).trim();
-            if (!choice || ["1", "2", "3"].includes(choice)) {
-              edit.requireCurrent(true, "save");
-              writeAntigravityMode(
-                dir,
-                choice === "1"
-                  ? "default"
-                  : choice === "2"
-                    ? "auto"
-                    : undefined,
-              );
-              break;
-            }
-            console.log("Invalid choice.");
-          }
+        if (preset === "agy" || preset === "devin") {
+          await configureHarnessApprovals(preset);
         }
       }
       // Publish only this account, then keep it in both views across Save and Back.

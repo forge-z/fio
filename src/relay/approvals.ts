@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { isAgyAcp } from "../agy.js";
+import { isDevinAcp } from "../devin.js";
 import {
   numberedApproval,
   parseNumberedReply,
@@ -58,6 +59,7 @@ export function approvePermission(
 
 export function scheduledPermissionModes(agent: BotConfig["agent"]) {
   if (isAgyAcp(agent)) return ["auto", "accept-edits"];
+  if (isDevinAcp(agent)) return ["bypass"];
   switch (basename(agent.command)) {
     case "codex-acp":
       return ["agent"];
