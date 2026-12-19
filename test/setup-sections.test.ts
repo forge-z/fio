@@ -510,10 +510,28 @@ test("first Devin CLI install publishes the verified binary and Check for update
       python,
       '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$6"\nchmod 700 "$6"\n',
     );
-    await drive(file, ["1", "1", "4", "work", "5", "s", "s"]);
+    await drive(file, [
+      "1",
+      "1",
+      "4",
+      "work",
+      "3",
+      "5",
+      "6",
+      "1",
+      "2",
+      "s",
+      "s",
+    ]);
     assert.ok(
       existsSync(join(dataDir, "harnesses/devin/node_modules/.bin/devin")),
     );
+    const modeFile = join(dataDir, "profiles", "devin.json");
+    assert.deepEqual(JSON.parse(readFileSync(modeFile, "utf8")), {
+      mode: "smart",
+    });
+    assert.match(output.join("\n"), /Devin approvals \(current: bypass\)/);
+    assert.match(output.join("\n"), /Saved Devin CLI approval mode\./);
     assert.match(output.join("\n"), /Saved Devin CLI account work\./);
     assert.match(output.join("\n"), /Devin CLI · bundled by Fio/);
     assert.deepEqual(

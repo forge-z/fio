@@ -11,6 +11,7 @@ import {
   sep,
 } from "node:path";
 import type { AntigravityMode } from "./agy.js";
+import { isDevinMode, type DevinMode } from "./devin.js";
 import { isolateProfileEnv } from "./profiles.js";
 import { verifiedExecutorOauth, verifiedCustomOauth } from "./mcp-oauth.js";
 import {
@@ -137,7 +138,11 @@ export interface BotConfig {
     /** Only used when the agent reports context usage. 0 turns it off. */
     maxContextTokens: number;
   };
-  approvals: { timeoutMinutes: number; antigravityMode?: AntigravityMode };
+  approvals: {
+    timeoutMinutes: number;
+    antigravityMode?: AntigravityMode;
+    devinMode?: DevinMode;
+  };
   smartCronTimeoutMinutes?: SmartCronTimeouts;
   /** Send a short line per tool call. Off by default (WhatsApp budgets are small). */
   progressMessages: boolean;
@@ -917,7 +922,7 @@ export function inspectConfig(
     checkKeys(
       approvals,
       `${path}.approvals`,
-      ["timeout_minutes", "antigravity_mode"],
+      ["timeout_minutes", "antigravity_mode", "devin_mode"],
       problems,
     );
     const antigravityMode = approvals.antigravity_mode;
@@ -928,6 +933,11 @@ export function inspectConfig(
     )
       problems.push(
         `${path}.approvals.antigravity_mode must be default or auto`,
+      );
+    const devinMode = approvals.devin_mode;
+    if (devinMode !== undefined && !isDevinMode(devinMode))
+      problems.push(
+        `${path}.approvals.devin_mode must be accept-edits, smart or bypass`,
       );
     const isValidTimeoutMinutes = (minutes: unknown): minutes is number =>
       typeof minutes === "number" &&
@@ -1061,6 +1071,7 @@ export function inspectConfig(
         ...(antigravityMode === "default" || antigravityMode === "auto"
           ? { antigravityMode }
           : {}),
+        ...(isDevinMode(devinMode) ? { devinMode } : {}),
         timeoutMinutes: num(
           approvals.timeout_minutes,
           `${path}.approvals.timeout_minutes`,

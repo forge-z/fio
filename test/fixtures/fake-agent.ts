@@ -100,14 +100,18 @@ const modeIds =
     ? ["default"]
     : modeProtocol === "agy-1.5.30" || modeProtocol === "agy-1.5.30-legacy"
       ? ["default", "accept-edits", "plan"]
-      : modeProtocol === "no-default"
-        ? ["accept-edits", "plan"]
-        : ["default", "auto"]);
+      : modeProtocol === "devin"
+        ? ["accept-edits", "smart", "ask", "plan", "bypass"]
+        : modeProtocol === "no-default"
+          ? ["accept-edits", "plan"]
+          : ["default", "auto"]);
 const usesModeConfig =
   modeProtocol === "config" ||
   modeProtocol === "agy-1.5.30" ||
+  modeProtocol === "devin" ||
   modeProtocol === "no-default";
-if (modeProtocol === "no-default") mode = "accept-edits";
+if (modeProtocol === "no-default" || modeProtocol === "devin")
+  mode = "accept-edits";
 function modeOptions() {
   const modes =
     modeProtocol && modeProtocol !== "config"
@@ -679,15 +683,31 @@ const app = acp
         return { stopReason: "end_turn" };
       }
       if (text.includes("PERMISSION") || process.env.FAKE_WAIT_PERMISSION) {
+        const omitTitle = process.env.FAKE_PERMISSION_OMIT_TITLE === "1";
+        if (omitTitle) {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "call-1",
+              title: process.env.FAKE_PERMISSION_TITLE ?? "Run `rm -rf build`",
+              kind: "execute",
+              status: "pending",
+            },
+          });
+        }
         const response = await client.request(
           acp.methods.client.session.requestPermission,
           {
             sessionId,
-            toolCall: {
-              toolCallId: "call-1",
-              title: process.env.FAKE_PERMISSION_TITLE ?? "Run `rm -rf build`",
-              kind: "execute",
-            },
+            toolCall: omitTitle
+              ? { toolCallId: "call-1" }
+              : {
+                  toolCallId: "call-1",
+                  title:
+                    process.env.FAKE_PERMISSION_TITLE ?? "Run `rm -rf build`",
+                  kind: "execute",
+                },
             options: [
               { optionId: "allow", name: "Allow once", kind: "allow_once" },
               {

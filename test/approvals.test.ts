@@ -3,6 +3,8 @@ import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readAntigravityMode, writeAntigravityMode } from "../src/agy.js";
+import { readDevinMode, writeDevinMode } from "../src/devin.js";
+import { scheduledPermissionModes } from "../src/relay/approvals.js";
 import { fakeBot, harness, readAgentLog, withDir } from "./helpers.js";
 
 const LIST = [
@@ -321,4 +323,133 @@ test("Antigravity Default mode prompts normally on agy 1.5.30 and rejects unavai
       await h.close();
     }
   });
+});
+
+function devinBot(dir: string, protocol = "devin") {
+  const bot = fakeBot(
+    dir,
+    { approvals: { timeoutMinutes: 10 } },
+    { FAKE_AGY_MODE: protocol },
+  );
+  const command = join(dir, "devin");
+  const [node, ...args] = [bot.agent.command, ...bot.agent.args];
+  writeFileSync(
+    command,
+    `#!/bin/sh\n[ "$1" = acp ] || exit 1\nexec ${[node, ...args]
+      .map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'")
+      .join(" ")}\n`,
+    { mode: 0o700 },
+  );
+  bot.agent.command = command;
+  bot.agent.args = ["acp"];
+  return bot;
+}
+
+test("permission request inherits title from preceding tool_call update when omitted", async () => {
+  await withDir("fio-appr-cached-title-", async (dir) => {
+    const bot = fakeBot(dir, {}, { FAKE_PERMISSION_OMIT_TITLE: "1" });
+    const h = await harness(dir, bot);
+    try {
+      await h.channel.push("do it PERMISSION");
+      const asked = await h.channel.waitFor(/Reply with the number/);
+      assert.equal(asked.text, LIST);
+      await h.channel.push("1");
+      await h.relay.idle();
+      assert.equal(h.channel.texts().at(-1), "permission: selected allow");
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("the Devin mode file is private and missing or corrupt settings are ignored", async () => {
+  await withDir("fio-devin-mode-file-", async (dir) => {
+    const profiles = join(dir, "profiles");
+    const file = join(profiles, "devin.json");
+    assert.equal(readDevinMode(dir), undefined);
+    writeDevinMode(dir, undefined);
+    assert.equal(existsSync(profiles), false);
+    writeDevinMode(dir, "bypass");
+    assert.equal(statSync(profiles).mode & 0o777, 0o700);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(readDevinMode(dir), "bypass");
+    writeDevinMode(dir, "smart");
+    assert.equal(readDevinMode(dir), "smart");
+    writeDevinMode(dir, "accept-edits");
+    assert.equal(readDevinMode(dir), "accept-edits");
+    for (const invalid of ["{broken", "null", '{"mode":"invalid"}']) {
+      writeFileSync(file, invalid);
+      assert.equal(readDevinMode(dir), undefined);
+    }
+    writeDevinMode(dir, undefined);
+    assert.equal(existsSync(file), false);
+    assert.equal(readDevinMode(dir), undefined);
+  });
+});
+
+test("a Devin chat applies saved approval mode, honors bot override, and falls back when bypass is unavailable", async () => {
+  await withDir("fio-devin-mode-saved-", async (dir) => {
+    writeDevinMode(dir, "bypass");
+    for (const override of [undefined, "smart"] as const) {
+      const bot = devinBot(dir, "devin");
+      bot.approvals.devinMode = override;
+      const h = await harness(dir, bot);
+      try {
+        const start = readAgentLog(dir).length;
+        await h.channel.push("hello", override ? "100" : "42");
+        await h.relay.idle();
+        assert.match(h.channel.texts().at(-1)!, /reply \d+ to: hello/);
+        const calls = readAgentLog(dir).slice(start);
+        assert.deepEqual(
+          calls
+            .filter(({ method }) => method === "session/set_config_option")
+            .map(({ params }) => params.value),
+          [override ?? "bypass"],
+        );
+      } finally {
+        await h.close();
+      }
+    }
+  });
+  await withDir("fio-devin-bypass-fallback-", async (dir) => {
+    const bot = devinBot(dir, "unavailable");
+    bot.approvals.devinMode = "bypass";
+    const h = await harness(dir, bot);
+    try {
+      await h.channel.push("PERMISSION");
+      await h.relay.idle();
+      assert.equal(h.channel.texts().at(-1), "permission: selected always");
+      assert.doesNotMatch(h.channel.texts().join("\n"), /asks for permission/);
+    } finally {
+      await h.close();
+    }
+  });
+  await withDir("fio-devin-no-smart-", async (dir) => {
+    const bot = devinBot(dir, "unavailable");
+    bot.approvals.devinMode = "smart";
+    const h = await harness(dir, bot);
+    try {
+      await h.channel.push("hello");
+      await h.relay.idle();
+      assert.match(
+        h.channel.texts().join("\n"),
+        /Check Devin approvals in fio setup/,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+test("scheduledPermissionModes selects bypass for Devin CLI ACP", () => {
+  assert.deepEqual(
+    scheduledPermissionModes({
+      command: "/data/harnesses/devin/node_modules/.bin/devin",
+      args: ["acp"],
+      env: {},
+      cwd: "/tmp",
+      idleExitMinutes: 10,
+    }),
+    ["bypass"],
+  );
 });

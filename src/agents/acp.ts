@@ -10,6 +10,7 @@ import {
   type Choices,
 } from "./options.js";
 import type { Logger } from "../channels/channel.js";
+import { isDevinAcp } from "../devin.js";
 
 export { AgentExited };
 
@@ -103,7 +104,7 @@ export class AcpAgent {
         this.update(params),
       )
       .onRequest(acp.methods.client.session.requestPermission, ({ params }) =>
-        this.options.onPermission(params),
+        this.handlePermission(params),
       )
       .connect(
         acp.ndJsonStream(
@@ -176,6 +177,25 @@ export class AcpAgent {
 
   private sessionOptions = new Map<string, acp.SessionConfigOption[]>();
   private sessionModes = new Map<string, string>();
+  private toolCalls = new Map<
+    string,
+    Map<string, { title?: string; kind?: acp.ToolCallUpdate["kind"] }>
+  >();
+
+  private handlePermission(request: acp.RequestPermissionRequest) {
+    const cached = this.toolCalls
+      .get(request.sessionId)
+      ?.get(request.toolCall.toolCallId);
+    const title = request.toolCall.title?.trim()
+      ? request.toolCall.title
+      : (cached?.title ?? request.toolCall.title);
+    const kind = request.toolCall.kind ?? cached?.kind;
+    const enriched =
+      title !== request.toolCall.title || kind !== request.toolCall.kind
+        ? { ...request, toolCall: { ...request.toolCall, title, kind } }
+        : request;
+    return this.options.onPermission(enriched);
+  }
 
   configs(sessionId: string) {
     return this.sessionOptions.get(sessionId) ?? [];
@@ -228,7 +248,12 @@ export class AcpAgent {
     const target = candidates.find(
       (mode) => current === mode || available.includes(mode),
     );
-    if (target || requested === "auto" || typeof requested !== "string")
+    if (
+      target ||
+      requested === "auto" ||
+      requested === "bypass" ||
+      typeof requested !== "string"
+    )
       return target;
     throw error;
   }
@@ -240,9 +265,10 @@ export class AcpAgent {
   ) {
     const modeId = this.options.sessionMode;
     if (!modeId) return response.configOptions;
+    const harnessName = isDevinAcp(this.options) ? "Devin" : "Antigravity";
     const error = new SessionSetupError(
       typeof modeId === "string"
-        ? "Antigravity could not apply the selected approval mode. Check Antigravity approvals in fio setup."
+        ? `${harnessName} could not apply the selected approval mode. Check ${harnessName} approvals in fio setup.`
         : "The harness could not apply the scheduled approval mode.",
     );
     const option = response.configOptions?.find(
@@ -318,7 +344,11 @@ export class AcpAgent {
         this.sessionModes.set(sessionId, target);
         return response.configOptions;
       }
-      if (modeId === "auto" || typeof modeId !== "string")
+      if (
+        modeId === "auto" ||
+        modeId === "bypass" ||
+        typeof modeId !== "string"
+      )
         return response.configOptions;
       throw error;
     } catch {
@@ -428,6 +458,7 @@ export class AcpAgent {
     this.mcpProxy.reset();
     this.sessionOptions.delete(sessionId);
     this.sessionModes?.delete(sessionId);
+    this.toolCalls.delete(sessionId);
     if (!this.capabilities.sessionCapabilities?.close) return;
     try {
       await this.guard(
@@ -470,8 +501,10 @@ export class AcpAgent {
         throw new AgentPromptError(error);
       throw error;
     } finally {
-      if (this.collectors.get(sessionId) === collector)
+      if (this.collectors.get(sessionId) === collector) {
         this.collectors.delete(sessionId);
+        this.toolCalls.delete(sessionId);
+      }
     }
   }
 
@@ -529,6 +562,20 @@ export class AcpAgent {
         this.sessionModes.set(params.sessionId, modeOption.currentValue);
     } else if (update.sessionUpdate === "current_mode_update") {
       this.sessionModes.set(params.sessionId, update.currentModeId);
+    } else if (
+      update.sessionUpdate === "tool_call" ||
+      update.sessionUpdate === "tool_call_update"
+    ) {
+      let calls = this.toolCalls.get(params.sessionId);
+      if (!calls) {
+        calls = new Map();
+        this.toolCalls.set(params.sessionId, calls);
+      }
+      const prev = calls.get(update.toolCallId);
+      const title = update.title?.trim() ? update.title : prev?.title;
+      const kind = update.kind ?? prev?.kind;
+      if (title !== undefined || kind !== undefined)
+        calls.set(update.toolCallId, { title, kind });
     }
     const collector = this.collectors.get(params.sessionId);
     if (!collector) return;

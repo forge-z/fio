@@ -3,6 +3,7 @@ import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { isAgyAcp, readAntigravityMode } from "../agy.js";
+import { isDevinAcp, readDevinMode } from "../devin.js";
 import { AcpAgent, AgentExited, type PromptResult } from "../agents/acp.js";
 import { runtimeServers } from "../agents/mcp.js";
 import {
@@ -403,13 +404,17 @@ export class SessionController {
   }
 
   private async startInteractiveAgent(chat: ChatState, signal: AbortSignal) {
+    const dataDir = dirname(this.host.store.file);
     const antigravityMode = isAgyAcp(this.host.bot.agent)
       ? (this.host.bot.approvals.antigravityMode ??
-        readAntigravityMode(dirname(this.host.store.file)))
+        readAntigravityMode(dataDir))
+      : undefined;
+    const devinMode = isDevinAcp(this.host.bot.agent)
+      ? (this.host.bot.approvals.devinMode ?? readDevinMode(dataDir))
       : undefined;
     const agent = await AcpAgent.start({
       ...this.agentProcess(true),
-      sessionMode: antigravityMode,
+      sessionMode: antigravityMode ?? devinMode,
       signal,
       sessionTimeoutMs: 120_000,
       // Agent stderr can echo prompts or credentials, even before session setup.
@@ -417,8 +422,10 @@ export class SessionController {
       onPermission: (request) =>
         this.host.permission(chat, request, {
           autoApprove:
-            antigravityMode === "auto" &&
-            chat.agent?.mode(request.sessionId) !== "auto",
+            (antigravityMode === "auto" &&
+              chat.agent?.mode(request.sessionId) !== "auto") ||
+            (devinMode === "bypass" &&
+              chat.agent?.mode(request.sessionId) !== "bypass"),
         }),
     });
     if (signal.aborted || this.host.isStopped()) {
