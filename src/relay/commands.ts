@@ -12,6 +12,7 @@ export type CommandName =
   | "recall"
   | "forget"
   | "remember"
+  | "skill"
   | "model"
   | "thinking"
   | "harness"
@@ -208,6 +209,18 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
         "/remember profile|durable|daily <text> - save one shared bot memory",
       ],
     },
+  },
+  {
+    name: "skill",
+    channels: ["telegram", "whatsapp", "console"],
+    acceptsArgs: true,
+    ownerOnlyWhatsApp: true,
+    telegramMenu: {
+      description: "List or read local skills",
+      group: true,
+      order: 14,
+    },
+    help: { default: ["/skill [name] - list or read local skills"] },
   },
   {
     name: "model",

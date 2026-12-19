@@ -1179,7 +1179,7 @@ test("command menus sync per scope, only change what differs and clear stale rec
       .sort((a, b) =>
         JSON.stringify(a.target) < JSON.stringify(b.target) ? -1 : 1,
       );
-  const everywhere = ["new", "stop", "remember", "status", "help"];
+  const everywhere = ["new", "stop", "remember", "status", "help", "skill"];
   const privately = [
     "model",
     "thinking",
@@ -1194,6 +1194,7 @@ test("command menus sync per scope, only change what differs and clear stale rec
     "status",
     "telemetry",
     "help",
+    "skill",
   ];
   assert.deepEqual(writes(), [
     {

@@ -42,6 +42,7 @@ You need Docker with Compose v2.24 or later, outbound internet access, a support
 - [Accounts, tags and switching](docs/harness-switching.md) · [MCP servers and web tools](docs/tools.md)
 - [Bot teams](docs/tools.md#bot-teams) · Set shared tags in **fio setup → Bots → Edit bot → Team**.
 - [Memory, deletion and continuity](docs/memory.md) · [Reminders and scheduled tasks](docs/crons.md)
+- [Local Agent Skills](docs/tools.md#local-agent-skills) · Manage each bot's catalog in **fio setup → Bots → Edit bot → Skills**.
 - [CLI reference, backups and troubleshooting](docs/operations.md) · [Usage reports](docs/telemetry.md)
 - [Advanced configuration reference](docs/operations.md#advanced-configuration) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 

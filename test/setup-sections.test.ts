@@ -100,6 +100,80 @@ const newBot = (name: string, token: string) => [
   "s",
 ];
 
+test("Skills edits each bot's local catalog and stages changes until root save", async (t) =>
+  isolated("fio-sections-skills-", async (dir) => {
+    const output = capture(t);
+    const file = fixture(dir);
+    const root = join(dir, "data", "skills", "release-notes");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      join(root, "SKILL.md"),
+      "---\nname: release-notes\ndescription: Draft release notes.\n---\nBody not shown.\n",
+    );
+    const bot = (name: string) => ({
+      name,
+      teams: ["ops"],
+      agent: { command: process.execPath },
+    });
+    writeFileSync(
+      file,
+      stringify({
+        bots: [bot("writer"), bot("reviewer")],
+      }),
+    );
+    const skills = ["2", "2", "1", "k"];
+    const apply = ["s", "s", "s", "s"];
+    const server = await restarts(file);
+    try {
+      await drive(file, [
+        ...skills,
+        "1",
+        "2",
+        "release-notes",
+        "b",
+        "s",
+        "s",
+        "s",
+      ]);
+      assert.equal(loadConfig(file, {}).bots[0].skills, undefined);
+      await drive(file, [
+        ...skills,
+        "1",
+        "2",
+        "../other",
+        "2",
+        "release-notes",
+        "2",
+        "release-notes",
+        ...apply,
+      ]);
+      const [writer, reviewer] = loadConfig(file, {}).bots;
+      assert.deepEqual(writer.skills, {
+        enabled: true,
+        root: dirname(root),
+        catalog: ["release-notes"],
+      });
+      assert.equal(reviewer.skills, undefined);
+      assert.match(
+        output.join("\n"),
+        /"release-notes" — Draft release notes\./,
+      );
+      assert.match(output.join("\n"), /already in this bot's catalog/);
+      assert.doesNotMatch(output.join("\n"), /Body not shown/);
+      await drive(file, [...skills, "1", ...apply]);
+      assert.equal(loadConfig(file, {}).bots[0].skills?.enabled, false);
+      assert.deepEqual(loadConfig(file, {}).bots[0].skills?.catalog, [
+        "release-notes",
+      ]);
+      await drive(file, [...skills, "3", "1", ...apply]);
+      assert.deepEqual(loadConfig(file, {}).bots[0].skills?.catalog, []);
+      assert.ok(existsSync(join(root, "SKILL.md")));
+      assert.equal(server.calls, 3);
+    } finally {
+      server.close();
+    }
+  }));
+
 test("Team edits multiple tags, keeps or clears them, and replaces old HTTP settings", async (t) =>
   isolated("fio-sections-teams-", async (dir) => {
     const output = capture(t);

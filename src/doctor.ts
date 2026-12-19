@@ -19,6 +19,7 @@ import {
 } from "./config.js";
 import { resolveMemoryHarness } from "./memory/harness.js";
 import { readSecret, secretKind } from "./secrets.js";
+import { skillReadiness } from "./skills.js";
 
 const SAMPLE_SIZE = 10;
 const STUCK_MS = 5 * 60_000;
@@ -438,8 +439,15 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
         ...missingSettings(bot, config.dataDir, env),
       };
       if (summary.configProblems)
-        return { ...summary, status: "invalid" } as const;
-      const review = resolveMemoryHarness(bot, agentEnv(bot, config.bots, env));
+        return {
+          ...summary,
+          status: "invalid",
+          ...(config.errors[index].some((issue) =>
+            issue.startsWith(`bots[${index}].skills`),
+          ) && { skillsConfigInvalid: true }),
+        } as const;
+      const runtimeEnv = agentEnv(bot, config.bots, env);
+      const review = resolveMemoryHarness(bot, runtimeEnv);
       const [harness, mcp] = await Promise.all([
         checkHarness(bot, config, env),
         checkMcpServers(bot.mcpServers, {
@@ -455,6 +463,9 @@ async function checkBots(config: Config | undefined, env: NodeJS.ProcessEnv) {
         ...summary,
         status: "checked",
         harness,
+        ...(bot.skills && {
+          skills: skillReadiness(bot.skills, runtimeEnv, bot.agent.cwd),
+        }),
         memoryReview: review.run
           ? { status: "configured" }
           : { status: "off", reason: review.reason },
@@ -531,9 +542,22 @@ function format(report: Awaited<ReturnType<typeof diagnose>>) {
       lines.push(
         `  ${bot.configProblems} configuration problem(s); probes skipped`,
       );
+      if (bot.skillsConfigInvalid)
+        lines.push(
+          "  Skills: invalid settings. Open fio setup → Bots → Skills and check the catalog names and enabled setting.",
+        );
       continue;
     }
     lines.push(`  Harness: ${bot.harness}`);
+    if (bot.skills) {
+      lines.push(
+        `  Skills: ${bot.skills.enabled ? "enabled" : "disabled"} (${bot.skills.entries.length} configured)`,
+      );
+      for (const skill of bot.skills.entries)
+        lines.push(
+          `    ${skill.name ?? "(invalid name)"}: ${skill.ready ? "ready" : skill.issues.join(" ")}`,
+        );
+    }
     lines.push(
       bot.memoryReview.status === "configured"
         ? "  Model review: configured (login not checked)"
