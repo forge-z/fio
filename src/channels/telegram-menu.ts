@@ -48,7 +48,7 @@ const COMMAND_CATEGORIES = {
 
 export type CommandCategory = keyof typeof COMMAND_CATEGORIES;
 type CommandMenuAction =
-  { command: CommandName } | { category?: CommandCategory };
+  { command: CommandName } | { category?: CommandCategory } | { close: true };
 
 export function commandMenu(
   entries: readonly TelegramMenuEntry[],
@@ -76,7 +76,7 @@ export function commandMenu(
         rows.push([button(name, { category: name })]);
     }
   }
-  rows.push(buttons(["status", "help"]));
+  rows.push(buttons(["status", "help"]), [button("Close", { close: true })]);
   return {
     text: category ? `Fio menu · ${category}` : "Fio menu",
     rows,

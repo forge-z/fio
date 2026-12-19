@@ -1455,7 +1455,7 @@ test("every menu command is handled by Fio and appears in /help", async () => {
   });
 });
 
-test("inline controls stay available in both command-list modes, with Status and Help last", async () => {
+test("inline controls stay available in both command-list modes, with Status and Help last before Close", async () => {
   await withDir("fio-ux-inline-menu-", async (dir) => {
     for (const [menu, enabled] of [
       ["essential", true],
@@ -1511,7 +1511,16 @@ test("inline controls stay available in both command-list modes, with Status and
         const messageId = 1;
         assert.deepEqual(
           main.map(({ text }) => text),
-          ["Model", "Thinking", "Session", "Memory", "Tools", "Status", "Help"],
+          [
+            "Model",
+            "Thinking",
+            "Session",
+            "Memory",
+            "Tools",
+            "Status",
+            "Help",
+            "Close",
+          ],
         );
         await h.deliver(
           press(
@@ -1524,7 +1533,7 @@ test("inline controls stay available in both command-list modes, with Status and
         )!;
         assert.deepEqual(
           labels(session).map(({ text }) => text),
-          ["Start", "Stop", "New", "← Menu", "Status", "Help"],
+          ["Start", "Stop", "New", "← Menu", "Status", "Help", "Close"],
         );
         await h.deliver(
           press(
@@ -1559,6 +1568,7 @@ test("inline controls stay available in both command-list modes, with Status and
               "← Menu",
               "Status",
               "Help",
+              "Close",
             ],
           );
           await h.deliver(
@@ -1593,6 +1603,62 @@ test("inline controls stay available in both command-list modes, with Status and
       } finally {
         await h.close();
       }
+    }
+  });
+});
+
+test("Close dismisses the main command menu and each category in place", async () => {
+  await withDir("fio-ux-close-menu-", async (dir) => {
+    const h = await relayChat(dir);
+    const keyboard = (call: Call) =>
+      (
+        call.body.reply_markup as {
+          inline_keyboard: { text: string; callback_data: string }[][];
+        }
+      ).inline_keyboard;
+    const edits = () =>
+      h.tg.calls.filter(({ method }) => method === "editMessageText");
+    try {
+      let messageId = 0;
+      for (const category of [undefined, "Session", "Memory", "Tools"]) {
+        await h.deliver(update({ text: "/menu" }));
+        messageId++;
+        let menu = h.tg.sends().at(-1)!;
+        if (category) {
+          const entry = keyboard(menu)
+            .flat()
+            .find(({ text }) => text === category)!;
+          await h.deliver(press(entry.callback_data, messageId));
+          menu = edits().at(-1)!;
+          assert.equal(menu.body.text, `Fio menu · ${category}`);
+          assert.ok(
+            keyboard(menu)
+              .flat()
+              .some(({ text }) => text === "← Menu"),
+          );
+        }
+        const rows = keyboard(menu);
+        assert.deepEqual(
+          rows.slice(-2).map((row) => row.map(({ text }) => text)),
+          [["Status", "Help"], ["Close"]],
+        );
+        const [status] = rows.at(-2)!;
+        const [close] = rows.at(-1)!;
+        await h.deliver(press(close!.callback_data, messageId));
+        const closed = edits().at(-1)!;
+        assert.equal(closed.body.message_id, messageId);
+        assert.equal(closed.body.text, "Fio menu\nClosed.");
+        assert.deepEqual(keyboard(closed), []);
+
+        const before = [h.tg.sends().length, edits().length];
+        await h.deliver(press(status!.callback_data, messageId));
+        await h.deliver(press(close!.callback_data, messageId));
+        assert.deepEqual([h.tg.sends().length, edits().length], before);
+      }
+      assert.equal(h.tg.sends().length, messageId);
+      assert.deepEqual(prompts(dir), []);
+    } finally {
+      await h.close();
     }
   });
 });

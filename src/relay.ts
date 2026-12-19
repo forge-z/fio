@@ -824,6 +824,13 @@ export class Relay {
           menu.expiresAt <= this.now()
         )
           return;
+        if ("close" in action) {
+          chat.commandMenu = undefined;
+          await this.channel
+            .showMenu?.(chat.chatId, "Fio menu\nClosed.", [], menu.messageId)
+            .catch(() => {});
+          return;
+        }
         if (!("command" in action))
           return this.showCommandMenu(chat, action.category, menu.messageId);
         const text = `/${action.command}`;
