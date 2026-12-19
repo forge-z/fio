@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Store } from "../src/store.js";
 import { Relay } from "../src/relay.js";
-import { REACTION_INSTRUCTION } from "../src/relay/reaction.js";
+import {
+  NON_EMPTY_REACTION_INSTRUCTION,
+  REACTION_INSTRUCTION,
+} from "../src/relay/reaction.js";
 import type { BotConfig } from "../src/config.js";
 import { TelegramChannel } from "../src/channels/telegram.js";
 import {
@@ -321,6 +324,154 @@ for (const { name, chunks, expected, refused } of [
       }
     }));
 }
+
+test("Telegram treats a reaction-only empty_response ACP error as a completed turn", () =>
+  withDir("fio-reaction-empty-response-", async (dir) => {
+    const emptyError = {
+      code: -32603,
+      message: "Empty response",
+      data: { "cognition.ai/errorKind": "empty_response" },
+    };
+    const h = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        { react: { emoji: "❤️" } },
+        { fail: emptyError },
+      ]),
+    });
+    try {
+      const input = update({ text: "good bot" });
+      await h.deliver(input);
+      assert.deepEqual(
+        h.tg.calls
+          .filter((call) => call.method === "setMessageReaction")
+          .map((call) => call.body),
+        [
+          {
+            chat_id: String(OWNER),
+            message_id: input.message.message_id,
+            reaction: [{ type: "emoji", emoji: "❤️" }],
+          },
+        ],
+      );
+      assert.deepEqual(
+        h.tg.sends().map((call) => call.body.text),
+        [],
+      );
+    } finally {
+      await h.close();
+    }
+  }));
+
+test("Telegram still reports empty_response without a reaction and non-empty errors after a reaction", () =>
+  withDir("fio-reaction-errors-", async (dir) => {
+    const emptyOnly = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        {
+          fail: {
+            code: -32603,
+            message: "Empty response",
+            data: { "cognition.ai/errorKind": "empty_response" },
+          },
+        },
+      ]),
+    });
+    try {
+      await emptyOnly.deliver(update({ text: "status?" }));
+      assert.deepEqual(
+        emptyOnly.tg.sends().map((call) => call.body.text),
+        [
+          "The agent could not run this turn (Agent prompt failed.). It was not retried.",
+        ],
+      );
+    } finally {
+      await emptyOnly.close();
+    }
+
+    const quotaAfterReact = await relayChat(dir, {
+      FAKE_SCRIPT: JSON.stringify([
+        { react: { emoji: "❤️" } },
+        {
+          fail: {
+            code: -32011,
+            message: "Quota exhausted.",
+            data: { "cognition.ai/errorKind": "resource_exhausted" },
+          },
+        },
+      ]),
+    });
+    try {
+      await quotaAfterReact.deliver(update({ text: "good bot" }));
+      assert.deepEqual(
+        quotaAfterReact.tg.sends().map((call) => call.body.text),
+        [
+          "The agent could not run this turn (Agent prompt failed.). It was not retried.",
+        ],
+      );
+    } finally {
+      await quotaAfterReact.close();
+    }
+  }));
+
+test("Devin CLI asks for a suppressed ok after a reaction-only turn", () =>
+  withDir("fio-devin-reaction-", async (dir) => {
+    const base = fakeBot(
+      dir,
+      {},
+      {
+        FAKE_SCRIPT: JSON.stringify([{ react: { emoji: "❤️" } }, "ok"]),
+      },
+    );
+    const command = join(dir, "devin");
+    const [node, ...args] = [base.agent.command, ...base.agent.args];
+    writeFileSync(
+      command,
+      `#!/bin/sh\n[ "$1" = acp ] || exit 1\nexec ${[node, ...args]
+        .map((arg) => "'" + arg.replaceAll("'", "'\\''") + "'")
+        .join(" ")}\n`,
+      { mode: 0o700 },
+    );
+    const h = await relayChat(
+      dir,
+      {
+        FAKE_SCRIPT: JSON.stringify([{ react: { emoji: "❤️" } }, "ok"]),
+      },
+      { agent: { ...base.agent, command, args: ["acp"] } },
+    );
+    try {
+      const input = update({ text: "good bot" });
+      await h.deliver(input);
+      const prompt = promptText(prompts(dir)[0]!);
+      assert.ok(prompt.includes(NON_EMPTY_REACTION_INSTRUCTION));
+      const toolDescriptions = readAgentLog(dir)
+        .filter((line) => line.method === "reaction/tool")
+        .map((line) =>
+          String((line.params as { description?: string }).description),
+        );
+      assert.ok(
+        toolDescriptions.some((description) =>
+          description.includes('reply with only "ok"'),
+        ),
+      );
+      assert.deepEqual(
+        h.tg.calls
+          .filter((call) => call.method === "setMessageReaction")
+          .map((call) => call.body),
+        [
+          {
+            chat_id: String(OWNER),
+            message_id: input.message.message_id,
+            reaction: [{ type: "emoji", emoji: "❤️" }],
+          },
+        ],
+      );
+      assert.deepEqual(
+        h.tg.sends().map((call) => call.body.text),
+        [],
+      );
+    } finally {
+      await h.close();
+    }
+  }));
 
 test("Telegram delivers a reaction before pre-tool reply text and suppresses acknowledgement blocks", () =>
   withDir("fio-reaction-order-", async (dir) => {
