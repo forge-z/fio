@@ -16,6 +16,7 @@ import {
 import { lstat, open, opendir } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, normalize, relative, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { inDirectory } from "../files/workspace.js";
 import { containsEntry, storable } from "./entries.js";
 import { DEFAULT_HANDOFF_TTL_HOURS, handoffMinTime } from "./handoff.js";
@@ -51,6 +52,11 @@ export interface SearchHit {
   score: number;
 }
 
+interface NoteSnapshot {
+  path: string;
+  content: string;
+}
+
 export type UpdateResult =
   { ok: true; bytes: number } | { ok: false; error: string };
 
@@ -59,7 +65,12 @@ function appendLine(before: string, line: string) {
 }
 
 function words(text: string) {
-  return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  return (
+    text
+      .normalize("NFC")
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu) ?? []
+  );
 }
 
 function searchTerms(query: string) {
@@ -97,6 +108,58 @@ function rankLines(
     hits.splice(before < 0 ? hits.length : before, 0, hit);
     if (hits.length > cap) hits.pop();
   });
+}
+
+function rankNotes(
+  notes: NoteSnapshot[],
+  terms: string[],
+  cap: number,
+): SearchHit[] {
+  if (!notes.length) return [];
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA temp_store=MEMORY");
+    try {
+      db.exec(`CREATE VIRTUAL TABLE notes USING fts5(
+        path UNINDEXED, line UNINDEXED, text, tokenize='unicode61 remove_diacritics 2'
+      )`);
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        !error.message.includes("no such module: fts5")
+      )
+        throw error;
+      const hits: SearchHit[] = [];
+      for (const { path, content } of notes)
+        rankLines(hits, path, content, terms, cap);
+      return hits;
+    }
+    db.exec("BEGIN");
+    const insert = db.prepare(
+      "INSERT INTO notes(path,line,text) VALUES (?,?,?)",
+    );
+    for (const { path, content } of notes) {
+      content.split("\n").forEach((line, index) => {
+        const text = line.trim();
+        if (text) insert.run(path, index + 1, text);
+      });
+    }
+    db.exec("COMMIT");
+    return db
+      .prepare(
+        `SELECT path,line,text,-bm25(notes) AS score
+        FROM notes WHERE notes MATCH ? ORDER BY score DESC, rowid LIMIT ?`,
+      )
+      .all(terms.map((term) => `"${term}"*`).join(" OR "), cap)
+      .map(({ path, line, text, score }) => ({
+        path: String(path),
+        line: Number(line),
+        text: String(text),
+        score: Number(score),
+      }));
+  } finally {
+    db.close();
+  }
 }
 
 function formatHits(hits: SearchHit[]) {
@@ -332,25 +395,18 @@ export class MemoryFiles {
     return [MEMORY_FILE, PROFILE_FILE, ...handoffs, ...daily];
   }
 
-  /**
-   * Plain-text ranked search. A line scores by how many distinct query words
-   * it contains (prefix match, so "migrat" finds "migrating"), then by
-   * occurrences; ties keep file priority (MEMORY.md, PROFILE.md, newer handoffs, newer
-   * daily notes) and line order.
-   */
   searchHits(query: string, limit = 8): SearchHit[] {
     const terms = searchTerms(query);
     if (!terms.length) return [];
-    const cap = searchCap(limit);
-    const hits: SearchHit[] = [];
+    const notes: NoteSnapshot[] = [];
     for (const path of this.files().slice(0, SEARCH_MAX_FILES)) {
       try {
-        rankLines(hits, path, this.read(path), terms, cap);
+        notes.push({ path, content: this.read(path) });
       } catch {
         continue;
       }
     }
-    return hits;
+    return rankNotes(notes, terms, searchCap(limit));
   }
 
   /** `path:line: text` lines, each and all capped. */
@@ -361,15 +417,14 @@ export class MemoryFiles {
   async searchAsync(query: string, limit = 8) {
     const terms = searchTerms(query);
     if (!terms.length) return "";
-    const cap = searchCap(limit);
-    const hits: SearchHit[] = [];
+    const notes: NoteSnapshot[] = [];
     const scan = async (dir: string, name: string, path = name) => {
       try {
         const content = await readRecall(
           join(dir, name),
           path === PROFILE_FILE ? PROFILE_LIMIT : READ_LIMIT,
         );
-        rankLines(hits, path, content, terms, cap);
+        notes.push({ path, content });
       } catch {
         // A missing or unsafe file is not searchable.
       }
@@ -402,7 +457,7 @@ export class MemoryFiles {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    return formatHits(hits);
+    return formatHits(rankNotes(notes, terms, searchCap(limit)));
   }
 
   /** A Markdown file inside the memory directory. */

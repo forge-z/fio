@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -100,6 +101,51 @@ test("memory_search output is capped", async () => {
     const lines = output.trim().split("\n");
     assert.ok(lines.length <= 20, "at most 20 hits");
     assert.ok(lines.every((line) => line.length <= 400));
+  });
+});
+
+test("memory search uses local BM25 and indexes current note contents with no stale hits", async () => {
+  await withDir("fio-mem-bm25-", async (dir) => {
+    const files = new MemoryFiles(dir, { now: () => NOON, timezone: "UTC" });
+    writeFileSync(
+      join(dir, "MEMORY.md"),
+      "Café café " + "filler ".repeat(70) + "\n\nCafé\n",
+    );
+    assert.match(
+      await files.searchAsync('"CAFE" * ('),
+      /^MEMORY\.md:3: Café\n/,
+    );
+    assert.equal(files.searchHits("caf", 1)[0]?.line, 3);
+    assert.ok(files.update("Café café", "espresso").ok);
+    assert.match(
+      await files.searchAsync("espresso"),
+      /^MEMORY\.md:1: espresso/,
+    );
+    assert.equal(await files.searchAsync("cafe"), "MEMORY.md:3: Café");
+    const daily = files.note("Freshly milled beans");
+    assert.ok((await files.searchAsync("milled")).startsWith(`${daily}:1:`));
+    unlinkSync(join(dir, daily));
+    unlinkSync(join(dir, "MEMORY.md"));
+    assert.equal(await files.searchAsync("milled espresso cafe"), "");
+  });
+});
+
+test("memory search keeps word-prefix results on SQLite builds without FTS5", async (t) => {
+  const exec = DatabaseSync.prototype.exec;
+  t.mock.method(
+    DatabaseSync.prototype,
+    "exec",
+    function (this: DatabaseSync, sql: string) {
+      if (sql.includes("USING fts5")) throw new Error("no such module: fts5");
+      return exec.call(this, sql);
+    },
+  );
+  await withDir("fio-mem-no-fts5-", async (dir) => {
+    writeFileSync(join(dir, "MEMORY.md"), "Local indexing");
+    assert.equal(
+      await new MemoryFiles(dir).searchAsync("index"),
+      "MEMORY.md:1: Local indexing",
+    );
   });
 });
 
