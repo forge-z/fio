@@ -173,7 +173,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     },
     help: {
       default: [
-        "/recall [user|assistant] <words> | #id | clear - private transcript",
+        "/recall [user|assistant] <words> | #id | clear - private transcript; use #id for context, --since and --until for UTC date filters",
       ],
     },
   },

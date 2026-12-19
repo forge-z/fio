@@ -16,6 +16,8 @@ In an authorized direct conversation, automatic memory is scoped by bot, channel
 
 `/memory` and `/memory status` show transcript capture, local fact extraction and optional model review separately. “No automatic facts” does not mean capture is off. Try sending a fresh, non-forwarded message like “Prefiro café sem açúcar.” in the bot's private chat. Fio can learn that preference without the agent writing a file or calling a tool. `/recall user café` checks the transcript independently.
 
+`/recall #12` shows the selected message with its nearest retained predecessor and successor in the same private transcript. Run the displayed Previous or Next command to move the selection. Add `--since 2026-12-10` (inclusive) or `--until 2026-12-12` (exclusive), or both, after the ID or search words. Dates start at midnight UTC; use a UTC timestamp such as `2026-12-12T09:30:00Z` for a time within a day. Navigation keeps those filters, and an unavailable or out-of-range ID shows no context.
+
 For handoffs, `/forget <words>` matches the summary text and removes both the database record and its Markdown file. `/forget all` removes all recorded handoffs in the requesting chat, including expired ones. `/recall clear` and `/memory off` do not erase handoffs. These controls do not erase provider records, native sessions, shared notes, delivery records or backups. Never use chat to transmit secrets.
 
 ## Correct a recurring Telegram task
@@ -103,6 +105,8 @@ Use `/memory` to review the current facts and their source IDs. Facts can outliv
 ## Shared notes
 
 `/remember profile Prefer short answers`, `/remember durable Use metric units` and `/remember daily Review the draft` write bot-level Markdown notes under `bots/<name>/memory/`. Other users and accounts on that bot may see them. Review `PROFILE.md`, `MEMORY.md` and `daily/` separately when removing sensitive data. Use one plain line of 8–450 characters and omit operational data and secrets. These are not private facts.
+
+The `memory_search` tool ranks matching note lines with SQLite FTS5/BM25. It matches words and word prefixes (for example, `migrat` finds “migrating”) and returns file names and line numbers. Each search indexes the current eligible Markdown files in memory, so it does not make a retained copy and needs no external API. If SQLite was built without FTS5, the tool falls back to basic word-prefix search.
 
 ## Changing sessions or accounts
 

@@ -29,6 +29,45 @@ function meetsReviewMinimum(text: string) {
 
 const USAGE =
   "Use /memory [status|profile|digest|off|on], /forget <words|all> or /recall [user|assistant] <words>, #id or clear.";
+const RECALL_USAGE =
+  "Use /recall [user|assistant] <words> or /recall #id, optionally followed by --since <UTC date/time> and/or --until <UTC date/time> (YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss[.sss]Z).";
+
+function recallDate(value: string) {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (!date && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(value))
+    return;
+  const at = Date.parse(value);
+  if (
+    Number.isFinite(at) &&
+    new Date(at).toISOString() ===
+      (date
+        ? value + "T00:00:00.000Z"
+        : value.includes(".")
+          ? value
+          : value.slice(0, -1) + ".000Z")
+  )
+    return at;
+}
+
+function recallOptions(arg: string) {
+  const start = arg.search(/(?:^|\s)--(?:since|until)(?=\s|$)/);
+  if (start === -1) return { query: arg, range: {}, filters: "" };
+  const query = arg.slice(0, start).trimEnd();
+  const filters = arg.slice(start).trim();
+  const tokens = filters.split(/\s+/);
+  const range: { since?: number; until?: number } = {};
+  for (let i = 0; i < tokens.length; i += 2) {
+    const flag = tokens[i];
+    const key =
+      flag === "--since" ? "since" : flag === "--until" ? "until" : undefined;
+    const at = recallDate(tokens[i + 1] ?? "");
+    if (!key || at === undefined || range[key] !== undefined) return;
+    range[key] = at;
+  }
+  if (!query || (range.since ?? -Infinity) >= (range.until ?? Infinity)) return;
+  return { query, range, filters: " " + filters };
+}
+
 function direct(message: InboundMessage) {
   return (
     message.chatId === message.senderId &&
@@ -797,35 +836,60 @@ export class AutomaticMemory {
   }
 
   private search(scope: MemoryScope, arg: string) {
-    if (!arg) return USAGE;
-    const id = /^#(\d+)$/.exec(arg);
-    const role = /^(user|assistant)\s+/i.exec(arg);
-    const hits = id
-      ? [this.transcript.read(scope, Number(id[1]), this.now())]
-      : this.transcript.search(
-          scope,
-          arg.slice(role?.[0].length ?? 0),
-          this.now(),
-          role?.[1].toLowerCase() as "user" | "assistant" | undefined,
-        );
+    const options = recallOptions(arg);
+    if (!options?.query) return RECALL_USAGE;
+    const { query, range, filters } = options;
+    const id = /^#(\d+)$/.exec(query)?.[1];
+    const anchor = id === undefined ? undefined : Number(id);
+    if (anchor !== undefined && !Number.isSafeInteger(anchor))
+      return "No matching transcript entries.";
+    const role = /^(user|assistant)\s+/i.exec(query);
+    const hits =
+      anchor !== undefined
+        ? this.transcript.around(scope, anchor, this.now(), range)
+        : this.transcript.search(
+            scope,
+            query.slice(role?.[0].length ?? 0),
+            this.now(),
+            role?.[1].toLowerCase() as "user" | "assistant" | undefined,
+            range,
+          );
     const lines: string[] = [];
-    for (const entry of hits) {
+    for (const [index, entry] of hits.entries()) {
       if (!entry) continue;
       const text =
-        !id && entry.text.length > 400
+        entry.id !== anchor && entry.text.length > 400
           ? Array.from(entry.text).slice(0, 400).join("") + "…"
           : entry.text;
       const source =
         entry.cronId === undefined
           ? entry.role
           : `${entry.role} · Smart Cron #${entry.cronId}`;
+      const position =
+        anchor === undefined
+          ? ""
+          : index === 1
+            ? " · selected"
+            : index === 0
+              ? " · previous"
+              : " · next";
       lines.push(
-        `#${entry.id} ${source} ${new Date(entry.at).toISOString()}\n${text}`,
+        `#${entry.id} ${source} ${new Date(entry.at).toISOString()}${position}\n${text}`,
       );
     }
-    return lines.length
-      ? "Total Recall (historical text only)\n" + lines.join("\n\n")
-      : "No matching transcript entries.";
+    if (!lines.length) return "No matching transcript entries.";
+    const links =
+      anchor !== undefined
+        ? [
+            hits[0] && `Previous: /recall #${hits[0].id}${filters}`,
+            hits[2] && `Next: /recall #${hits[2].id}${filters}`,
+          ].filter(Boolean)
+        : [];
+    return (
+      "Total Recall (historical text only)\n" +
+      lines.join("\n\n") +
+      (links.length ? "\n\n" + links.join("\n") : "")
+    );
   }
 
   /** Handle explicit corrections locally. Never enqueue the reply or quoted

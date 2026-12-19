@@ -5,6 +5,7 @@ import type { InboundMessage } from "../src/channels/channel.js";
 import { parseUpdate } from "../src/channels/telegram.js";
 import { AutomaticMemory } from "../src/memory/automatic.js";
 import { Curator } from "../src/memory/curator.js";
+import { Transcript } from "../src/memory/transcript.js";
 import { Store } from "../src/store.js";
 import { withDir } from "./helpers.js";
 
@@ -248,6 +249,140 @@ test("curation runs in the background on user evidence alone and exact recall in
   );
   assert.doesNotMatch(memory.command(message("/recall #1", "100"))!, /SQLite/);
   assert.equal(memory.command(message("/unknown")), undefined);
+});
+
+test("recall browses chronologically in a UTC range and only within the selected identity", (t) => {
+  const { open, store, advance } = fixture(t);
+  const now = advance(0);
+  const memory = open();
+  const scope = {
+    bot: "test",
+    channel: "telegram",
+    chatId: "42",
+    senderId: "42",
+  };
+  const transcript = new Transcript(store.db);
+  const command = (arg: string) => memory.command(message("/recall " + arg))!;
+  const previous = transcript.append(
+    scope,
+    "user",
+    "Before the cobalt turn",
+    now,
+  )!;
+  const selected = transcript.append(
+    scope,
+    "assistant",
+    "Selected cobalt turn",
+    now + 1001,
+  )!;
+  for (const other of [
+    { ...scope, bot: "other" },
+    { ...scope, channel: "whatsapp" },
+    { ...scope, chatId: "100" },
+    { ...scope, senderId: "100" },
+  ]) {
+    const foreign = transcript.append(
+      other,
+      "user",
+      "Foreign cobalt turn",
+      now + 1001,
+    );
+    assert.equal(command(`#${foreign}`), "No matching transcript entries.");
+  }
+  const next = transcript.append(
+    scope,
+    "user",
+    "After the cobalt turn",
+    now + 1001,
+  )!;
+  advance(1001);
+  const output = command(`#${selected}`);
+  assert.match(
+    output,
+    /Before the cobalt turn[\s\S]*Selected cobalt turn[\s\S]*After the cobalt turn/,
+  );
+  assert.doesNotMatch(output, /Foreign/);
+  assert.match(
+    output,
+    new RegExp(`Previous: /recall #${previous}\\nNext: /recall #${next}`),
+  );
+  const since = "--since 2026-12-13T05:59:01.001Z";
+  assert.doesNotMatch(command(`#${selected} ${since}`), /Before/);
+  assert.ok(
+    command(`#${selected} ${since}`).endsWith(
+      `Next: /recall #${next} ${since}`,
+    ),
+  );
+  assert.match(command(`user cobalt ${since}`), /After the cobalt turn/);
+  assert.doesNotMatch(
+    command(`user cobalt ${since}`),
+    /Before|Selected|Foreign/,
+  );
+  assert.equal(
+    command(`#${selected} --until 2026-12-13T05:59:01.001Z`),
+    "No matching transcript entries.",
+  );
+  assert.match(
+    command("cobalt --since 2026-12-13 --until 2026-12-14"),
+    /Selected cobalt turn/,
+  );
+  assert.match(command("cobalt --since 2026-02-30"), /^Use \/recall/);
+  assert.match(
+    command("cobalt --since 2026-12-14 --until 2026-12-13"),
+    /^Use \/recall/,
+  );
+});
+
+test("recall context cannot recover expired, forgotten, cleared or paused transcript entries", (t) => {
+  const { open, store, advance } = fixture(t);
+  const memory = open();
+  const now = advance(0);
+  const scope = {
+    bot: "test",
+    channel: "telegram",
+    chatId: "42",
+    senderId: "42",
+  };
+  const transcript = new Transcript(store.db);
+  const command = (text: string) => memory.command(message(text))!;
+  const expired = transcript.append(
+    scope,
+    "user",
+    "Expired predecessor",
+    now - 90 * 86_400_000,
+  );
+  const selected = transcript.append(scope, "user", "Selected message", now);
+  const forgotten = transcript.append(
+    scope,
+    "assistant",
+    "Forgotten successor",
+    now,
+  );
+  transcript.append(scope, "user", "Retained successor", now);
+  assert.match(command(`/recall #${selected}`), /Forgotten successor/);
+  assert.equal(
+    command(`/recall #${expired} --since 2020-01-01`),
+    "No matching transcript entries.",
+  );
+  command("/forget forgotten");
+  assert.equal(
+    command(`/recall #${forgotten}`),
+    "No matching transcript entries.",
+  );
+  assert.match(command(`/recall #${selected}`), /Retained successor/);
+  assert.doesNotMatch(command(`/recall #${selected}`), /Forgotten|Expired/);
+  command("/memory off");
+  assert.match(
+    command(`/recall #${selected}`),
+    /^Automatic memory and transcript off/,
+  );
+  command("/memory on");
+  assert.match(command(`/recall #${selected}`), /Selected message/);
+  command("/recall clear");
+  assert.equal(
+    command(`/recall #${selected}`),
+    "No matching transcript entries.",
+  );
 });
 
 test("private controls block queued or late writes, persist opt-out and forget only matching data", (t) => {

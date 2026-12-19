@@ -1,6 +1,6 @@
 // Search adapted from pi-bot's transcript-recall.ts (ForgeZ, MIT), based on
 // Pocket (Tanner Middleton, MIT). See THIRD_PARTY_NOTICES.md.
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { memoryTerms, safeMemoryText } from "./extract.js";
 
 export interface MemoryScope {
@@ -19,11 +19,36 @@ interface Entry {
   cronId?: number;
 }
 
+interface TimeRange {
+  since?: number;
+  until?: number;
+}
+
 const RETENTION = 90 * 86_400_000;
 const MAX_ENTRIES = 2000;
 const OWNER = "bot=? AND channel=? AND chat_id=? AND sender_id=?";
 function owner(scope: MemoryScope) {
   return [scope.bot, scope.channel, scope.chatId, scope.senderId];
+}
+
+function browseArgs(scope: MemoryScope, nowMs: number, range: TimeRange) {
+  return [
+    ...owner(scope),
+    Math.max(nowMs - RETENTION + 1, range.since ?? -Infinity),
+    range.until ?? Number.MAX_SAFE_INTEGER,
+  ];
+}
+
+function visibleEntry(row: Record<string, SQLOutputValue>): Entry | undefined {
+  const { id, role, text, at, cron_id: cronId } = row;
+  if (typeof text !== "string" || !safeMemoryText(text)) return;
+  return {
+    id: Number(id),
+    role: role as Role,
+    text,
+    at: Number(at),
+    ...(cronId !== null && { cronId: Number(cronId) }),
+  };
 }
 
 function normalize(text: string) {
@@ -88,18 +113,37 @@ export class Transcript {
   read(scope: MemoryScope, id: number, nowMs: number): Entry | undefined {
     const row = this.db
       .prepare(
-        `SELECT role,text,at,cron_id FROM transcripts WHERE ${OWNER} AND id=? AND at>?`,
+        `SELECT id,role,text,at,cron_id FROM transcripts WHERE ${OWNER} AND id=? AND at>?`,
       )
       .get(...owner(scope), id, nowMs - RETENTION);
-    if (!row || typeof row.text !== "string" || !safeMemoryText(row.text))
-      return;
-    return {
-      id,
-      role: row.role as Role,
-      text: row.text,
-      at: Number(row.at),
-      ...(row.cron_id !== null && { cronId: Number(row.cron_id) }),
+    return row && visibleEntry(row);
+  }
+
+  around(scope: MemoryScope, id: number, nowMs: number, range: TimeRange) {
+    const anchor = this.read(scope, id, nowMs);
+    if (
+      !anchor ||
+      anchor.at < (range.since ?? -Infinity) ||
+      anchor.at >= (range.until ?? Infinity)
+    )
+      return [];
+    const neighbor = (older: boolean) => {
+      const op = older ? "<" : ">";
+      const order = older ? "DESC" : "ASC";
+      const rows = this.db.prepare(
+        `SELECT id,role,text,at,cron_id FROM transcripts WHERE ${OWNER}
+         AND at>=? AND at<? AND (at,id)${op}(?,?) ORDER BY at ${order},id ${order}`,
+      );
+      for (const row of rows.iterate(
+        ...browseArgs(scope, nowMs, range),
+        anchor.at,
+        anchor.id,
+      )) {
+        const entry = visibleEntry(row);
+        if (entry) return entry;
+      }
     };
+    return [neighbor(true), anchor, neighbor(false)];
   }
 
   search(
@@ -107,25 +151,20 @@ export class Transcript {
     query: string,
     nowMs: number,
     role?: Role,
+    range: TimeRange = {},
   ): Entry[] {
     const matches = transcriptMatcher(query);
     const hits: Entry[] = [];
     const rows = this.db.prepare(
-      `SELECT id,role,text,at,cron_id FROM transcripts WHERE ${OWNER} AND at>? ORDER BY at DESC,id DESC LIMIT ${MAX_ENTRIES}`,
+      `SELECT id,role,text,at,cron_id FROM transcripts WHERE ${OWNER} AND at>=? AND at<? ORDER BY at DESC,id DESC LIMIT ${MAX_ENTRIES}`,
     );
-    for (const row of rows.iterate(...owner(scope), nowMs - RETENTION)) {
-      const { id, role: source, text, at, cron_id: cronId } = row;
-      if (role && role !== source) continue;
-      if (typeof text === "string" && matches(text) && safeMemoryText(text)) {
-        hits.push({
-          id: Number(id),
-          role: source as Role,
-          text,
-          at: Number(at),
-          ...(cronId !== null && { cronId: Number(cronId) }),
-        });
-        if (hits.length === 8) break;
-      }
+    for (const row of rows.iterate(...browseArgs(scope, nowMs, range))) {
+      if (role && role !== row.role) continue;
+      if (typeof row.text !== "string" || !matches(row.text)) continue;
+      const entry = visibleEntry(row);
+      if (!entry) continue;
+      hits.push(entry);
+      if (hits.length === 8) break;
     }
     return hits;
   }
