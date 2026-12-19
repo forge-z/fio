@@ -652,6 +652,7 @@ export async function editBot(
     : ["1", "2", "3", "4", "5"];
   const reviewKey = "r";
   const skillsKey = "k";
+  const telegramMenuKey = "t";
   for (;;) {
     const servers = bot.get("mcp_servers");
     const count = isSeq(servers) ? servers.items.length : 0;
@@ -659,6 +660,9 @@ export async function editBot(
     const tags = isSeq(teams) ? teams.toJSON().join(", ") : "";
     const reviewer = bot.get("memory_review");
     const skills = skillsDraft(bot);
+    const telegram = bot.getIn(["channel", "type"]) === "telegram";
+    const telegramMenu =
+      bot.getIn(["channel", "menu"]) === "complete" ? "complete" : "essential";
     const heading = creating
       ? `New bot\n1 - Name       ${name() ?? "Required"}`
       : `Bot · ${name()}`;
@@ -669,7 +673,7 @@ ${mcpKey} - MCP        ${count ? `${count} server${count === 1 ? "" : "s"}` : "N
 ${teamKey} - Team       ${tags || "None"}
 ${handoffKey} - Handoff TTL ${bot.get("handoff_ttl_hours") ?? DEFAULT_HANDOFF_TTL_HOURS} h
 ${reviewKey} - Model review ${reviewer === "off" ? "Off" : validMemoryReview(reviewer) ? reviewer : "Auto"}
-${skillsKey} - Skills     ${skills.enabled ? "On" : "Off"} · ${skills.catalog.length} in catalog
+${skillsKey} - Skills     ${skills.enabled ? "On" : "Off"} · ${skills.catalog.length} in catalog${telegram ? `\n${telegramMenuKey} - Telegram menu ${telegramMenu}` : ""}
 ${SECTION_END}`);
     warnPiHttp(bot, servers);
     const key = (await io.ask("Choice")).trim();
@@ -701,7 +705,19 @@ ${SECTION_END}`);
         gatewayGuard,
         creating,
       );
-    else if (key === mcpKey)
+    else if (telegram && key === telegramMenuKey) {
+      const menu = (
+        await io.ask(
+          `Telegram menu (essential or complete; Enter keeps ${telegramMenu})`,
+        )
+      )
+        .trim()
+        .toLowerCase();
+      if (menu === "essential" || menu === "complete")
+        bot.setIn(["channel", "menu"], menu);
+      else if (menu && sectionAction(menu) !== "back")
+        console.log("Choose essential or complete.");
+    } else if (key === mcpKey)
       await mcpMenu(
         io,
         bot,

@@ -24,17 +24,21 @@ For optional local voice transcription, set the runtime variable `FIO_TRANSCRIBE
 
 ## Private chat commands
 
-| Send                                                                              | Result                                                                                |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `/help`, `/status`                                                                | Show relay help or inspect the current session.                                       |
-| `/stop`                                                                           | Cancel the current turn and drop queued messages. It cannot undo completed actions.   |
-| `/new`                                                                            | Start another session with a handoff attempt, not a data wipe.                        |
-| `/model`, `/thinking`                                                             | Pick a model or reasoning effort if advertised by the adapter.                        |
-| `/model reset`                                                                    | Clear both chat overrides and end the session.                                        |
-| `/harness`                                                                        | [Switch accounts](harness-switching.md) on a bot with exactly one authorized user.    |
-| `/memory`, `/recall violet`, `/forget violet`, `/remember daily Review the draft` | Manage [private and shared memory](memory.md). The last command writes a shared note. |
-| `/crons`                                                                          | Open [scheduling](crons.md) in an authorized private chat outside a topic.            |
-| `/telemetry 24`                                                                   | Show [usage](telemetry.md) for this chat.                                             |
+In `fio setup`, open **Bots**, select your Telegram bot, and choose **Telegram menu**. The default, `essential`, shows `/model`, `/thinking`, `/menu`, `/start`, `/stop`, `/status`, and `/help`. The inline menu groups session controls under **Session**; choose `complete` to add commands and categories. Both menus end with Status and Help. Hidden commands still work when typed, including `/harness`. The complete menu only includes `/skill` when skills are enabled for the bot. Group chats list only group-compatible commands.
+
+| Send                                                                              | Result                                                                                                               |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `/help`, `/status`                                                                | Show relay help or inspect the current session.                                                                      |
+| `/stop`                                                                           | Cancel the current turn and drop queued messages. It cannot undo completed actions.                                  |
+| `/new`                                                                            | Start another session with a handoff attempt, not a data wipe.                                                       |
+| `/menu`                                                                           | Open Fio's inline command menu.                                                                                      |
+| `/model`                                                                          | Choose a harness, then pick a model if the harness advertises choices. Shared bots only offer their current harness. |
+| `/thinking`                                                                       | Pick reasoning effort separately if the harness advertises choices.                                                  |
+| `/model reset`                                                                    | Clear both chat overrides and end the session.                                                                       |
+| `/harness`                                                                        | [Switch accounts](harness-switching.md) on a bot with exactly one authorized user.                                   |
+| `/memory`, `/recall violet`, `/forget violet`, `/remember daily Review the draft` | Manage [private and shared memory](memory.md). The last command writes a shared note.                                |
+| `/crons`                                                                          | Open [scheduling](crons.md) in an authorized private chat outside a topic.                                           |
+| `/telemetry 24`                                                                   | Show [usage](telemetry.md) for this chat.                                                                            |
 
 Use the newest approval card or reply with the displayed option number. Read the requested action and target before approving. If unsure, stop the turn. Not every tool or harness asks first. Forwarded text is not an approval or a command.
 

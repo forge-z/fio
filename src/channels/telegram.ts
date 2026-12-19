@@ -17,6 +17,7 @@ import {
 import { formatMarkdown, splitFormatted } from "./telegram-format.js";
 import { isEmoji, reactionText, ReactionTargets } from "./reactions.js";
 import { fileScope, saveDownload } from "../files/workspace.js";
+import type { TelegramMenuMode } from "../config.js";
 import { telegramMenuCommands } from "../relay/commands.js";
 import type { Store } from "../store.js";
 
@@ -30,11 +31,6 @@ import type { Store } from "../store.js";
 
 export const TELEGRAM_TEXT_LIMIT = 4096;
 
-/**
- * The commands the relay handles, for Telegram's menu. `group` ones also
- * work in groups; the rest answer only in a private chat.
- */
-export const TELEGRAM_COMMANDS = telegramMenuCommands();
 const CAPTION_LIMIT = 1024;
 const API = "https://api.telegram.org";
 const FILE_CAP = 10 * 1024 * 1024;
@@ -169,7 +165,7 @@ export function parseUpdate(
   if (query) {
     if (typeof query.id !== "string" || typeof query.data !== "string")
       return { kind: "ignored" };
-    if (query.data.startsWith("cron:") || query.data.startsWith("harness:")) {
+    if (/^(?:cron|harness|menu):/.test(query.data)) {
       const author = botId(message.from);
       if (
         !author ||
@@ -373,6 +369,8 @@ export interface TelegramOptions {
   /** Name of the variable the token came from, for messages. */
   tokenEnv?: string;
   allowedUserIds: number[];
+  menu?: TelegramMenuMode;
+  skillsEnabled?: boolean;
   /** Holds the update offset (`kv` table). */
   store: Store;
   fetchImpl?: typeof fetch;
@@ -456,10 +454,14 @@ export class TelegramChannel implements Channel {
    * pi-bot) would hide the real one, so they are deleted when present.
    */
   private async syncCommands() {
+    const entries = telegramMenuCommands(
+      this.options.menu,
+      this.options.skillsEnabled,
+    );
     const menu = (group: boolean) =>
-      TELEGRAM_COMMANDS.filter((item) => !group || item.group).map(
-        ({ command, description }) => ({ command, description }),
-      );
+      entries
+        .filter((item) => !group || item.group)
+        .map(({ command, description }) => ({ command, description }));
     const scopes: [Record<string, unknown>, ReturnType<typeof menu>?][] = [
       [{ type: "default" }, menu(false)],
       [{ type: "all_private_chats" }, menu(false)],

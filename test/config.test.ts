@@ -94,7 +94,12 @@ test("omitted and null channels are equivalent for team bots and do not affect g
     [
       undefined,
       undefined,
-      { type: "telegram", tokenEnv: "TELEGRAM_BOT_TOKEN", allowedUserIds: [] },
+      {
+        type: "telegram",
+        tokenEnv: "TELEGRAM_BOT_TOKEN",
+        allowedUserIds: [],
+        menu: "essential",
+      },
     ],
   );
 });
@@ -313,6 +318,11 @@ test("cross-bot checks include default token names, rotated Telegram tokens, wor
       { channel: { ...second.channel, allowed_user_ids: [0] } },
       {},
       /allowed_user_ids/,
+    ],
+    [
+      { channel: { ...second.channel, menu: "compact" } },
+      {},
+      /menu must be essential or complete/,
     ],
   ] as const) {
     assert.throws(

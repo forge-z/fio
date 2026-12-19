@@ -104,6 +104,8 @@ test("first run, independent Claude profiles, hidden gateways, discard, root sav
     const config = loadConfig(file);
     const [one, two] = config.bots;
     assert.ok(one.channel && two.channel);
+    assert.equal(one.channel.type, "telegram");
+    assert.equal(one.channel.menu, "essential");
     assert.equal(one.agent.command, two.agent.command);
     const envs = config.bots.map((bot) =>
       agentEnv(bot, config.bots, {
@@ -134,6 +136,8 @@ test("first run, independent Claude profiles, hidden gateways, discard, root sav
       "2",
       "2",
       "1",
+      "t",
+      "complete",
       "2",
       "1",
       "123:rotation",
@@ -149,6 +153,10 @@ test("first run, independent Claude profiles, hidden gateways, discard, root sav
     assert.deepEqual(
       parse(readFileSync(file, "utf8")).bots[0].channel.allowed_user_ids,
       [73],
+    );
+    assert.equal(
+      parse(readFileSync(file, "utf8")).bots[0].channel.menu,
+      "complete",
     );
     assert.equal(
       readSecret(config.dataDir, one.channel.tokenEnv!),

@@ -2352,6 +2352,57 @@ test("Telegram harness picker renders exact title, vertical buttons, and require
   });
 });
 
+test("Telegram model picker opens the new harness's model options after a confirmed switch", async () => {
+  await withDir("fio-model-harness-", async (dir) => {
+    const r = await pickerRelay(
+      dir,
+      [
+        { name: "personal", preset: "claude", id: PERSONAL },
+        { name: "main", preset: "opencode", id: WORK },
+      ],
+      "main",
+      true,
+    );
+    try {
+      await r.channel.push("/model", "42");
+      await until(() => r.menus.length === 1, "harness step shown");
+      const first = r.menus[0]!;
+      assert.match(first.text, /Choose a harness/);
+      assert.equal(r.relay.liveAgents(), 0);
+      const personal = first.rows
+        .flat()
+        .find((button) => button.text === "personal")!;
+      await r.click(first.id, personal.callback_data);
+      await until(() => r.menus.length === 2, "confirmation shown");
+      const confirm = r.menus[1]!.rows.flat().find(
+        (button) => button.text === "Switch with context",
+      )!;
+      assert.equal(r.restarts(), 0);
+      await r.click(first.id, confirm.callback_data);
+      await until(
+        () => r.menus.some((menu) => /Choose model/.test(menu.text)),
+        "new harness's model step shown",
+      );
+      const models = r.menus.at(-1)!;
+      assert.equal(models.messageId, first.id);
+      assert.equal(r.restarts(), 1);
+      assert.ok(
+        r.log("claude").some((entry) => entry.method === "session/new"),
+      );
+      assert.ok(
+        !r.log("opencode").some((entry) => entry.method === "session/new"),
+      );
+      const deep = models.rows.flat().find((button) => button.text === "deep")!;
+      await r.click(first.id, deep.callback_data);
+      await r.relay.idle();
+      assert.equal(r.store.preferences("coder", "42").model, "deep");
+      r.noPrompts();
+    } finally {
+      await r.close();
+    }
+  });
+});
+
 test("Telegram harness picker handles Close, expiry, wrong message/user, and group rejection", async () => {
   await withDir("fio-picker-guards-", async (dir) => {
     const r = await pickerRelay(

@@ -31,6 +31,7 @@ export interface SelectionHost {
   isWhatsApp(): boolean;
   allowedWhatsAppOwner(id: string): boolean;
   clearWhatsAppHarnessConfirm(): void;
+  showModelPicker(chat: ChatState, messageId: string): Promise<void>;
   say(chat: ChatState, text: string): number;
   schedule(chat: ChatState, task: () => Promise<void>, busy?: boolean): void;
   withSessionSetup<T>(
@@ -97,11 +98,21 @@ export class SelectionController {
       await this.showSelection(chat, "Selection cancelled.", messageId);
       return;
     }
+    if (action === "back") {
+      await this.host.showModelPicker(chat, messageId);
+      return;
+    }
     await this.select(
       chat,
       menu.field,
       "value" in action ? action.value : undefined,
-      { agent, row, messageId, page: "page" in action ? action.page : 0 },
+      {
+        agent,
+        row,
+        messageId,
+        page: "page" in action ? action.page : 0,
+        modelPicker: menu.modelPicker,
+      },
     );
   }
 
@@ -115,6 +126,7 @@ export class SelectionController {
       configs: acp.SessionConfigOption[];
       option: NonNullable<ReturnType<typeof selector>>;
       page?: number;
+      modelPicker?: boolean;
     },
   ) {
     // Menus live only in this process. Never queue a dead keyboard for retry.
@@ -124,7 +136,9 @@ export class SelectionController {
       this.host.channel.showMenu &&
       (menu || messageId)
     ) {
-      const view = menu && selectionMenu(menu.field, menu.option, menu.page);
+      const view =
+        menu &&
+        selectionMenu(menu.field, menu.option, menu.page, menu.modelPicker);
       try {
         const id = await this.host.channel.showMenu(
           chat.chatId,
@@ -143,6 +157,7 @@ export class SelectionController {
             sessionRowId: menu.row.id,
             configs: menu.configs,
             field: menu.field,
+            modelPicker: menu.modelPicker,
             expiresAt: now + MENU_TTL_MS,
             actions: view.actions,
           });
@@ -177,14 +192,16 @@ export class SelectionController {
       row: SessionRow;
       messageId: string;
       page: number;
+      modelPicker?: boolean;
     },
+    pickerMessageId?: string,
   ) {
     if (this.host.isStopped()) return;
     if (this.host.isWhatsApp() && !this.host.allowedWhatsAppOwner(chat.chatId))
       return;
     this.menus.delete(chat.key);
     const label = field === "model" ? "Model" : "Effort";
-    const messageId = click?.messageId;
+    const messageId = click?.messageId ?? pickerMessageId;
     try {
       if (
         !click &&
@@ -263,9 +280,10 @@ export class SelectionController {
       const configs = agent.configs(row.session_id);
       const option = selector(configs, field);
       if (!option?.values.length) {
-        this.host.say(
+        await this.showSelection(
           chat,
           `${label} selection is not advertised by this agent session. ${notice}`.trim(),
+          messageId,
         );
         return;
       }
@@ -289,6 +307,7 @@ export class SelectionController {
             configs,
             option,
             page: click?.page,
+            modelPicker: click?.modelPicker ?? pickerMessageId !== undefined,
           },
         );
         return;
@@ -317,7 +336,9 @@ export class SelectionController {
       const confirmed =
         `${label} set to ${resolvedValue} for this chat. ${warning}`.trim();
       const effort =
-        field === "model" ? selector(updated, "effort") : undefined;
+        field === "model" && this.host.isWhatsApp()
+          ? selector(updated, "effort")
+          : undefined;
       await this.showSelection(
         chat,
         confirmed,

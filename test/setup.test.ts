@@ -86,6 +86,7 @@ test("setup creates usable ACP config without downloading or saving channel secr
       type: "telegram",
       tokenEnv: "TELEGRAM_BOT_TOKEN",
       allowedUserIds: [1234, 5678],
+      menu: "essential",
     });
     assert.doesNotMatch(readFileSync(file, "utf8"), /test-value/);
     const before = readFileSync(file, "utf8");
