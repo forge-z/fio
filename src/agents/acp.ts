@@ -10,6 +10,7 @@ import {
   type Choices,
 } from "./options.js";
 import type { Logger } from "../channels/channel.js";
+import { ensureCodexHome } from "../codex-home.js";
 import { isDevinAcp } from "../devin.js";
 
 export { AgentExited };
@@ -128,6 +129,7 @@ export class AcpAgent {
   static async start(options: AgentProcessOptions) {
     const signal = options.signal;
     signal?.throwIfAborted();
+    ensureCodexHome(options.env, options.cwd);
     const agent = new AcpAgent(options);
     signal?.addEventListener("abort", agent.abort, { once: true });
     try {

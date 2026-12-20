@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { ensureCodexHome } from "./codex-home.js";
 import type { inspectConfig } from "./config.js";
 import { inDirectory } from "./files/workspace.js";
 import { PRESETS } from "./harnesses.js";
@@ -42,6 +43,7 @@ export function loginProfile(
     const { login, hint } = PRESETS[preset];
     const [cli, ...args] = login.split(" ");
     if (hint) console.log(hint);
+    if (preset === "codex") ensureCodexHome(env, env.HOME);
     const result = spawnSync(join(binDir, cli), args, {
       env,
       cwd: env.HOME,
@@ -233,6 +235,7 @@ export async function probeStatus(
   if (preset !== "claude" && preset !== "codex") return;
   const args = preset === "claude" ? ["auth", "status"] : ["login", "status"];
   if (performance.now() >= deadline) return;
+  if (preset === "codex") ensureCodexHome(env, cwd);
   const result = await probe(join(binDir, preset), args, env, deadline, cwd);
   if (!result) return;
   const { code, stdout, stderr } = result;

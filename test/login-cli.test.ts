@@ -207,6 +207,11 @@ function fixture(t: TestContext, preset = "codex", dataDir = "data") {
     join(bin, PRESETS[preset].cli ?? preset),
     `#!${process.execPath}
 const fs = require("node:fs");
+if (process.env.CODEX_HOME &&
+    !fs.statSync(process.env.CODEX_HOME, {throwIfNoEntry:false})?.isDirectory()) {
+  fs.writeSync(2, "CODEX_HOME does not exist\\n");
+  process.exit(1);
+}
 if (process.argv.slice(2).join(" ") === "auth status") {
   const loggedIn = fs.existsSync("result");
   fs.writeSync(1, JSON.stringify({loggedIn, email:"fake-secret"}));
@@ -944,15 +949,19 @@ test(
     assert.equal(first.status, 1, first.output);
     assert.match(first.output, /exit code 12/);
     const saved = readFileSync(index, "utf8");
+    const [row] = JSON.parse(saved);
+    const codexHome = join(dir, "profiles", row.id, ".codex");
+    const existingAuth = join(codexHome, "auth.json");
+    writeFileSync(existingAuth, "synthetic");
     const retry = run(["login", "CODEX"], [["Fake login> ", "again"]]);
     assert.equal(retry.status, 0, retry.output);
     assert.doesNotMatch(retry.output, /Add account/);
     assert.equal(readFileSync(index, "utf8"), saved);
-    const [row] = JSON.parse(saved);
     const { env, argv } = JSON.parse(
       readFileSync(join(dir, "profiles", row.id, "result"), "utf8"),
     );
-    assert.equal(env.CODEX_HOME, join(dir, "profiles", row.id, ".codex"));
+    assert.equal(env.CODEX_HOME, codexHome);
+    assert.equal(readFileSync(existingAuth, "utf8"), "synthetic");
     assert.deepEqual(argv.slice(1), ["login", "--device-auth"]);
   },
 );
