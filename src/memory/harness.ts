@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { ensureCodexHome } from "../codex-home.js";
 import { canonicalPath, overlaps, type BotConfig } from "../config.js";
 
 import {
@@ -127,6 +128,11 @@ export function resolveMemoryHarness(
       return await new Promise<string>((resolve, reject) => {
         const options = invocation(provider, agent, env, cwd, profile);
         if (!options) throw new ReviewFailure("configuration");
+        try {
+          ensureCodexHome(options.env, cwd);
+        } catch {
+          throw new ReviewFailure("launch");
+        }
         const child = spawn(cli, options.args, {
           cwd,
           env: options.env,

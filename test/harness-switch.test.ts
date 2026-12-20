@@ -137,6 +137,7 @@ export function world(dir: string, extra: Record<string, unknown> = {}) {
     mkdirSync(h.binDir, { recursive: true });
     const script = [
       "#!/bin/sh",
+      '[ -z "$CODEX_HOME" ] || [ -d "$CODEX_HOME" ] || exit 1',
       '[ -f "$HOME/auth" ] || [ -f "$HOME/acp-accept-unauth" ] || export FAKE_AUTH_REQUIRED=1',
       '[ -f "$HOME/info" ] && export FAKE_AGENT_INFO="$(cat "$HOME/info")"',
       '[ -f "$HOME/reject-mcp" ] && export FAKE_REJECT_MCP=1',

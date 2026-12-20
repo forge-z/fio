@@ -325,6 +325,7 @@ const input=fs.readFileSync(0,"utf8");
 fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({cwd:process.cwd(),env:process.env,args:process.argv.slice(2),input}));
 const emit=x=>console.log(JSON.stringify(x));
 if("${cli}"==="codex"){
+ if(!fs.statSync(process.env.CODEX_HOME,{throwIfNoEntry:false})?.isDirectory())process.exit(1);
  emit({type:"thread.started", thread_id:"synthetic"});
  emit({type:"turn.started"});
  if(input==="permission")emit({type:"permission.requested"});
