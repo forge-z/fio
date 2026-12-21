@@ -69,6 +69,7 @@ export async function guidedSetup(
   let origin: Array<number | undefined> = before.bots.map((_, i) => i);
   let pending = new Map<string, string>();
   let explicit = new Map<number, boolean>();
+  let replacedTelegram = new Map<number, string>();
   let harnesses: HarnessDraft | undefined;
   let web: { initial: WebSettings; draft: WebSettings } | undefined;
 
@@ -359,8 +360,13 @@ export async function guidedSetup(
     if (!isMap(item)) throw new Error("Expected a bot map.");
     const from = origin[index];
     const local = new Map(pending);
-    const draft = {
+    const draft: {
+      explicitChoices: boolean;
+      replacedTelegramTokenRef?: string;
+    } = {
       explicitChoices: from === undefined ? false : !!explicit.get(from),
+      replacedTelegramTokenRef:
+        from === undefined ? undefined : replacedTelegram.get(from),
     };
     const others = preview(work, local).bots.filter((_, i) => i !== index);
     const result = await editBot(io, work, item as YAMLMap, {
@@ -381,7 +387,12 @@ export async function guidedSetup(
     doc = work;
     pending = local;
     if (index === origin.length) origin.push(undefined);
-    if (from !== undefined) explicit.set(from, draft.explicitChoices);
+    if (from !== undefined) {
+      explicit.set(from, draft.explicitChoices);
+      if (draft.replacedTelegramTokenRef)
+        replacedTelegram.set(from, draft.replacedTelegramTokenRef);
+      else replacedTelegram.delete(from);
+    }
     console.log("Bot staged. Save and restart applies it.");
   }
 
@@ -430,6 +441,7 @@ export async function guidedSetup(
       origin: [...origin],
       pending: new Map(pending),
       explicit: new Map(explicit),
+      replacedTelegram: new Map(replacedTelegram),
     };
     for (;;) {
       const status = preview(doc);
@@ -451,7 +463,7 @@ export async function guidedSetup(
       const choice = (await io.ask("Choice")).trim().toLowerCase();
       const action = sectionAction(choice);
       if (action === "back") {
-        ({ doc, origin, pending, explicit } = snapshot);
+        ({ doc, origin, pending, explicit, replacedTelegram } = snapshot);
         return;
       }
       if (action === "save") return;
@@ -515,6 +527,7 @@ export async function guidedSetup(
         ["bots", from, "channel", "allowed_users"],
         true,
       );
+      const tokenRef = bot.invalidTokenEnv ?? bot.channel?.tokenEnv;
       validateEditedBotChannel({
         doc: work,
         previous,
@@ -522,6 +535,9 @@ export async function guidedSetup(
         previousUsers: users,
         dataDir: config.dataDir,
         value,
+        allowTelegramBotChange: !!(
+          tokenRef && replacedTelegram.get(from) === tokenRef
+        ),
       });
       if (harnessChanged(previous, bot, config.dataDir))
         switches.push({ index: i, from, bot });

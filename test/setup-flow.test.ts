@@ -313,7 +313,7 @@ test("switches between named profiles without carrying provider overrides, refus
     await session(file, ...profiles, ...telegram, ...apply);
     const previous = loadConfig(file).bots[0];
     const original = readFileSync(file, "utf8");
-    // A different Telegram bot is refused right after its token.
+    // A different Telegram bot prompts for confirmation and cancelling leaves config unchanged.
     await session(
       file,
       "2",
@@ -322,15 +322,14 @@ test("switches between named profiles without carrying provider overrides, refus
       "2",
       "1",
       "999:different",
+      "n",
       "b",
       "b",
       "s",
     );
     assert.equal(readFileSync(file, "utf8"), original);
-    assert.match(
-      logs.join(" "),
-      /Use the same Telegram bot or create a new bot/,
-    );
+    assert.match(logs.join(" "), /Telegram bot identity changed/);
+    assert.match(logs.join(" "), /Telegram token change discarded/);
     // Remove account (two Claude accounts) refuses the bound one.
     await session(file, "1", "3", "1", "s", "2", "2", "1", "1", "2", ...apply);
     const edited = loadConfig(file).bots[0];
@@ -341,6 +340,33 @@ test("switches between named profiles without carrying provider overrides, refus
     assert.match(logs.join(" "), /in use/);
     assert.ok(edited.channel && previous.channel);
     assert.equal(edited.channel.tokenEnv, previous.channel.tokenEnv);
+    // Confirming a different Telegram bot saves the new token and reserves the previous ref.
+    await session(
+      file,
+      "2",
+      "2",
+      "1",
+      "2",
+      "1",
+      "999:different",
+      "y",
+      "",
+      "s",
+      "s",
+      "s",
+    );
+    const replaced = loadConfig(file).bots[0];
+    assert.ok(replaced.channel?.tokenEnv && edited.channel?.tokenEnv);
+    assert.notEqual(replaced.channel.tokenEnv, edited.channel.tokenEnv);
+    assert.equal(
+      readSecret(join(dir, "data"), replaced.channel.tokenEnv),
+      "999:different",
+    );
+    assert.ok(
+      (parse(readFileSync(file, "utf8")).reserved_token_envs ?? []).includes(
+        edited.channel.tokenEnv,
+      ),
+    );
   }));
 test("managed MCP credentials stay with the original bot on a piped duplicate", async (t) =>
   isolated("fio-copy-", async (dir) => {
