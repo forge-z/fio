@@ -228,9 +228,10 @@ export class SessionController {
       );
       signal.throwIfAborted();
       reply = stripReactionDirectives(reply).trim();
-      if (result.stopReason !== "end_turn" || !reply)
+      const hitOutputLimit = result.stopReason === "max_tokens";
+      if (!reply || (result.stopReason !== "end_turn" && !hitOutputLimit))
         throw new Error("No completed team reply.");
-      return reply;
+      return { text: reply, hitOutputLimit };
     } finally {
       if (onAbort) signal.removeEventListener("abort", onAbort);
       team?.close();

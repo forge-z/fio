@@ -331,11 +331,19 @@ export class Relay {
     signal: AbortSignal,
   ) {
     try {
-      const reply = (await this.sessions.teamTask(request, signal)).slice(
-        0,
-        MAX_TEAM_TEXT,
+      const { text, hitOutputLimit } = await this.sessions.teamTask(
+        request,
+        signal,
       );
       if (controller.signal.aborted || this.shutdown.signal.aborted) return;
+      const parts = [text.slice(0, MAX_TEAM_TEXT)];
+      if (hitOutputLimit)
+        parts.push(
+          "(Reply may be incomplete: the model hit its output limit.)",
+        );
+      if (text.length > MAX_TEAM_TEXT)
+        parts.push("(Reply truncated to 12,000 characters.)");
+      const reply = parts.join("\n\n");
       if (
         !this.store.completeTeamTask(
           request.id,

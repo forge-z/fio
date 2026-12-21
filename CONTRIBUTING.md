@@ -1,6 +1,6 @@
 # Contributing to Fio
 
-Read the [architecture](docs/architecture.md) and [trust boundaries](SECURITY.md). Start from a fresh checkout with Node.js 24 and npm. Use an isolated development account with no real gateway keys, provider logins or production volumes.
+Read the [architecture](docs/architecture.md) and [trust boundaries](SECURITY.md). Start from a fresh checkout with npm and Node.js 22.24.0 or later on the 22.x line, or Node.js 24.24.0 or newer. Use an isolated development account with no real gateway keys, provider logins or production volumes.
 
 ```sh
 npm ci

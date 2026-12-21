@@ -190,7 +190,7 @@ export class TeamTool {
       if (action === "status") {
         if (row.state === "done")
           return result(
-            `Task #${row.id} (${row.target_bot}): done.\n\n${(row.result ?? "").slice(0, MAX_TEAM_TEXT)}`,
+            `Task #${row.id} (${row.target_bot}): done.\n\n${row.result ?? ""}`,
           );
         if (row.state === "failed")
           return result(

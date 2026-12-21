@@ -382,6 +382,88 @@ test("teamTask separates text emitted before and after a tool call", async () =>
     }
   }));
 
+test("team replies preserve output-limited text and report truncation in delivery and status", async (t) => {
+  const cap = "x".repeat(12_000);
+  const incomplete =
+    "\n\n(Reply may be incomplete: the model hit its output limit.)";
+  const truncated = "\n\n(Reply truncated to 12,000 characters.)";
+  const cases = [
+    ["output limit", "partial", "max_tokens", "partial" + incomplete],
+    ["exact cap", cap, "end_turn", cap],
+    ["over cap", cap + "extra", "end_turn", cap + truncated],
+    ["both limits", cap + "extra", "max_tokens", cap + incomplete + truncated],
+    ["no partial text", "", "max_tokens", null],
+    ["other stop reason", "partial", "refusal", null],
+  ] as const;
+
+  for (const [name, text, stop, expected] of cases)
+    await t.test(name, async () =>
+      withDir("fio-team-reply-", async (dir) => {
+        const store = new Store(":memory:");
+        const delivered: string[] = [];
+        const origin = {
+          bot: "lead",
+          chatId: "1",
+          channel: "console",
+        } as const;
+        const lead = {
+          botConfig: fakeBot(dir, { name: "lead", teams: ["ops"] }),
+          startTeamTask: () => false,
+          cancelTeamTask: () => {},
+          deliverTeamResult: (_origin: unknown, reply: string) => {
+            delivered.push(reply);
+          },
+        };
+        const worker = new Relay({
+          bot: fakeBot(
+            dir,
+            { name: "worker", teams: ["ops"], channel: undefined },
+            { FAKE_SCRIPT: JSON.stringify([text, { stop }]) },
+          ),
+          store,
+          channel: new HeadlessChannel(),
+          teamPeers: () => [lead, worker],
+          log: { info() {}, warn() {}, error() {} },
+        });
+        const team = new TeamTool(lead.botConfig, store, () => [lead, worker]);
+        const signal = new AbortController().signal;
+        try {
+          await worker.start();
+          team.begin(["lead"], origin);
+          await team.call(
+            "team",
+            { bot: "worker", task: "check status" },
+            signal,
+          );
+          await worker.idle();
+          const row = store.getTeamTask(1);
+          assert.equal(row?.result, expected);
+          const status = await team.call("team", { task_id: 1 }, signal);
+          if (expected === null) {
+            assert.equal(row?.state, "failed");
+            assert.deepEqual(delivered, ["Teammate worker failed task #1."]);
+            assert.equal(
+              status.content[0]?.text,
+              "Task #1 (worker): failed. No completed team reply.",
+            );
+          } else {
+            assert.equal(row?.state, "done");
+            assert.deepEqual(delivered, [
+              `Teammate worker (task #1):\n\n${expected}`,
+            ]);
+            assert.equal(
+              status.content[0]?.text,
+              `Task #1 (worker): done.\n\n${expected}`,
+            );
+          }
+        } finally {
+          await worker.stop();
+          store.close();
+        }
+      }),
+    );
+});
+
 test("startTeam removes its temporary directory on close", async () => {
   const store = new Store(":memory:");
   try {
