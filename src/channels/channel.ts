@@ -32,6 +32,8 @@ export interface InboundMessage {
   senderId: string;
   /** Platform message or synthetic event id, unique within the chat. */
   messageId: string;
+  /** Receiving bot for Telegram inbox deduplication, retained on replay. */
+  telegramBotId?: string;
   /** A user's reaction to a bot message, not a new message to react to. */
   reaction?: { emoji: string[]; snippet: string };
   /** Forwarded content has no reliable evidence of authorship. */

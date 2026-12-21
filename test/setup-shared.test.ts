@@ -5,12 +5,28 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { parseDocument } from "yaml";
 import { parseConfig } from "../src/config.js";
+import { telegramId } from "../src/telegram-id.js";
 import {
   parseAcpArgs,
   parseTelegramUserIds,
   resolveSecretValue,
   validateEditedBotChannel,
 } from "../src/setup-shared.js";
+
+test("Telegram token identity requires a safe positive ID and a valid secret", () => {
+  assert.equal(telegramId("  123:Ab_9-x  "), "123");
+  assert.equal(telegramId("9007199254740991:ok"), "9007199254740991");
+  for (const token of [
+    undefined,
+    "0:key",
+    "01:key",
+    "9007199254740992:key",
+    "12:",
+    "12:bad key",
+    "12:a:b",
+  ])
+    assert.equal(telegramId(token), undefined);
+});
 
 test("parseTelegramUserIds accepts positive safe integers and rejects invalid inputs", () => {
   assert.deepEqual(parseTelegramUserIds(""), []);
@@ -108,28 +124,24 @@ test("validateEditedBotChannel requires confirmation to switch Telegram bot iden
         : ref === "NEW_TG_TOKEN"
           ? "999:xyz"
           : undefined;
-    assert.throws(
-      () =>
-        validateEditedBotChannel({
-          doc: parseDocument(yaml),
-          previous,
-          bot: next,
-          previousUsers: undefined,
-          dataDir: dir,
-          value: lookup,
-        }),
-      /Cannot verify the same Telegram bot identity/,
-    );
     const doc = parseDocument(yaml);
-    validateEditedBotChannel({
-      doc,
-      previous,
-      bot: next,
-      previousUsers: undefined,
-      dataDir: dir,
-      value: lookup,
-      allowTelegramBotChange: true,
-    });
+    const validate = (confirmedTelegramBotId?: string) =>
+      validateEditedBotChannel({
+        doc,
+        previous,
+        bot: next,
+        previousUsers: undefined,
+        dataDir: dir,
+        value: lookup,
+        confirmedTelegramBotId,
+      });
+    for (const confirmation of [undefined, "888"]) {
+      assert.throws(
+        () => validate(confirmation),
+        /identity differs or cannot be verified.*interactive setup/,
+      );
+    }
+    assert.deepEqual(validate("999"), { target: "999", previous: "123" });
     assert.deepEqual(doc.toJS().reserved_token_envs, ["OLD_TG_TOKEN"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });

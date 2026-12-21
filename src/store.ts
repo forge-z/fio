@@ -4,7 +4,7 @@ import type {
   WhatsAppFormat,
 } from "./channels/channel.js";
 import type { Choices } from "./agents/options.js";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { transcriptMatcher } from "./memory/transcript.js";
@@ -16,11 +16,12 @@ const PREFERENCES_CHAT_INDEX =
  * SQLite state for every bot in this process. One file, a `bot` column on
  * each table. Synchronous on purpose: every statement is tiny.
  */
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS kv (
+const KV_SCHEMA = `CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
-);
+);`;
+const SCHEMA = `
+${KV_SCHEMA}
 CREATE TABLE IF NOT EXISTS chats (
   bot TEXT NOT NULL,
   chat_id TEXT NOT NULL,
@@ -272,6 +273,51 @@ export interface TurnRecord {
   error?: string;
 }
 
+export const telegramResetKey = (bot: string) => "telegram:offset-reset:" + bot;
+const legacyInboundKey = (bot: string) => "telegram:legacy-inbound:" + bot;
+
+// Unscoped rows predate identity tracking. Bind them once, so a rollback
+// recognizes them without rewriting queued payloads or their primary keys.
+function bindLegacyInbound(db: DatabaseSync, bot: string, previous?: string) {
+  db.prepare(
+    `INSERT OR IGNORE INTO kv (key,value)
+    VALUES (?,COALESCE((SELECT value FROM kv WHERE key=?),?))`,
+  ).run(legacyInboundKey(bot), `telegram:bot-id:${bot}`, previous ?? "unknown");
+}
+
+export type TelegramReset = { target: string; previous?: string };
+
+// Setup must not open Store (which also runs startup recovery). Roll back
+// the markers if publishing the credentials or config fails.
+export function publishWithTelegramResets<T>(
+  file: string,
+  resets: ReadonlyMap<string, TelegramReset>,
+  publish: () => T,
+) {
+  if (!resets.size || !existsSync(file)) return publish();
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    return transaction(db, () => {
+      db.exec(KV_SCHEMA);
+      const mark = db.prepare(
+        "INSERT INTO kv (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      );
+      for (const [bot, reset] of resets) {
+        bindLegacyInbound(db, bot, reset.previous);
+        mark.run(telegramResetKey(bot), reset.target);
+      }
+      return publish();
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function inboundKey(messageId: string, telegramBotId?: string) {
+  return telegramBotId ? `telegram:${telegramBotId}:${messageId}` : messageId;
+}
+
 /** kv key naming the harness that owned a bot's pre-profile rows. */
 export const legacyHarnessKey = (bot: string) => "harness-legacy:" + bot;
 /** kv key holding the time of a chat's last /new or /model reset. */
@@ -500,13 +546,40 @@ export class Store {
     );
   }
 
-  hasInbound(bot: string, chatId: string, messageId: string) {
-    return !!this.get(
-      "SELECT 1 FROM inbound WHERE bot=? AND chat_id=? AND message_id=?",
-      bot,
-      chatId,
-      messageId,
-    );
+  /** Called only after Telegram accepts the token, before admitting the batch. */
+  syncTelegramBot(bot: string, id: string, reset: boolean) {
+    transaction(this.db, () => {
+      if (reset) {
+        bindLegacyInbound(this.db, bot);
+        this.setKv(`telegram:offset:${bot}`, "0");
+        // Setup may have staged another swap while getUpdates was in flight.
+        this.run(
+          "DELETE FROM kv WHERE key=? AND value=?",
+          telegramResetKey(bot),
+          id,
+        );
+      }
+      this.setKv(`telegram:bot-id:${bot}`, id);
+    });
+  }
+
+  hasInbound(
+    bot: string,
+    chatId: string,
+    messageId: string,
+    telegramBotId?: string,
+  ) {
+    const seen = (key: string) =>
+      !!this.get(
+        "SELECT 1 FROM inbound WHERE bot=? AND chat_id=? AND message_id=?",
+        bot,
+        chatId,
+        key,
+      );
+    if (seen(inboundKey(messageId, telegramBotId))) return true;
+    if (!telegramBotId || !seen(messageId)) return false;
+    const owner = this.getKv(legacyInboundKey(bot));
+    return owner === undefined || owner === telegramBotId;
   }
 
   /** Records an inbound id and, for an agent turn, its queued payload. */
@@ -516,12 +589,13 @@ export class Store {
     messageId: string,
     now: number,
     message?: InboundMessage,
+    telegramBotId = message?.telegramBotId,
   ) {
     const result = this.run(
       "INSERT OR IGNORE INTO inbound (bot, chat_id, message_id, received_at, channel, payload, state) VALUES (?, ?, ?, ?, ?, ?, ?)",
       bot,
       chatId,
-      messageId,
+      inboundKey(messageId, telegramBotId),
       now,
       message?.channel ?? null,
       message ? JSON.stringify(message) : null,
@@ -557,7 +631,7 @@ export class Store {
         to,
         bot,
         message.chatId,
-        message.messageId,
+        inboundKey(message.messageId, message.telegramBotId),
         from,
       );
       if (!changes) throw new Error("Interactive inbox transition failed.");
