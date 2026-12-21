@@ -19,7 +19,8 @@ import { isEmoji, reactionText, ReactionTargets } from "./reactions.js";
 import { fileScope, saveDownload } from "../files/workspace.js";
 import type { TelegramMenuMode } from "../config.js";
 import { telegramMenuCommands } from "../relay/commands.js";
-import type { Store } from "../store.js";
+import { telegramResetKey, type Store } from "../store.js";
+import { telegramId } from "../telegram-id.js";
 
 /**
  * Minimal Telegram channel on the raw Bot API: `getUpdates` long polling
@@ -413,8 +414,7 @@ export class TelegramChannel implements Channel {
   readonly telegramBotId?: string;
 
   constructor(private readonly options: TelegramOptions) {
-    const prefix = /^([1-9]\d*):.+$/.exec(options.token)?.[1];
-    if (positiveId(Number(prefix))) this.telegramBotId = prefix;
+    this.telegramBotId = telegramId(options.token);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.log = options.log ?? console;
     this.sleep = options.sleep ?? defaultSleep;
@@ -422,25 +422,6 @@ export class TelegramChannel implements Channel {
 
   private get offsetKey() {
     return `telegram:offset:${this.options.botName}`;
-  }
-
-  private get botIdKey() {
-    return `telegram:bot-id:${this.options.botName}`;
-  }
-
-  private syncBotOffset() {
-    if (this.botIdSynced || !this.telegramBotId) return;
-    this.botIdSynced = true;
-    const storedBotId = this.options.store.getKv(this.botIdKey);
-    if (storedBotId && storedBotId !== this.telegramBotId) {
-      this.options.store.setKv(this.offsetKey, "0");
-      this.nextOffset = 0;
-      this.log.warn(
-        `Telegram: bot ID changed (${storedBotId} -> ${this.telegramBotId}); polling offset reset.`,
-      );
-    }
-    if (storedBotId !== this.telegramBotId)
-      this.options.store.setKv(this.botIdKey, this.telegramBotId);
   }
 
   async start(
@@ -553,8 +534,15 @@ export class TelegramChannel implements Channel {
   /** One `getUpdates` and its batch. The new offset is saved before the next poll acknowledges it. */
   async pollOnce(): Promise<number | "stop"> {
     if (this.closed || this.stoppedReason) return "stop";
-    this.syncBotOffset();
-    const stored = Number(this.options.store.getKv(this.offsetKey) ?? 0);
+    const { store, botName } = this.options;
+    const botId = this.botIdSynced ? undefined : this.telegramBotId;
+    const previous = botId && store.getKv(`telegram:bot-id:${botName}`);
+    const reset =
+      !!botId &&
+      ((!!previous && previous !== botId) ||
+        store.getKv(telegramResetKey(botName)) === botId);
+    const checkpoint = reset ? "0" : store.getKv(this.offsetKey);
+    const stored = Number(checkpoint ?? 0);
     const timeout = this.options.pollSeconds ?? 25;
     let updates: unknown;
     try {
@@ -576,6 +564,18 @@ export class TelegramChannel implements Channel {
     if (!Array.isArray(updates)) {
       this.health.set("degraded", "invalid poll response");
       return this.pollBackoff();
+    }
+    // An idle, brand-new bot has no history to claim. Wait for its first
+    // update, but always finalize a confirmed reset, even on an empty poll.
+    if (botId && (checkpoint !== undefined || previous || updates.length)) {
+      store.syncTelegramBot(botName, botId, reset);
+      this.botIdSynced = true;
+      if (reset)
+        this.log.warn(
+          previous && previous !== botId
+            ? `Telegram: bot ID changed (${previous} -> ${botId}); polling offset reset.`
+            : `Telegram: confirmed polling offset reset for bot ${botId}.`,
+        );
     }
     this.failures = 0;
     if (!updates.length) {
@@ -870,11 +870,11 @@ export class TelegramChannel implements Channel {
     if (items[0]!.message.mediaGroupId) {
       items = items.filter(
         ({ message }) =>
-          !this.options.store.get(
-            "SELECT 1 FROM inbound WHERE bot=? AND chat_id=? AND message_id=?",
+          !this.options.store.hasInbound(
             this.options.botName,
             message.chatId,
             message.messageId,
+            this.telegramBotId,
           ),
       );
       if (!items.length) return true;

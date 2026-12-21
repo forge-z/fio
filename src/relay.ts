@@ -897,8 +897,17 @@ export class Relay {
       return;
     }
     const now = this.now();
-    if (this.store.hasInbound(this.bot.name, message.chatId, message.messageId))
+    const telegramBotId = this.channel.telegramBotId;
+    if (
+      this.store.hasInbound(
+        this.bot.name,
+        message.chatId,
+        message.messageId,
+        telegramBotId,
+      )
+    )
       return;
+    if (telegramBotId) message = { ...message, telegramBotId };
     const admit = (payload?: InboundMessage) =>
       transaction(this.store.db, () => {
         if (
@@ -908,13 +917,21 @@ export class Relay {
             message.messageId,
             now,
             payload,
+            telegramBotId,
           )
         )
           return false;
         if (message.mediaGroupId)
           for (const id of message.albumMessageIds ?? []) {
             if (id !== message.messageId)
-              this.store.markInbound(this.bot.name, message.chatId, id, now);
+              this.store.markInbound(
+                this.bot.name,
+                message.chatId,
+                id,
+                now,
+                undefined,
+                telegramBotId,
+              );
           }
         this.store.touchChat(
           this.bot.name,

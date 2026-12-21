@@ -702,3 +702,43 @@ test("a number cannot answer a Telegram approval card still in flight", () =>
       await h.close();
     }
   }));
+
+test("Telegram recovery transitions the original inbox rows across an identity change", async () =>
+  withDir("fio-life-swap-", async (dir) => {
+    const file = join(dir, "fio.sqlite");
+    const old = new Store(file);
+    const message = {
+      channel: "telegram" as const,
+      chatId: "42",
+      senderId: "42",
+      messageId: "1",
+      text: "legacy",
+    };
+    const interrupted = { ...message, telegramBotId: "111", text: "running" };
+    const queued = { ...message, telegramBotId: "222", text: "queued" };
+    try {
+      for (const item of [message, interrupted, queued])
+        assert.ok(old.markInbound("test", "42", "1", 1, item));
+      old.transitionInbound("test", [interrupted], "queued", "running");
+    } finally {
+      old.close();
+    }
+    const reopened = new Store(file);
+    try {
+      const recovered = reopened.recoverInbound("test", "telegram");
+      assert.deepEqual(recovered, {
+        interrupted: 1,
+        queued: [message, queued],
+      });
+      reopened.transitionInbound("test", recovered.queued, "queued", "running");
+      reopened.transitionInbound("test", recovered.queued, "running", "done");
+      assert.deepEqual(
+        reopened
+          .all<{ state: string }>("SELECT state FROM inbound ORDER BY rowid")
+          .map((row) => row.state),
+        ["done", "uncertain", "done"],
+      );
+    } finally {
+      reopened.close();
+    }
+  }));

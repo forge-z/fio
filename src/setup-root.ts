@@ -32,10 +32,20 @@ import {
   resolveSecretValue,
   validateEditedBotChannel,
 } from "./setup-shared.js";
-import { transaction } from "./store.js";
+import {
+  transaction,
+  publishWithTelegramResets,
+  type TelegramReset,
+} from "./store.js";
 import { readWeb, saveWeb } from "./web/config.js";
 import { checkWebPath, webMenu, type WebSettings } from "./web/setup.js";
-import { editBot, GATEWAY_LABELS, type Input, type Status } from "./wizard.js";
+import {
+  editBot,
+  GATEWAY_LABELS,
+  type EditorContext,
+  type Input,
+  type Status,
+} from "./wizard.js";
 import { requireFreshBot, restartFio, retireBot } from "./bots.js";
 
 type Switch = Awaited<ReturnType<typeof prepareSetupSwitch>>;
@@ -69,7 +79,7 @@ export async function guidedSetup(
   let origin: Array<number | undefined> = before.bots.map((_, i) => i);
   let pending = new Map<string, string>();
   let explicit = new Map<number, boolean>();
-  let replacedTelegram = new Map<number, string>();
+  let confirmedTelegram = new Map<number, string>();
   let harnesses: HarnessDraft | undefined;
   let web: { initial: WebSettings; draft: WebSettings } | undefined;
 
@@ -360,13 +370,10 @@ export async function guidedSetup(
     if (!isMap(item)) throw new Error("Expected a bot map.");
     const from = origin[index];
     const local = new Map(pending);
-    const draft: {
-      explicitChoices: boolean;
-      replacedTelegramTokenRef?: string;
-    } = {
+    const draft: EditorContext["draft"] = {
       explicitChoices: from === undefined ? false : !!explicit.get(from),
-      replacedTelegramTokenRef:
-        from === undefined ? undefined : replacedTelegram.get(from),
+      confirmedTelegramBotId:
+        from === undefined ? undefined : confirmedTelegram.get(from),
     };
     const others = preview(work, local).bots.filter((_, i) => i !== index);
     const result = await editBot(io, work, item as YAMLMap, {
@@ -389,9 +396,9 @@ export async function guidedSetup(
     if (index === origin.length) origin.push(undefined);
     if (from !== undefined) {
       explicit.set(from, draft.explicitChoices);
-      if (draft.replacedTelegramTokenRef)
-        replacedTelegram.set(from, draft.replacedTelegramTokenRef);
-      else replacedTelegram.delete(from);
+      if (draft.confirmedTelegramBotId)
+        confirmedTelegram.set(from, draft.confirmedTelegramBotId);
+      else confirmedTelegram.delete(from);
     }
     console.log("Bot staged. Save and restart applies it.");
   }
@@ -441,7 +448,7 @@ export async function guidedSetup(
       origin: [...origin],
       pending: new Map(pending),
       explicit: new Map(explicit),
-      replacedTelegram: new Map(replacedTelegram),
+      confirmedTelegram: new Map(confirmedTelegram),
     };
     for (;;) {
       const status = preview(doc);
@@ -463,7 +470,7 @@ export async function guidedSetup(
       const choice = (await io.ask("Choice")).trim().toLowerCase();
       const action = sectionAction(choice);
       if (action === "back") {
-        ({ doc, origin, pending, explicit, replacedTelegram } = snapshot);
+        ({ doc, origin, pending, explicit, confirmedTelegram } = snapshot);
         return;
       }
       if (action === "save") return;
@@ -514,6 +521,7 @@ export async function guidedSetup(
       )
         throw new Error(issues.join("\n"));
     }
+    const resets = new Map<string, TelegramReset>();
     const switches: Array<{ index: number; from: number; bot: BotConfig }> = [];
     for (const [i, bot] of config.bots.entries()) {
       if (!changed(i)) continue;
@@ -527,18 +535,16 @@ export async function guidedSetup(
         ["bots", from, "channel", "allowed_users"],
         true,
       );
-      const tokenRef = bot.invalidTokenEnv ?? bot.channel?.tokenEnv;
-      validateEditedBotChannel({
+      const reset = validateEditedBotChannel({
         doc: work,
         previous,
         bot,
         previousUsers: users,
         dataDir: config.dataDir,
         value,
-        allowTelegramBotChange: !!(
-          tokenRef && replacedTelegram.get(from) === tokenRef
-        ),
+        confirmedTelegramBotId: confirmedTelegram.get(from),
       });
+      if (reset) resets.set(bot.name, reset);
       if (harnessChanged(previous, bot, config.dataDir))
         switches.push({ index: i, from, bot });
     }
@@ -569,7 +575,7 @@ export async function guidedSetup(
       switchCommit?.release();
       throw error;
     }
-    return { next, used, switchCommit, config };
+    return { next, used, switchCommit, config, resets };
   }
 
   // Staged account removals and uninstalls must not strand a drafted bot.
@@ -625,16 +631,22 @@ export async function guidedSetup(
         written.push("Search & extract");
         console.log("Saved search and extraction settings.");
       }
-      // fio.yaml last: nothing can fail after it before the restart.
+      // Publish fio.yaml last, with any confirmed Telegram resets.
       if (plan) {
-        const backup = publishSetupConfig({
-          file,
-          dataDir: before.dataDir,
-          original,
-          next: plan.next,
-          secrets: plan.used,
-          quiet: true,
-        });
+        const { next, used, resets } = plan;
+        const backup = publishWithTelegramResets(
+          join(before.dataDir, "fio.sqlite"),
+          resets,
+          () =>
+            publishSetupConfig({
+              file,
+              dataDir: before.dataDir,
+              original,
+              next,
+              secrets: used,
+              quiet: true,
+            }),
+        );
         console.log(
           backup === undefined
             ? `Saved ${file}.`

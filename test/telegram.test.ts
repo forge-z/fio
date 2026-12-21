@@ -13,6 +13,8 @@ import {
   TELEGRAM_TEXT_LIMIT,
 } from "../src/channels/telegram.js";
 import { Store } from "../src/store.js";
+import { botDefaults } from "../src/config.js";
+import { requireFreshBot } from "../src/bots.js";
 import { Relay } from "../src/relay.js";
 import { fakeBot, prompts, readAgentLog, T0, withDir } from "./helpers.js";
 
@@ -33,7 +35,7 @@ function fakeTelegram(handler: (call: Call) => Response | Promise<Response>) {
     init?: RequestInit,
   ) => {
     const url = String(input instanceof Request ? input.url : input);
-    const method = url.replace(`https://api.telegram.org/bot${TOKEN}/`, "");
+    const method = url.replace(/^https:\/\/api\.telegram\.org\/bot[^/]+\//, "");
     let body: Record<string, unknown> = {};
     if (typeof init?.body === "string") body = JSON.parse(init.body);
     else if (init?.body instanceof FormData)
@@ -1190,7 +1192,7 @@ test("polling resets the offset when the Telegram bot ID changes and keeps legac
     const logs: string[] = [];
     const offsets: number[] = [];
     const tg = fakeTelegram((call) => {
-      if (call.url.endsWith("/getUpdates")) {
+      if (call.method === "getUpdates") {
         offsets.push(Number(call.body.offset));
         return ok([]);
       }
@@ -1220,6 +1222,12 @@ test("polling resets the offset when the Telegram bot ID changes and keeps legac
       assert.equal(store.getKv("telegram:bot-id:swap"), "111");
       await first.stop();
 
+      const rotated = make("111:rotated");
+      await rotated.pollOnce();
+      assert.equal(offsets.at(-1), 504);
+      assert.equal(store.getKv("telegram:offset:swap"), "504");
+      await rotated.stop();
+
       // Switching to a different Telegram bot ID resets offset to 0.
       const second = make("222:second-token");
       await second.pollOnce();
@@ -1235,3 +1243,257 @@ test("polling resets the offset when the Telegram bot ID changes and keeps legac
     }
   });
 });
+
+function swapPoll(
+  store: Store,
+  respond: (offset: number) => Response,
+  token = "222:new",
+) {
+  const tg = fakeTelegram(({ method, body }) =>
+    method === "getUpdates" ? respond(Number(body.offset)) : ok(true),
+  );
+  return new TelegramChannel({
+    botName: "swap",
+    token,
+    allowedUserIds: [OWNER],
+    store,
+    fetchImpl: tg.fetchImpl,
+    autoPoll: false,
+    log: { info() {}, warn() {}, error() {} },
+  });
+}
+
+test("a confirmed legacy swap polls below the old checkpoint and clears the marker before delivery", async (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.setKv("telegram:offset:swap", "9000");
+  store.setKv("telegram:offset-reset:swap", "222");
+  const offsets: number[] = [];
+  const channel = swapPoll(store, (offset) => {
+    offsets.push(offset);
+    return ok([message(1, { text: "new" })]);
+  });
+  t.after(() => channel.stop());
+  const received: string[] = [];
+  await channel.start(async (item) => {
+    assert.equal(store.getKv("telegram:offset:swap"), "0");
+    assert.equal(store.getKv("telegram:bot-id:swap"), "222");
+    assert.equal(store.getKv("telegram:offset-reset:swap"), undefined);
+    received.push(item.messageId);
+  });
+  assert.equal(await channel.pollOnce(), 0);
+  await channel.pollOnce();
+  assert.deepEqual(received, ["1"]);
+  assert.deepEqual(offsets, [0, 502]);
+  assert.equal(store.getKv("telegram:offset:swap"), "502");
+});
+
+test("a failed Telegram identity read or mid-transaction write retries the whole swap", async (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.setKv("telegram:bot-id:swap", "111");
+  store.setKv("telegram:offset:swap", "9000");
+  store.setKv("telegram:offset-reset:swap", "222");
+  const offsets: number[] = [];
+  const channel = swapPoll(store, (offset) => {
+    offsets.push(offset);
+    return ok([]);
+  });
+  t.after(() => channel.stop());
+  t.mock.method(
+    store,
+    "getKv",
+    () => {
+      throw new Error("read busy");
+    },
+    { times: 1 },
+  );
+  await assert.rejects(channel.pollOnce(), /read busy/);
+  assert.equal(channel["botIdSynced"], false);
+  assert.deepEqual(offsets, []);
+  const write = store.setKv.bind(store);
+  const failure = t.mock.method(
+    store,
+    "setKv",
+    (key: string, value: string) => {
+      write(key, value);
+      if (key === "telegram:bot-id:swap") throw new Error("write busy");
+    },
+  );
+  await assert.rejects(channel.pollOnce(), /write busy/);
+  failure.mock.restore();
+  assert.equal(channel["botIdSynced"], false);
+  assert.equal(store.getKv("telegram:offset:swap"), "9000");
+  assert.equal(store.getKv("telegram:bot-id:swap"), "111");
+  assert.equal(store.getKv("telegram:offset-reset:swap"), "222");
+  assert.equal(await channel.pollOnce(), 0);
+  assert.deepEqual(offsets, [0, 0]);
+  assert.equal(channel["botIdSynced"], true);
+  assert.equal(store.getKv("telegram:offset:swap"), "0");
+  assert.equal(store.getKv("telegram:bot-id:swap"), "222");
+  assert.equal(store.getKv("telegram:offset-reset:swap"), undefined);
+});
+
+test("an idle or rejected Telegram token leaves a fresh bot reusable and a prior checkpoint intact", async () =>
+  withDir("fio-tg-fresh-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const bot = botDefaults("swap", dir);
+    const fresh = () => requireFreshBot(bot, dir);
+    try {
+      for (const status of [401, 404]) {
+        const channel = swapPoll(store, () => fail(status, "rejected"));
+        assert.equal(await channel.pollOnce(), "stop");
+        await channel.stop();
+        assert.doesNotThrow(fresh);
+      }
+      let batch: unknown[] = [];
+      const idle = swapPoll(store, () => ok(batch), "111:old");
+      await idle.pollOnce();
+      assert.equal(store.getKv("telegram:bot-id:swap"), undefined);
+      assert.equal(store.getKv("telegram:offset:swap"), undefined);
+      assert.doesNotThrow(fresh);
+      batch = [message(1, { text: "first" })];
+      await idle.pollOnce();
+      await idle.stop();
+      assert.throws(fresh, /stored history/);
+      store.setKv("telegram:offset-reset:swap", "222");
+      for (const status of [401, 404]) {
+        const channel = swapPoll(store, () => fail(status, "rejected"));
+        assert.equal(await channel.pollOnce(), "stop");
+        await channel.stop();
+        assert.equal(store.getKv("telegram:bot-id:swap"), "111");
+        assert.equal(store.getKv("telegram:offset:swap"), "502");
+        assert.equal(store.getKv("telegram:offset-reset:swap"), "222");
+      }
+    } finally {
+      store.close();
+    }
+  }));
+
+test("a pending Telegram reset alone is not history, but an empty successful swap is", async () =>
+  withDir("fio-tg-pending-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const fresh = () => requireFreshBot(botDefaults("swap", dir), dir);
+    const offsets: number[] = [];
+    const channel = swapPoll(store, (offset) => {
+      offsets.push(offset);
+      return ok([]);
+    });
+    try {
+      store.setKv("telegram:offset-reset:swap", "222");
+      assert.doesNotThrow(fresh);
+      await channel.pollOnce();
+      assert.deepEqual(offsets, [0]);
+      assert.equal(store.getKv("telegram:offset-reset:swap"), undefined);
+      assert.equal(store.getKv("telegram:bot-id:swap"), "222");
+      assert.equal(store.getKv("telegram:offset:swap"), "0");
+      assert.throws(fresh, /stored history/);
+    } finally {
+      await channel.stop();
+      store.close();
+    }
+  }));
+
+test("only the confirmed Telegram identity consumes a pending reset, after a valid poll", async (t) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.setKv("telegram:offset:swap", "9000");
+  store.setKv("telegram:offset-reset:swap", "222");
+  const offsets: number[] = [];
+  const previous = swapPoll(
+    store,
+    (offset) => {
+      offsets.push(offset);
+      return ok([]);
+    },
+    "111:old",
+  );
+  await previous.pollOnce();
+  await previous.stop();
+  assert.equal(store.getKv("telegram:offset-reset:swap"), "222");
+  assert.equal(store.getKv("telegram:offset:swap"), "9000");
+
+  const channel = swapPoll(store, (offset) => {
+    offsets.push(offset);
+    return ok(offsets.length === 2 ? {} : []);
+  });
+  t.after(() => channel.stop());
+  assert.equal(await channel.pollOnce(), 2000);
+  assert.equal(store.getKv("telegram:offset-reset:swap"), "222");
+  assert.equal(store.getKv("telegram:bot-id:swap"), "111");
+  assert.equal(store.getKv("telegram:offset:swap"), "9000");
+  await channel.pollOnce();
+  assert.deepEqual(offsets, [9000, 0, 0]);
+  assert.equal(store.getKv("telegram:offset-reset:swap"), undefined);
+  assert.equal(store.getKv("telegram:bot-id:swap"), "222");
+  assert.equal(store.getKv("telegram:offset:swap"), "0");
+});
+
+test("private messages and each album part deduplicate by Telegram bot across swaps and rollback", async (t) =>
+  withDir("fio-tg-inbound-", async (dir) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const store = new Store(":memory:");
+    t.after(() => store.close());
+    const bot = fakeBot(dir);
+    const queued: InboundMessage[] = [];
+    const downloads: string[] = [];
+    let update = 0;
+    for (const token of [
+      "111:first",
+      "222:second",
+      "222:rotation",
+      "111:rollback",
+    ]) {
+      // Give repeats fresh update IDs so the offset cannot hide duplicates.
+      const batch = [
+        message(1, { text: "hello" }),
+        ...[2, 3].map((id) =>
+          message(id, {
+            media_group_id: "group",
+            photo: [{ file_id: "photo" + id, width: 10, height: 10 }],
+          }),
+        ),
+      ].map((item) => ({ ...item, update_id: ++update }));
+      const tg = fakeTelegram(({ method, body, url }) => {
+        if (method === "getUpdates") return ok(batch);
+        if (method === "getFile") {
+          downloads.push(String(body.file_id));
+          return ok({ file_path: "photo.jpg" });
+        }
+        if (url.endsWith("/photo.jpg")) return new Response(Buffer.from([1]));
+        return ok(true);
+      });
+      const channel = new TelegramChannel({
+        botName: bot.name,
+        token,
+        allowedUserIds: [OWNER],
+        store,
+        fetchImpl: tg.fetchImpl,
+        autoPoll: false,
+      });
+      const relay = new Relay({ bot, store, channel });
+      // Stop at the admission boundary, before starting an ACP agent.
+      relay["queueMessage"] = (_, item) => {
+        queued.push(item);
+      };
+      try {
+        await channel.start((item) => relay.receive(item));
+        await channel.pollOnce();
+        t.mock.timers.tick(400);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } finally {
+        await relay.stop();
+      }
+    }
+    assert.deepEqual(
+      queued.map((m) => [m.telegramBotId, m.messageId, m.albumMessageIds]),
+      [
+        ["111", "1", undefined],
+        ["111", "2", ["2", "3"]],
+        ["222", "1", undefined],
+        ["222", "2", ["2", "3"]],
+      ],
+    );
+    assert.deepEqual(downloads, ["photo2", "photo3", "photo2", "photo3"]);
+    assert.equal(store.all("SELECT 1 FROM inbound").length, 6);
+  }));

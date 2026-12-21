@@ -4,7 +4,8 @@ import { HarnessSwitchError, prepareSetupSwitch } from "./harness-switch.js";
 import { publish } from "./manage.js";
 import { readSecret, saveSecrets } from "./secrets.js";
 import { publishFirst } from "./setup.js";
-import { sameTelegramBot } from "./wizard.js";
+import type { TelegramReset } from "./store.js";
+import { telegramId } from "./telegram-id.js";
 import { requireFreshBot, requireNoSavedOwner, reserveTokens } from "./bots.js";
 
 /** Parses comma/whitespace-separated positive safe-integer Telegram user IDs. */
@@ -57,7 +58,7 @@ export function validateEditedBotChannel(params: {
   previousUsers: unknown;
   dataDir: string;
   value: (ref: string) => string | undefined;
-  allowTelegramBotChange?: boolean;
+  confirmedTelegramBotId?: string;
 }) {
   const {
     doc,
@@ -66,27 +67,33 @@ export function validateEditedBotChannel(params: {
     previousUsers,
     dataDir,
     value,
-    allowTelegramBotChange,
+    confirmedTelegramBotId,
   } = params;
+  let reset: TelegramReset | undefined;
   const token = bot.invalidTokenEnv ?? bot.channel?.tokenEnv;
   const oldToken = previous.invalidTokenEnv ?? previous.channel?.tokenEnv;
   if (bot.channel?.type !== previous.channel?.type) {
     if (previous.channel && previous.channel.type !== "console")
       requireFreshBot(previous, dataDir);
   } else if (
-    !allowTelegramBotChange &&
     previous.channel?.type === "telegram" &&
     token &&
-    oldToken !== token &&
-    (!oldToken ||
-      !sameTelegramBot(oldToken, token, {
-        [oldToken]: value(oldToken),
-        [token]: value(token),
-      }))
+    oldToken !== token
   ) {
-    throw new Error(
-      "Cannot verify the same Telegram bot identity. Set both token variables or add a new bot.",
-    );
+    const target = telegramId(value(token));
+    let oldId: string | undefined;
+    try {
+      oldId = oldToken ? telegramId(value(oldToken)) : undefined;
+    } catch {
+      // An unreadable credential also requires explicit confirmation.
+    }
+    if (!target || target !== oldId) {
+      if (!target || target !== confirmedTelegramBotId)
+        throw new Error(
+          "Telegram bot identity differs or cannot be verified. Use interactive setup to confirm the replacement, or provide valid tokens for the same bot.",
+        );
+      reset = { target, previous: oldId };
+    }
   }
   if (oldToken && token !== oldToken) reserveTokens(doc, previous, token);
   if (
@@ -105,6 +112,7 @@ export function validateEditedBotChannel(params: {
     )
       requireNoSavedOwner(bot, dataDir);
   }
+  return reset;
 }
 
 /**

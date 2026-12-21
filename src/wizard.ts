@@ -28,9 +28,14 @@ import {
 import { resolveMemoryHarness } from "./memory/harness.js";
 import { listProfiles, managedDefaults } from "./profiles.js";
 import { mcpMenu, warnPiHttp } from "./mcp-wizard.js";
-import { newRef, readSecret } from "./secrets.js";
+import { newRef } from "./secrets.js";
 import { SECTION_END, sectionAction } from "./setup-menu.js";
-import { parseAcpArgs, parseTelegramUserIds } from "./setup-shared.js";
+import {
+  parseAcpArgs,
+  parseTelegramUserIds,
+  resolveSecretValue,
+} from "./setup-shared.js";
+import { telegramId } from "./telegram-id.js";
 import {
   inspectSkill,
   MAX_SKILLS,
@@ -141,17 +146,6 @@ export const GATEWAY_LABELS: Record<string, string> = {
   console: "Console",
 };
 
-function telegramId(token?: string) {
-  return /^([1-9]\d*):[A-Za-z0-9_-]+$/.exec(token?.trim() ?? "")?.[1];
-}
-export function sameTelegramBot(
-  oldName: string | undefined,
-  newName: string,
-  env: NodeJS.ProcessEnv,
-) {
-  const id = oldName && telegramId(env[oldName]);
-  return !!id && id === telegramId(env[newName]);
-}
 function draftAgentSpec(bot: YAMLMap): HarnessAgentSpec | undefined {
   const command = bot.getIn(["agent", "command"]);
   if (typeof command !== "string" || !command) return undefined;
@@ -308,11 +302,8 @@ async function gateway(
   io: Input,
   doc: Document,
   bot: YAMLMap,
-  pending: Map<string, string>,
-  dir: string,
+  { saved, pending, status, options, draft }: EditorContext,
   guard: (type: string) => string | undefined,
-  creating: boolean,
-  draft: EditorContext["draft"],
 ) {
   const current = bot.get("channel");
   const currentType = isMap(current) ? current.get("type") : undefined;
@@ -321,7 +312,7 @@ async function gateway(
       ? "1"
       : currentType === "whatsapp_agent"
         ? "2"
-        : currentType === undefined && !creating
+        : currentType === undefined && saved
           ? "3"
           : undefined;
   console.log(
@@ -356,6 +347,7 @@ async function gateway(
       const oldEnv = current.get("token_env");
       if (typeof oldEnv === "string") pending.delete(oldEnv);
     }
+    delete draft.confirmedTelegramBotId;
     bot.delete("channel");
     const teams = bot.get("teams");
     const hasTeams = isSeq(teams) && teams.items.length > 0;
@@ -370,23 +362,6 @@ async function gateway(
   const channel = (
     same ? current.clone() : doc.createNode({ type })
   ) as YAMLMap;
-  const old =
-    channel.get("token_env") ??
-    (type === "telegram" ? "TELEGRAM_BOT_TOKEN" : "WA_AGENT_TOKEN");
-  let oldValue: string | undefined;
-  if (same && typeof old === "string") {
-    oldValue = pending.get(old);
-    if (!oldValue)
-      try {
-        oldValue = readSecret(dir, old) ?? process.env[old]?.trim();
-      } catch {
-        /* Unavailable credentials cannot prove identity. */
-      }
-    if (type === "telegram" && !oldValue)
-      console.log(
-        "The current token is unavailable here, so replacing it cannot be verified against the previous Telegram bot ID. Enter keeps it.",
-      );
-  }
   const keep = same ? ", Enter keeps current" : "";
   const token = (
     await io.read(
@@ -400,36 +375,43 @@ async function gateway(
     console.log("Enter a token to configure this gateway.");
     return;
   }
+  const newId = type === "telegram" ? telegramId(token) : undefined;
   if (
     token &&
-    (!/^[!-~]{1,4096}$/.test(token) ||
-      (type === "telegram" && !telegramId(token)))
+    (!/^[!-~]{1,4096}$/.test(token) || (type === "telegram" && !newId))
   ) {
     console.log("Invalid gateway token.");
     return;
   }
-  let confirmedTelegramReplacement = false;
-  if (
-    token &&
-    same &&
-    type === "telegram" &&
-    telegramId(oldValue) !== telegramId(token)
-  ) {
-    const oldId = telegramId(oldValue);
-    const newId = telegramId(token)!;
-    console.log(
-      oldId
-        ? `Telegram bot identity changed (${oldId} -> ${newId}). The polling offset will reset on restart; existing chats, memory and schedules stay on this bot.`
-        : `Cannot verify the previous Telegram bot ID (current token unavailable). Switching to bot ${newId} will reset the polling offset on restart if it is a different bot.`,
-    );
-    const confirm = (await io.ask("Replace Telegram bot? (y/N)"))
-      .trim()
-      .toLowerCase();
-    if (confirm !== "y" && confirm !== "yes") {
-      console.log("Telegram token change discarded.");
-      return;
+  let confirmedId: string | undefined;
+  if (newId && saved?.channel?.type === "telegram") {
+    const ref = saved.invalidTokenEnv ?? saved.channel.tokenEnv;
+    let oldValue: string | undefined;
+    try {
+      oldValue = resolveSecretValue(status.dataDir, ref, pending, options.env);
+    } catch {
+      // A missing managed credential cannot prove the saved identity.
     }
-    confirmedTelegramReplacement = true;
+    const oldId = telegramId(oldValue);
+    if (newId !== oldId) {
+      if (newId !== draft.confirmedTelegramBotId) {
+        const reason = oldId
+          ? `Telegram bot identity changed (${oldId} -> ${newId}).`
+          : `Cannot verify the previous Telegram bot ID (current token ${oldValue ? "invalid" : "unavailable"}). Switching to bot ${newId}.`;
+        console.log(
+          `${reason} Polling will restart at offset 0. Existing chats, memory and schedules stay on this bot.`,
+        );
+        if (
+          !/^y(?:es)?$/i.test(
+            (await io.ask("Replace Telegram bot? [y/N]")).trim(),
+          )
+        ) {
+          console.log("Telegram token change discarded.");
+          return;
+        }
+      }
+      confirmedId = newId;
+    }
   }
   if (type === "telegram") {
     const rawIds = channel.get("allowed_user_ids");
@@ -467,10 +449,7 @@ async function gateway(
     const ref = newRef(type);
     pending.set(ref, token);
     channel.set("token_env", ref);
-    if (same && type === "telegram") {
-      if (confirmedTelegramReplacement) draft.replacedTelegramTokenRef = ref;
-      else delete draft.replacedTelegramTokenRef;
-    }
+    draft.confirmedTelegramBotId = confirmedId;
   }
   if (isMap(current)) {
     const previous = current.get("token_env");
@@ -489,7 +468,7 @@ export type EditorContext = {
   pending: Map<string, string>;
   taken: (name: string) => boolean;
   requireFresh: (bot: BotConfig, dir: string) => void;
-  draft: { explicitChoices: boolean; replacedTelegramTokenRef?: string };
+  draft: { explicitChoices: boolean; confirmedTelegramBotId?: string };
 };
 
 /** The common bot editor. Returns "save" to stage the draft or "back". */
@@ -715,16 +694,7 @@ ${SECTION_END}`);
       if (result === "changed") draft.explicitChoices = false;
       if (result) await chooseOptions();
     } else if (key === gatewayKey)
-      await gateway(
-        io,
-        doc,
-        bot,
-        pending,
-        status.dataDir,
-        gatewayGuard,
-        creating,
-        draft,
-      );
+      await gateway(io, doc, bot, ctx, gatewayGuard);
     else if (telegram && key === telegramMenuKey) {
       const menu = (
         await io.ask(

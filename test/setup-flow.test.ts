@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmdirSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -16,6 +17,7 @@ import { withDir, fakeBot, readAgentLog, FAKE_AGENT, TSX } from "./helpers.js";
 import { administer } from "../src/bots.js";
 import { loadConfig, agentEnv } from "../src/config.js";
 import { readSecret } from "../src/secrets.js";
+import { Store } from "../src/store.js";
 
 async function isolated(prefix: string, fn: (dir: string) => Promise<void>) {
   const old = process.env;
@@ -293,7 +295,7 @@ test("before first save ACP discovery does not claim storage, and a discarded bo
     await session(file, ...startForm, "3", "2", "fake-wa", ...apply);
     assert.equal(loadConfig(file).bots[0].agent.model, "tiny");
   }));
-test("switches between named profiles without carrying provider overrides, refuses identity change and protects active profiles", async (t) =>
+test("switches between named profiles without carrying provider overrides, confirms Telegram identity changes and protects active profiles", async (t) =>
   isolated("fio-edit-", async (dir) => {
     const file = fixture(dir);
     const bin = join(dir, "data/harnesses/claude/node_modules/.bin");
@@ -313,7 +315,9 @@ test("switches between named profiles without carrying provider overrides, refus
     await session(file, ...profiles, ...telegram, ...apply);
     const previous = loadConfig(file).bots[0];
     const original = readFileSync(file, "utf8");
-    // A different Telegram bot prompts for confirmation and cancelling leaves config unchanged.
+    const credentials = join(dir, "data/credentials");
+    const refs = readdirSync(credentials);
+    // Decline the replacement, then save normally.
     await session(
       file,
       "2",
@@ -323,10 +327,9 @@ test("switches between named profiles without carrying provider overrides, refus
       "1",
       "999:different",
       "n",
-      "b",
-      "b",
-      "s",
+      ...apply,
     );
+    assert.deepEqual(readdirSync(credentials), refs);
     assert.equal(readFileSync(file, "utf8"), original);
     assert.match(logs.join(" "), /Telegram bot identity changed/);
     assert.match(logs.join(" "), /Telegram token change discarded/);
@@ -532,3 +535,175 @@ for (const reject of [false, true])
         server.close();
       }
     }));
+
+test("an offline legacy swap publishes its target only with a successful root save", async (t) =>
+  isolated("fio-legacy-save-", async (dir) => {
+    t.mock.method(console, "log", () => {});
+    const file = fixture(dir);
+    process.env.OLD_TOKEN = "111:first";
+    const original = stringify({
+      bots: [
+        {
+          name: "one",
+          agent: { command: "node" },
+          channel: {
+            type: "telegram",
+            token_env: "OLD_TOKEN",
+            allowed_user_ids: [42],
+          },
+        },
+      ],
+    });
+    writeFileSync(file, original);
+    const data = join(dir, "data");
+    const store = new Store(join(data, "fio.sqlite"));
+    const marker = "telegram:offset-reset:one";
+    const edit = ["2", "2", "1", "2", "1", "222:next"];
+    try {
+      store.setKv("telegram:offset:one", "9000");
+      store.markInbound("one", "42", "1", 1);
+      await session(file, ...edit, "n", ...apply);
+      await session(file, ...edit, "y", "", "s", "b", "s");
+      assert.equal(store.getKv(marker), undefined);
+      assert.equal(readFileSync(file, "utf8"), original);
+      assert.ok(!existsSync(join(data, "credentials")));
+
+      mkdirSync(file + ".lock");
+      await assert.rejects(
+        session(file, ...edit, "y", "", ...apply),
+        /Missing input for Choice/,
+      );
+      assert.equal(store.getKv(marker), undefined);
+      assert.equal(readFileSync(file, "utf8"), original);
+      rmdirSync(file + ".lock");
+
+      // There is no running Fio. Publication precedes the restart request.
+      await assert.rejects(
+        session(file, ...edit, "y", "", ...apply),
+        /Restart could not be confirmed/,
+      );
+      const ref = loadConfig(file).bots[0].channel?.tokenEnv;
+      assert.ok(ref);
+      assert.equal(readSecret(data, ref), "222:next");
+      assert.equal(store.getKv(marker), "222");
+      assert.equal(store.getKv("telegram:bot-id:one"), undefined);
+      assert.equal(store.getKv("telegram:offset:one"), "9000");
+      store.syncTelegramBot("one", "222", true);
+      assert.equal(store.hasInbound("one", "42", "1", "222"), false);
+      store.syncTelegramBot("one", "111", true);
+      assert.equal(store.hasInbound("one", "42", "1", "111"), true);
+    } finally {
+      store.close();
+    }
+  }));
+
+test("Telegram confirmation follows the saved identity through draft edits", async (t) =>
+  isolated("fio-tg-edits-", async (dir) => {
+    const logs: string[] = [];
+    t.mock.method(console, "log", (line: string) => logs.push(line));
+    const file = fixture(dir);
+    const data = join(dir, "data");
+    const store = new Store(join(data, "fio.sqlite"));
+    t.after(() => store.close());
+    process.env.OLD_TOKEN = "111:first";
+    writeFileSync(
+      file,
+      stringify({
+        bots: [
+          {
+            name: "one",
+            agent: { command: "node" },
+            channel: {
+              type: "telegram",
+              token_env: "OLD_TOKEN",
+              allowed_user_ids: [42],
+            },
+          },
+        ],
+      }),
+    );
+    const edit = ["2", "2", "1"];
+    const gateway = ["2", "1"];
+    const save = async (expected: string, ...edits: string[]) => {
+      logs.length = 0;
+      await assert.rejects(
+        session(file, ...edit, ...edits, ...apply),
+        /Restart could not be confirmed/,
+      );
+      const ref = loadConfig(file).bots[0].channel?.tokenEnv;
+      assert.ok(ref);
+      assert.equal(readSecret(data, ref), expected);
+      assert.equal(
+        logs.filter((line) => line.includes("Telegram bot identity changed"))
+          .length,
+        1,
+      );
+    };
+    await save(
+      "111:back",
+      ...gateway,
+      "999:v1",
+      "y",
+      "",
+      ...gateway,
+      "111:back",
+      "",
+    );
+    assert.equal(store.getKv("telegram:offset-reset:one"), undefined);
+    // Reopen the staged editor, then rotate the confirmed target's token.
+    await save(
+      "999:v2",
+      "2",
+      "3",
+      ...gateway,
+      "999:v1",
+      "y",
+      "42",
+      "s",
+      "2",
+      "1",
+      ...gateway,
+      "999:v2",
+      "",
+    );
+    assert.equal(store.getKv("telegram:offset-reset:one"), "999");
+    assert.equal(readdirSync(join(data, "credentials")).length, 2);
+  }));
+
+test("correcting a new Telegram bot token needs no replacement confirmation", async (t) =>
+  isolated("fio-tg-typo-", async (dir) => {
+    const logs: string[] = [];
+    t.mock.method(console, "log", (line: string) => logs.push(line));
+    const file = fixture(dir);
+    writeFileSync(
+      file,
+      "bots: [{ name: other, teams: [test], agent: {command: node} }]\n",
+    );
+    await assert.rejects(
+      session(
+        file,
+        "2",
+        "1",
+        "1",
+        "one",
+        "3",
+        "1",
+        "111:typo",
+        "42",
+        "3",
+        "1",
+        "222:ok",
+        "",
+        "2",
+        "claude legacy",
+        ...apply,
+      ),
+      /Restart could not be confirmed/,
+    );
+    const { bots, dataDir } = loadConfig(file);
+    const ref = bots[1].channel?.tokenEnv;
+    assert.ok(ref);
+    assert.equal(readSecret(dataDir, ref), "222:ok");
+    assert.equal(readdirSync(join(dataDir, "credentials")).length, 1);
+    assert.doesNotMatch(logs.join("\n"), /identity changed|offset 0/);
+  }));

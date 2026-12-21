@@ -467,3 +467,56 @@ for (const [shortcut, expected, pick] of [
         assert.equal(readFileSync(file, "utf8"), registry);
       }),
   );
+
+test("gateway compares against the supplied environment and explains unverified saved tokens", async (t) =>
+  withDir("fio-wizard-token-", async (dir) => {
+    const logs: string[] = [];
+    t.mock.method(console, "log", (line: string) => logs.push(line));
+    for (const current of [" 111:saved ", undefined, "malformed"]) {
+      logs.length = 0;
+      const options = {
+        baseDir: dir,
+        dataDir: dir,
+        env: { CODEX_CHANNEL: current },
+      };
+      const doc = parseDocument(stringify({ bots: [codex] }));
+      const status = inspectConfig(doc.toString(), options);
+      const bot = doc.getIn(["bots", 0]);
+      assert.ok(isMap(bot));
+      const rotation = current?.trim() === "111:saved";
+      const answers = ["2", "1", "111:rotation", rotation ? "" : "n", "s"];
+      const labels: string[] = [];
+      const ask = async (label: string) => {
+        labels.push(label);
+        assert.ok(answers.length, "unexpected prompt " + label);
+        return answers.shift()!;
+      };
+      assert.equal(
+        await editBot({ ask, read: ask }, doc, bot, {
+          index: 0,
+          saved: status.bots[0],
+          status,
+          options,
+          pending: new Map(),
+          taken: () => false,
+          requireFresh: () => {},
+          draft: { explicitChoices: false },
+        }),
+        "save",
+      );
+      assert.deepEqual(answers, []);
+      assert.equal(labels.includes("Replace Telegram bot? [y/N]"), !rotation);
+      if (!rotation) {
+        const output = logs.join("\n");
+        assert.match(
+          output,
+          current ? /current token invalid/ : /current token unavailable/,
+        );
+        assert.match(
+          output,
+          /existing chats, memory and schedules stay on this bot/i,
+        );
+        assert.equal(bot.getIn(["channel", "token_env"]), "CODEX_CHANNEL");
+      }
+    }
+  }));
