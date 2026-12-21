@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS build
+FROM node:24.24.0-bookworm-slim AS build
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --no-audit --no-fund
@@ -6,7 +6,7 @@ COPY tsconfig*.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
-FROM node:24-bookworm-slim
+FROM node:24.24.0-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3 && rm -rf /var/lib/apt/lists/* \
     && install -d -o node -g node -m 0700 /data /data/home \
     && touch /data/home/.fio-home && chown node:node /data/home/.fio-home

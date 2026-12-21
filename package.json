@@ -6,7 +6,7 @@
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": ">=22.13.0"
+    "node": "^22.24.0 || >=24.24.0"
   },
   "bin": {
     "fio": "dist/main.js"

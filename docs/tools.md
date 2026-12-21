@@ -10,6 +10,8 @@ Bots running in the same `fio run` process can delegate asynchronously to any ot
 
 Each delegated task starts a separate session with the receiving bot's workspace, harness and memory tool, not either bot's chat history. Only the task and the reply go between bots; delegated sessions do not have gateway tools, configured external MCP servers, or interactive approvals. Calls cannot revisit a bot already in the call chain and have a nesting limit. Only group bots whose operators, workspaces and data you trust to collaborate; team tags are not a security sandbox.
 
+When the model hits its output limit, any reply it already produced is returned with a warning that it may be incomplete. Fio also adds a notice when it cuts a teammate reply at 12,000 characters. Both notices appear in the delivered result and in task status.
+
 For an internal headless bot with no chat gateway, choose **Gateway → 3 - None** in **New bot** or **Edit bot** (or omit `channel` / set it to `null` in YAML). Every bot must configure either a gateway (Telegram or WhatsApp) or at least one `team` tag; headless bots with no team tags are rejected by both `fio setup` and config validation so unreachable orphan bots cannot be saved. A headless bot receives delegated team tasks under `fio run` and can also be talked to directly with `fio chat --bot <name>`.
 
 ## MCP for one bot
