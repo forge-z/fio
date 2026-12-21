@@ -1183,3 +1183,55 @@ for (const status of ["completed", "cancelled", "failed", undefined])
       }
     });
   });
+
+test("polling resets the offset when the Telegram bot ID changes and keeps legacy offsets on upgrade", async () => {
+  await withDir("fio-tg-swap-", async (dir) => {
+    const store = new Store(join(dir, "fio.sqlite"));
+    const logs: string[] = [];
+    const offsets: number[] = [];
+    const tg = fakeTelegram((call) => {
+      if (call.url.endsWith("/getUpdates")) {
+        offsets.push(Number(call.body.offset));
+        return ok([]);
+      }
+      return ok(true);
+    });
+    const make = (token: string) =>
+      new TelegramChannel({
+        botName: "swap",
+        token,
+        allowedUserIds: [OWNER],
+        store,
+        fetchImpl: tg.fetchImpl,
+        autoPoll: false,
+        log: {
+          info: (line: string) => logs.push(line),
+          warn: (line: string) => logs.push(line),
+          error: (line: string) => logs.push(line),
+        },
+      });
+    try {
+      // Legacy upgrade: existing offset with no stored bot ID is preserved.
+      store.setKv("telegram:offset:swap", "504");
+      const first = make("111:first-token");
+      await first.pollOnce();
+      assert.equal(offsets.at(-1), 504);
+      assert.equal(store.getKv("telegram:offset:swap"), "504");
+      assert.equal(store.getKv("telegram:bot-id:swap"), "111");
+      await first.stop();
+
+      // Switching to a different Telegram bot ID resets offset to 0.
+      const second = make("222:second-token");
+      await second.pollOnce();
+      assert.equal(offsets.at(-1), 0);
+      assert.equal(store.getKv("telegram:offset:swap"), "0");
+      assert.equal(store.getKv("telegram:bot-id:swap"), "222");
+      assert.ok(
+        logs.some((line) => /bot ID changed \(111 -> 222\)/.test(line)),
+      );
+      await second.stop();
+    } finally {
+      store.close();
+    }
+  });
+});

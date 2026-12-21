@@ -57,14 +57,24 @@ export function validateEditedBotChannel(params: {
   previousUsers: unknown;
   dataDir: string;
   value: (ref: string) => string | undefined;
+  allowTelegramBotChange?: boolean;
 }) {
-  const { doc, previous, bot, previousUsers, dataDir, value } = params;
+  const {
+    doc,
+    previous,
+    bot,
+    previousUsers,
+    dataDir,
+    value,
+    allowTelegramBotChange,
+  } = params;
   const token = bot.invalidTokenEnv ?? bot.channel?.tokenEnv;
   const oldToken = previous.invalidTokenEnv ?? previous.channel?.tokenEnv;
   if (bot.channel?.type !== previous.channel?.type) {
     if (previous.channel && previous.channel.type !== "console")
       requireFreshBot(previous, dataDir);
   } else if (
+    !allowTelegramBotChange &&
     previous.channel?.type === "telegram" &&
     token &&
     oldToken !== token &&

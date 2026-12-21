@@ -312,6 +312,7 @@ async function gateway(
   dir: string,
   guard: (type: string) => string | undefined,
   creating: boolean,
+  draft: EditorContext["draft"],
 ) {
   const current = bot.get("channel");
   const currentType = isMap(current) ? current.get("type") : undefined;
@@ -383,7 +384,7 @@ async function gateway(
       }
     if (type === "telegram" && !oldValue)
       console.log(
-        "The current token is unavailable here, so a new token cannot be verified as the same Telegram bot. Enter keeps it; use a new bot for a different Telegram bot.",
+        "The current token is unavailable here, so replacing it cannot be verified against the previous Telegram bot ID. Enter keeps it.",
       );
   }
   const keep = same ? ", Enter keeps current" : "";
@@ -407,14 +408,28 @@ async function gateway(
     console.log("Invalid gateway token.");
     return;
   }
+  let confirmedTelegramReplacement = false;
   if (
     token &&
     same &&
     type === "telegram" &&
     telegramId(oldValue) !== telegramId(token)
   ) {
-    console.log("Use the same Telegram bot or create a new bot.");
-    return;
+    const oldId = telegramId(oldValue);
+    const newId = telegramId(token)!;
+    console.log(
+      oldId
+        ? `Telegram bot identity changed (${oldId} -> ${newId}). The polling offset will reset on restart; existing chats, memory and schedules stay on this bot.`
+        : `Cannot verify the previous Telegram bot ID (current token unavailable). Switching to bot ${newId} will reset the polling offset on restart if it is a different bot.`,
+    );
+    const confirm = (await io.ask("Replace Telegram bot? (y/N)"))
+      .trim()
+      .toLowerCase();
+    if (confirm !== "y" && confirm !== "yes") {
+      console.log("Telegram token change discarded.");
+      return;
+    }
+    confirmedTelegramReplacement = true;
   }
   if (type === "telegram") {
     const rawIds = channel.get("allowed_user_ids");
@@ -452,6 +467,10 @@ async function gateway(
     const ref = newRef(type);
     pending.set(ref, token);
     channel.set("token_env", ref);
+    if (same && type === "telegram") {
+      if (confirmedTelegramReplacement) draft.replacedTelegramTokenRef = ref;
+      else delete draft.replacedTelegramTokenRef;
+    }
   }
   if (isMap(current)) {
     const previous = current.get("token_env");
@@ -470,7 +489,7 @@ export type EditorContext = {
   pending: Map<string, string>;
   taken: (name: string) => boolean;
   requireFresh: (bot: BotConfig, dir: string) => void;
-  draft: { explicitChoices: boolean };
+  draft: { explicitChoices: boolean; replacedTelegramTokenRef?: string };
 };
 
 /** The common bot editor. Returns "save" to stage the draft or "back". */
@@ -704,6 +723,7 @@ ${SECTION_END}`);
         status.dataDir,
         gatewayGuard,
         creating,
+        draft,
       );
     else if (telegram && key === telegramMenuKey) {
       const menu = (

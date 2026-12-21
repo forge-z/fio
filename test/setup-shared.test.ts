@@ -80,3 +80,58 @@ test("validateEditedBotChannel reserves the previous token when removing a gatew
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("validateEditedBotChannel requires confirmation to switch Telegram bot identity", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fio-setup-shared-"));
+  try {
+    const yaml = [
+      "bots:",
+      "  - name: alpha",
+      "    channel:",
+      "      type: telegram",
+      "      token_env: OLD_TG_TOKEN",
+      "      allowed_user_ids: [123]",
+      "    agent:",
+      "      command: node",
+    ].join("\n");
+    const previous = parseConfig(yaml, {
+      baseDir: dir,
+      env: { OLD_TG_TOKEN: "123:abc" },
+    }).bots[0]!;
+    const next = {
+      ...previous,
+      channel: { ...previous.channel!, tokenEnv: "NEW_TG_TOKEN" },
+    };
+    const lookup = (ref: string) =>
+      ref === "OLD_TG_TOKEN"
+        ? "123:abc"
+        : ref === "NEW_TG_TOKEN"
+          ? "999:xyz"
+          : undefined;
+    assert.throws(
+      () =>
+        validateEditedBotChannel({
+          doc: parseDocument(yaml),
+          previous,
+          bot: next,
+          previousUsers: undefined,
+          dataDir: dir,
+          value: lookup,
+        }),
+      /Cannot verify the same Telegram bot identity/,
+    );
+    const doc = parseDocument(yaml);
+    validateEditedBotChannel({
+      doc,
+      previous,
+      bot: next,
+      previousUsers: undefined,
+      dataDir: dir,
+      value: lookup,
+      allowTelegramBotChange: true,
+    });
+    assert.deepEqual(doc.toJS().reserved_token_envs, ["OLD_TG_TOKEN"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

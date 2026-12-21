@@ -398,6 +398,7 @@ export class TelegramChannel implements Channel {
   private pausedUntil = 0;
   private workspace?: string;
   private nextOffset = 0;
+  private botIdSynced = false;
   private dispatching = 0;
   private replayAlbums = false;
   private albums = new Map<
@@ -421,6 +422,25 @@ export class TelegramChannel implements Channel {
 
   private get offsetKey() {
     return `telegram:offset:${this.options.botName}`;
+  }
+
+  private get botIdKey() {
+    return `telegram:bot-id:${this.options.botName}`;
+  }
+
+  private syncBotOffset() {
+    if (this.botIdSynced || !this.telegramBotId) return;
+    this.botIdSynced = true;
+    const storedBotId = this.options.store.getKv(this.botIdKey);
+    if (storedBotId && storedBotId !== this.telegramBotId) {
+      this.options.store.setKv(this.offsetKey, "0");
+      this.nextOffset = 0;
+      this.log.warn(
+        `Telegram: bot ID changed (${storedBotId} -> ${this.telegramBotId}); polling offset reset.`,
+      );
+    }
+    if (storedBotId !== this.telegramBotId)
+      this.options.store.setKv(this.botIdKey, this.telegramBotId);
   }
 
   async start(
@@ -533,6 +553,7 @@ export class TelegramChannel implements Channel {
   /** One `getUpdates` and its batch. The new offset is saved before the next poll acknowledges it. */
   async pollOnce(): Promise<number | "stop"> {
     if (this.closed || this.stoppedReason) return "stop";
+    this.syncBotOffset();
     const stored = Number(this.options.store.getKv(this.offsetKey) ?? 0);
     const timeout = this.options.pollSeconds ?? 25;
     let updates: unknown;

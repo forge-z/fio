@@ -147,8 +147,10 @@ export function requireFreshBot(bot: BotConfig, dataDir: string) {
         .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='kv'")
         .get() &&
       db
-        .prepare("SELECT 1 FROM kv WHERE key=? COLLATE NOCASE")
-        .get(`telegram:offset:${bot.name}`)
+        .prepare(
+          "SELECT 1 FROM kv WHERE key=? COLLATE NOCASE OR key=? COLLATE NOCASE",
+        )
+        .get(`telegram:offset:${bot.name}`, `telegram:bot-id:${bot.name}`)
     )
       throw new Error("This name already has stored history.");
     const tables = db.prepare(`
