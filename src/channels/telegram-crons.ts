@@ -598,6 +598,16 @@ function render(
   return [notice, ...lines].filter(Boolean).join("\n");
 }
 
+/** A returned panel must no longer accept callbacks from its old cron screen. */
+export function forgetCronPanel(store: Store, scope: Scope, id: string) {
+  const key = `telegram:cron-menu:${scope.bot}:${scope.chat_id}`;
+  store.run(
+    `DELETE FROM kv WHERE key=? AND CASE WHEN json_valid(value) THEN json_extract(value,'$.messageId') END=?`,
+    key,
+    id,
+  );
+}
+
 /** One current keyboard per private owner. A new keyboard is inert until
  * Telegram returns its message ID. Never hold the write lock across I/O. */
 export async function cronMenu(
@@ -610,6 +620,7 @@ export async function cronMenu(
   authorized: () => boolean,
   flush: () => void,
   preview?: (row: Schedule) => boolean,
+  panel?: (id: string, rows: InlineKeyboard) => InlineKeyboard,
 ): Promise<string | undefined> {
   const botId = channel.telegramBotId;
   if (!botId || !channel.showMenu || !authorized()) return expired;
@@ -623,6 +634,7 @@ export async function cronMenu(
     let editId: string | undefined;
     let input: string | undefined;
     if (open) {
+      if (token?.startsWith("menu:")) editId = message.messageId;
       menu = {
         botId,
         timezone: scope.timezone,
@@ -702,7 +714,12 @@ export async function cronMenu(
     if (queued) flush();
     let id: string;
     try {
-      id = await channel.showMenu(scope.chat_id, text, rows, editId);
+      id = await channel.showMenu(
+        scope.chat_id,
+        text,
+        editId && panel ? panel(editId, rows) : rows,
+        editId,
+      );
     } catch {
       if (!editId || !authorized() || store.getKv(key) !== pending)
         throw new Error();

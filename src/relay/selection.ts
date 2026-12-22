@@ -1,3 +1,4 @@
+import { panelRows } from "./panel.js";
 import { isDeepStrictEqual } from "node:util";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type { AcpAgent } from "../agents/acp.js";
@@ -145,7 +146,7 @@ export class SelectionController {
         const id = await this.host.channel.showMenu(
           chat.chatId,
           view ? [text, view.text].filter(Boolean).join("\n") : text,
-          view?.rows ?? [],
+          panelRows(chat, messageId, view?.rows ?? [], this.host.now()),
           messageId,
         );
         if (menu && view) {

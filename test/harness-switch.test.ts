@@ -3799,3 +3799,40 @@ test("WA harness hot switch, stale confirmation, expiry, replay and cancellation
       await h.close();
     }
   }));
+
+test("the /menu harness picker, model list and Back share one message", async () => {
+  await withDir("fio-inline-harness-", async (dir) => {
+    const r = await pickerRelay(
+      dir,
+      [
+        { name: "personal", preset: "claude", id: PERSONAL },
+        { name: "main", preset: "opencode", id: WORK },
+      ],
+      "main",
+      true,
+    );
+    try {
+      await r.channel.push("/menu", "42");
+      await until(() => r.menus.length === 1, "menu");
+      const id = r.menus[0]!.id;
+      const click = async (label: string) => {
+        const menu = r.menus.at(-1)!;
+        const button = menu.rows.flat().find((b) => b.text === label);
+        assert.ok(button, `${label} on ${menu.text}`);
+        await r.click(id, button.callback_data);
+        await until(() => r.menus.at(-1) !== menu, "panel edited");
+        assert.equal(r.menus.at(-1)!.messageId, id);
+      };
+      await click("Model");
+      await click("✓ main");
+      await click("← Harness");
+      await click("personal");
+      await click("← Menu");
+      assert.equal(r.menus.at(-1)!.text, "Fio");
+      assert.equal(r.restarts(), 0);
+      r.noPrompts();
+    } finally {
+      await r.close();
+    }
+  });
+});
