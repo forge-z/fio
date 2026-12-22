@@ -140,6 +140,8 @@ export interface Channel {
     signal: AbortSignal,
     threadId?: number,
   ): Promise<void>;
+  /** Remove the bot's own active menu, if supported. */
+  closeMenu?(chatId: string, messageId: string): Promise<void>;
   /** Send or replace a short-lived menu. Empty rows close the keyboard. */
   showMenu?(
     chatId: string,

@@ -46,13 +46,15 @@ const COMMAND_CATEGORIES = {
   Tools: ["crons", "telemetry", "skill"],
 } as const satisfies Record<string, readonly CommandName[]>;
 
-export type CommandCategory = keyof typeof COMMAND_CATEGORIES;
+export type CommandCategory =
+  keyof typeof COMMAND_CATEGORIES | "Help" | "Status";
 type CommandMenuAction =
   { command: CommandName } | { category?: CommandCategory } | { close: true };
 
 export function commandMenu(
   entries: readonly TelegramMenuEntry[],
   category?: CommandCategory,
+  status?: string,
 ) {
   const { actions, button } = buttonFactory<CommandMenuAction>("menu:");
   const rows: InlineKeyboard = [];
@@ -63,22 +65,40 @@ export function commandMenu(
       .map((command) =>
         button(command[0]!.toUpperCase() + command.slice(1), { command }),
       );
-  if (category) {
-    for (const action of buttons(COMMAND_CATEGORIES[category]))
-      rows.push([action]);
-    rows.push([button("← Menu", {})]);
-  } else {
+  let text = category ? "Fio · " + category : "Fio";
+  if (!category) {
     const primary = buttons(["model", "thinking"]);
     if (primary.length) rows.push(primary);
-    for (const name of Object.keys(COMMAND_CATEGORIES) as CommandCategory[]) {
-      const members: readonly CommandName[] = COMMAND_CATEGORIES[name];
-      if (members.some((command) => commands.has(command)))
-        rows.push([button(name, { category: name })]);
+    rows.push([button("Tools", { category: "Tools" })]);
+    rows.push([
+      button("Status", { category: "Status" }),
+      button("Help", { category: "Help" }),
+    ]);
+  } else {
+    if (category === "Status") {
+      text += "\n\n" + (status ?? "Unavailable").slice(0, 3900);
+      rows.push([button("Refresh", { category: "Status" })]);
+    } else if (category === "Help") {
+      text +=
+        "\n\nSend a message to chat. Choose Model or Thinking to adjust the agent. Open Tools for sessions, memory and schedules. Type /help for the full command list.";
+    } else {
+      if (category === "Tools")
+        for (const group of ["Session", "Memory"] as const) {
+          if (COMMAND_CATEGORIES[group].some((name) => commands.has(name)))
+            rows.push([button(group, { category: group })]);
+        }
+      for (const entry of buttons(COMMAND_CATEGORIES[category]))
+        rows.push([entry]);
     }
+    rows.push([
+      category === "Session" || category === "Memory"
+        ? button("← Tools", { category: "Tools" })
+        : button("← Menu", {}),
+    ]);
   }
-  rows.push(buttons(["status", "help"]), [button("Close", { close: true })]);
+  rows.push([button("Close", { close: true })]);
   return {
-    text: category ? `Fio menu · ${category}` : "Fio menu",
+    text,
     rows,
     actions,
   };

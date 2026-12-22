@@ -834,6 +834,14 @@ export class Relay {
           return;
         if ("close" in action) {
           chat.commandMenu = undefined;
+          if (this.channel.closeMenu) {
+            try {
+              await this.channel.closeMenu(chat.chatId, menu.messageId);
+              return;
+            } catch {
+              /* Fall back to clearing the keyboard. */
+            }
+          }
           await this.channel
             .showMenu?.(chat.chatId, "Fio menu\nClosed.", [], menu.messageId)
             .catch(() => {});
@@ -1102,6 +1110,9 @@ export class Relay {
     const view = commandMenu(
       telegramInlineCommands(this.bot.skills?.enabled),
       category,
+      category === "Status"
+        ? this.sessions.status(chat, chat.chatId)
+        : undefined,
     );
     const pending = {
       messageId: "",
