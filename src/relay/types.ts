@@ -9,6 +9,7 @@ import type {
 } from "../channels/channel.js";
 import type {
   commandMenu,
+  CommandCategory,
   HarnessMenuAction,
   selectionMenu,
 } from "../channels/telegram-menu.js";
@@ -92,6 +93,7 @@ export interface HarnessMenu {
 export interface ChatState {
   harnessMenu?: HarnessMenu;
   commandMenu?: {
+    category?: CommandCategory;
     messageId: string;
     expiresAt: number;
     actions: ReturnType<typeof commandMenu>["actions"];

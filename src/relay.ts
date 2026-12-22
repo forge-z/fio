@@ -1,3 +1,5 @@
+import { panelRows } from "./relay/panel.js";
+import { forgetCronPanel } from "./channels/telegram-crons.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
@@ -832,6 +834,14 @@ export class Relay {
           menu.expiresAt <= this.now()
         )
           return;
+        // Invalidate sibling buttons, including pickers whose message is being reused.
+        menu.actions.clear();
+        if (this.selections.get(chat.key)?.messageId === menu.messageId)
+          this.selections.delete(chat.key);
+        if (chat.harnessMenu?.messageId === menu.messageId)
+          chat.harnessMenu = undefined;
+        if (menu.category === "Tools")
+          forgetCronPanel(this.store, scope, menu.messageId);
         if ("close" in action) {
           chat.commandMenu = undefined;
           if (this.channel.closeMenu) {
@@ -850,6 +860,18 @@ export class Relay {
         if (!("command" in action))
           return this.showCommandMenu(chat, action.category, menu.messageId);
         const text = `/${action.command}`;
+        let response: Promise<unknown> | undefined;
+        const replyInPlace = (reply: string) => {
+          if (!authorized() || chat.commandMenu !== menu) return;
+          response = this.channel
+            .showMenu?.(
+              chat.chatId,
+              reply.slice(0, 4000),
+              panelRows(chat, menu.messageId, [], this.now(), menu.category),
+              menu.messageId,
+            )
+            .catch(() => this.say(chat, reply));
+        };
         const result = this.dispatchCommand(
           chat,
           { ...message, text },
@@ -859,12 +881,13 @@ export class Relay {
           text,
           scope,
           authorized,
-          (reply) => this.say(chat, reply),
+          replyInPlace,
           chat.lastInputId,
           this.now(),
           () => true,
         );
         if (typeof result !== "boolean") await result;
+        await response;
         return;
       }
       if (token.startsWith("cron:")) {
@@ -1107,6 +1130,12 @@ export class Relay {
     messageId?: string,
   ) {
     if (this.bot.channel?.type !== "telegram") return;
+    if (!messageId && chat.commandMenu) {
+      const old = chat.commandMenu.messageId;
+      if (this.selections.get(chat.key)?.messageId === old)
+        this.selections.delete(chat.key);
+      if (chat.harnessMenu?.messageId === old) chat.harnessMenu = undefined;
+    }
     const view = commandMenu(
       telegramInlineCommands(this.bot.skills?.enabled),
       category,
@@ -1115,6 +1144,7 @@ export class Relay {
         : undefined,
     );
     const pending = {
+      category,
       messageId: "",
       expiresAt: 0,
       actions: view.actions,
@@ -1369,7 +1399,15 @@ export class Relay {
           );
           return true;
         }
+        const panelId = message.callbackData?.startsWith("menu:")
+          ? message.messageId
+          : undefined;
         this.selections.scheduleSelection(chat, async () => {
+          if (
+            panelId &&
+            (chat.commandMenu?.messageId !== panelId || !authorized())
+          )
+            return;
           if (
             field === "model" &&
             !hasArgs &&
@@ -1380,12 +1418,14 @@ export class Relay {
           ) {
             if (this.temporary) return;
             this.selections.delete(chat.key);
-            await this.harnessControl.showModelPicker(chat);
+            await this.harnessControl.showModelPicker(chat, panelId);
           } else {
             await this.selections.select(
               chat,
               field,
               hasArgs ? args : undefined,
+              undefined,
+              panelId,
             );
           }
         });

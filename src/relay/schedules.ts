@@ -1,3 +1,4 @@
+import { panelRows } from "./panel.js";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited } from "../agents/acp.js";
 import { acpFailureReason, AgentTimeout } from "../agents/errors.js";
@@ -196,6 +197,8 @@ export class ScheduleController {
         );
         return true;
       },
+      (id, rows) =>
+        panelRows(this.host.chat(message), id, rows, this.host.now(), "Tools"),
     );
     if (error && authorized()) this.host.say(this.host.chat(message), error);
   }

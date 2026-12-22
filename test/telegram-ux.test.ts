@@ -1537,10 +1537,18 @@ test("inline controls stay available in both command-list modes, with Status and
             messageId,
           ),
         );
-        assert.match(String(h.tg.sends().at(-1)!.body.text), /Welcome to Fio/);
+        const latest = () =>
+          h.tg.calls.findLast((c) => c.method === "editMessageText")!;
+        assert.match(String(latest().body.text), /Welcome to Fio/);
         await h.deliver(
           press(
-            labels(session).find(({ text }) => text === "← Tools")!
+            labels(latest()).find((b) => b.text === "← Session")!.callback_data,
+            messageId,
+          ),
+        );
+        await h.deliver(
+          press(
+            labels(latest()).find(({ text }) => text === "← Tools")!
               .callback_data,
             messageId,
           ),
@@ -1579,17 +1587,11 @@ test("inline controls stay available in both command-list modes, with Status and
             from: { id: 999999, is_bot: true },
           }),
         );
-        assert.ok(
-          !h.tg
-            .sends()
-            .some((call) => String(call.body.text).includes("Choose model")),
-        );
+        assert.equal(latest().body.text, "Fio");
         await h.deliver(press(model.callback_data, messageId));
-        assert.ok(
-          h.tg
-            .sends()
-            .some((call) => String(call.body.text).includes("Choose model")),
-        );
+        assert.match(String(latest().body.text), /Choose model/);
+        assert.equal(latest().body.message_id, messageId);
+        assert.equal(h.tg.sends().length, 1);
         assert.deepEqual(prompts(dir), []);
       } finally {
         await h.close();
@@ -2110,3 +2112,52 @@ test("Telegram reports a refused final after progress without repeating any bloc
       await h.close();
     }
   }));
+
+test("Model, Thinking, Crons and Tools share the original /menu message", async () => {
+  await withDir("fio-one-panel-", async (dir) => {
+    const h = await relayChat(dir, { FAKE_OPTIONS: "many" });
+    try {
+      await h.deliver(update({ text: "/menu" }));
+      const latest = () =>
+        h.tg.calls.findLast((c) =>
+          ["editMessageText", "sendMessage"].includes(c.method),
+        )!;
+      const click = async (label: string) => {
+        const before = latest();
+        const button = keyboard(before)
+          ?.flat()
+          .find((b) => b.text === label);
+        assert.ok(button, `${label} on ${before.body.text}`);
+        await h.deliver(press(button.callback_data, 1));
+        assert.notEqual(latest(), before);
+        assert.equal(latest().method, "editMessageText");
+        assert.equal(latest().body.message_id, 1);
+        assert.equal(h.tg.sends().length, 1);
+      };
+      await click("Model");
+      await click("Next →");
+      await click("← Previous");
+      await click("Deep reasoning · deep");
+      assert.match(String(latest().body.text), /Model set to deep/);
+      await click("← Menu");
+      await click("Thinking");
+      await click("high");
+      assert.match(String(latest().body.text), /Effort set to high/);
+      await click("← Menu");
+      await click("Tools");
+      await click("Crons");
+      await click("Recent runs");
+      await click("← Back");
+      await click("← Tools");
+      await click("Telemetry");
+      await click("← Tools");
+      await click("← Menu");
+      await click("Thinking");
+      await click("← Menu");
+      assert.equal(latest().body.text, "Fio");
+      assert.deepEqual(prompts(dir), []);
+    } finally {
+      await h.close();
+    }
+  });
+});

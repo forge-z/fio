@@ -1,3 +1,4 @@
+import { panelRows } from "./panel.js";
 import type { Channel, InboundMessage } from "../channels/channel.js";
 import {
   harnessConfirmMenu,
@@ -625,7 +626,7 @@ export class HarnessController {
       return;
     }
     if (!this.host.channel.showMenu) {
-      if (modelPicker) this.host.openModelOptions(chat);
+      if (modelPicker) this.host.openModelOptions(chat, messageId);
       else if (!messageId)
         this.host.say(chat, formatTelegramHarnessList(state));
       return;
@@ -635,7 +636,7 @@ export class HarnessController {
       const id = await this.host.channel.showMenu(
         chat.chatId,
         view.text,
-        view.rows,
+        panelRows(chat, messageId, view.rows, this.host.now()),
         messageId,
       );
       if (!active()) return;
@@ -649,7 +650,7 @@ export class HarnessController {
       };
     } catch {
       if (!active()) return;
-      if (modelPicker) this.host.openModelOptions(chat);
+      if (modelPicker) this.host.openModelOptions(chat, messageId);
       else if (!messageId)
         this.host.say(chat, formatTelegramHarnessList(state));
     }
@@ -741,7 +742,12 @@ export class HarnessController {
             matched,
             this.host.currentTemporaryOffer(chat.chatId),
           );
-          return showMenu(chat.chatId, view.text, view.rows, menu.messageId)
+          return showMenu(
+            chat.chatId,
+            view.text,
+            panelRows(chat, menu.messageId, view.rows, this.host.now()),
+            menu.messageId,
+          )
             .then((id) => {
               if (!active()) return;
               chat.harnessMenu = {
