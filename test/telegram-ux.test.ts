@@ -1504,27 +1504,23 @@ test("inline controls stay available in both command-list modes, with Status and
         );
 
         await h.deliver(update({ text: "/menu" }));
-        const opened = h.tg
-          .sends()
-          .find((call) => call.body.text === "Fio menu")!;
+        const opened = h.tg.sends().find((call) => call.body.text === "Fio")!;
         const main = labels(opened);
         const messageId = 1;
         assert.deepEqual(
           main.map(({ text }) => text),
-          [
-            "Model",
-            "Thinking",
-            "Session",
-            "Memory",
-            "Tools",
-            "Status",
-            "Help",
-            "Close",
-          ],
+          ["Model", "Thinking", "Tools", "Status", "Help", "Close"],
         );
         await h.deliver(
+          press(main.find((b) => b.text === "Tools")!.callback_data, messageId),
+        );
+        const toolsPanel = h.tg.calls.findLast(
+          (call) => call.method === "editMessageText",
+        )!;
+        await h.deliver(
           press(
-            main.find(({ text }) => text === "Session")!.callback_data,
+            labels(toolsPanel).find(({ text }) => text === "Session")!
+              .callback_data,
             messageId,
           ),
         );
@@ -1533,7 +1529,7 @@ test("inline controls stay available in both command-list modes, with Status and
         )!;
         assert.deepEqual(
           labels(session).map(({ text }) => text),
-          ["Start", "Stop", "New", "← Menu", "Status", "Help", "Close"],
+          ["Start", "Stop", "New", "← Tools", "Close"],
         );
         await h.deliver(
           press(
@@ -1544,30 +1540,25 @@ test("inline controls stay available in both command-list modes, with Status and
         assert.match(String(h.tg.sends().at(-1)!.body.text), /Welcome to Fio/);
         await h.deliver(
           press(
-            labels(session).find(({ text }) => text === "← Menu")!
+            labels(session).find(({ text }) => text === "← Tools")!
               .callback_data,
             messageId,
           ),
         );
         {
-          const root = h.tg.calls.findLast(
-            (call) => call.method === "editMessageText",
-          )!;
-          const tools = labels(root).find(({ text }) => text === "Tools")!;
-          await h.deliver(press(tools.callback_data, messageId));
           const category = h.tg.calls.findLast(
             (call) => call.method === "editMessageText",
           )!;
-          assert.equal(category.body.text, "Fio menu · Tools");
+          assert.equal(category.body.text, "Fio · Tools");
           assert.deepEqual(
             labels(category).map(({ text }) => text),
             [
+              "Session",
+              "Memory",
               "Crons",
               "Telemetry",
               ...(enabled ? ["Skill"] : []),
               "← Menu",
-              "Status",
-              "Help",
               "Close",
             ],
           );
@@ -1580,7 +1571,7 @@ test("inline controls stay available in both command-list modes, with Status and
           );
         }
         const current = h.tg.calls.findLast(
-          (call) => call.body.text === "Fio menu" && call.body.reply_markup,
+          (call) => call.body.text === "Fio" && call.body.reply_markup,
         )!;
         const model = labels(current).find(({ text }) => text === "Model")!;
         await h.deliver(
@@ -1620,40 +1611,49 @@ test("Close dismisses the main command menu and each category in place", async (
       h.tg.calls.filter(({ method }) => method === "editMessageText");
     try {
       let messageId = 0;
-      for (const category of [undefined, "Session", "Memory", "Tools"]) {
+      for (const category of [
+        undefined,
+        "Session",
+        "Memory",
+        "Tools",
+        "Help",
+        "Status",
+      ]) {
         await h.deliver(update({ text: "/menu" }));
         messageId++;
         let menu = h.tg.sends().at(-1)!;
-        if (category) {
+        const click = async (label: string) => {
           const entry = keyboard(menu)
             .flat()
-            .find(({ text }) => text === category)!;
+            .find((b) => b.text === label)!;
           await h.deliver(press(entry.callback_data, messageId));
           menu = edits().at(-1)!;
-          assert.equal(menu.body.text, `Fio menu · ${category}`);
-          assert.ok(
-            keyboard(menu)
-              .flat()
-              .some(({ text }) => text === "← Menu"),
-          );
+        };
+        if (category === "Session" || category === "Memory")
+          await click("Tools");
+        if (category) {
+          await click(category);
+          assert.ok(String(menu.body.text).startsWith("Fio · " + category));
+          assert.equal(menu.body.message_id, messageId);
+        }
+        if (category === "Status") {
+          await click("Refresh");
+          assert.match(String(menu.body.text), /Model:/);
         }
         const rows = keyboard(menu);
-        assert.deepEqual(
-          rows.slice(-2).map((row) => row.map(({ text }) => text)),
-          [["Status", "Help"], ["Close"]],
+        const close = rows.at(-1)![0]!;
+        assert.equal(close.text, "Close");
+        await h.deliver(press(close.callback_data, messageId));
+        const deleted = h.tg.calls.filter((c) => c.method === "deleteMessage");
+        assert.equal(deleted.at(-1)!.body.message_id, messageId);
+        const before = edits().length;
+        await h.deliver(press(rows[0]![0]!.callback_data, messageId));
+        await h.deliver(press(close.callback_data, messageId));
+        assert.equal(edits().length, before);
+        assert.equal(
+          h.tg.calls.filter((c) => c.method === "deleteMessage").length,
+          deleted.length,
         );
-        const [status] = rows.at(-2)!;
-        const [close] = rows.at(-1)!;
-        await h.deliver(press(close!.callback_data, messageId));
-        const closed = edits().at(-1)!;
-        assert.equal(closed.body.message_id, messageId);
-        assert.equal(closed.body.text, "Fio menu\nClosed.");
-        assert.deepEqual(keyboard(closed), []);
-
-        const before = [h.tg.sends().length, edits().length];
-        await h.deliver(press(status!.callback_data, messageId));
-        await h.deliver(press(close!.callback_data, messageId));
-        assert.deepEqual([h.tg.sends().length, edits().length], before);
       }
       assert.equal(h.tg.sends().length, messageId);
       assert.deepEqual(prompts(dir), []);

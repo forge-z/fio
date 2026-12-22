@@ -1041,6 +1041,15 @@ export class TelegramChannel implements Channel {
     }
   }
 
+  async closeMenu(chatId: string, messageId: string) {
+    this.ready();
+    await this.call(
+      "deleteMessage",
+      { chat_id: chatId, message_id: Number(messageId) },
+      5000,
+    );
+  }
+
   async showMenu(
     chatId: string,
     text: string,
