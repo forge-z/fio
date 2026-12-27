@@ -1253,6 +1253,7 @@ export function inspectConfig(
     "crm",
     "credentials",
     ".restart",
+    ".workflows",
     "readiness.json",
     "web.json",
     "executor-cli",

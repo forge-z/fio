@@ -601,6 +601,8 @@ export async function main(argv: string[]) {
   }
   if (command === "telemetry") return telemetry(rest);
   if (command === "doctor") return doctor(rest);
+  if (command === "workflows")
+    return (await import("./workflows/cli.js")).workflows(rest);
   if (command === "login") {
     const [name, option, path] = rest;
     if (!name?.trim() || name.startsWith("-")) throw new Error(USAGE);
