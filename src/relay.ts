@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited, type PromptResult } from "./agents/acp.js";
-import { isEmptyResponseError } from "./agents/errors.js";
+import { isEmptyResponseError, isQuotaExceededError } from "./agents/errors.js";
 import { startMcpOauthRefresh } from "./agents/mcp.js";
 import { SessionSetupError } from "./agents/options.js";
 import type {
@@ -166,6 +166,8 @@ export class Relay {
       allowedSchedule: (id) => this.allowedSchedule(id),
       skillsFor: (chat) => this.skillsFor(chat),
       harnessAuthDir: () => this.harnessAuthDir(),
+      quotaNotice: (chat, rowId) =>
+        this.harnessControl.recovery.status(chat, rowId),
       say: (chat, text) => this.say(chat, text),
       trimChats: (keep) => this.trimChats(keep),
       trackChat: (chat, pending) => this.trackChat(chat, pending),
@@ -1920,6 +1922,8 @@ export class Relay {
   }
 
   private async turn(chat: ChatState, batch: InboundMessage[]) {
+    this.harnessControl.recovery.clear(chat);
+    let quotaRowId: number | undefined;
     const started = this.now();
     const clock = Date.now();
     const latest = batch.at(-1)!;
@@ -2198,8 +2202,10 @@ export class Relay {
           !reactionAttempted ||
           chat.cancelled ||
           active.stopped
-        )
+        ) {
+          if (isQuotaExceededError(error)) quotaRowId = row.id;
           throw error;
+        }
         filtered = true;
         result = {
           stopReason: "end_turn",
@@ -2273,7 +2279,15 @@ export class Relay {
           ? "turn failed: agent exited; not retried."
           : "turn failed: agent error; not retried.",
       );
-      sendFinal(message);
+      const notice =
+        quotaRowId !== undefined &&
+        this.harnessControl.recovery.noteQuota(
+          chat,
+          batch,
+          quotaRowId,
+          tools > 0 || failedTools > 0 || reactionAttempted,
+        );
+      sendFinal(notice ? `${message}\n${notice}` : message);
       return;
     }
     if (!result || stopped) return completeWithoutReply();

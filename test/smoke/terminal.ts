@@ -35,7 +35,7 @@ const AGENT_CRASH =
   /^The agent stopped unexpectedly\. This turn failed and was not retried; send your message again if you still need it\.$/;
 
 const TURN_FAILURES = [
-  /^The agent could not run this turn \([\s\S]+\)\. It was not retried\.$/,
+  /^The agent could not run this turn \([\s\S]+\)\. It was not retried\.(?:\nThe harness reported a quota limit .*)?$/,
   /^\(The agent finished without a reply\.\)$/,
   /(?:^|\n\n)\(The agent stopped: [^)\n]+\.\)$/,
 ];

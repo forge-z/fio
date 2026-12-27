@@ -35,6 +35,7 @@ export type WhatsAppHarnessControl =
 export type WhatsAppHarnessSubcommand =
   | { kind: "list" }
   | { kind: "current" }
+  | { kind: "recovery" }
   | { kind: "use"; target: string }
   | { kind: "confirm"; arg: string }
   | { kind: "cancel" }
@@ -101,6 +102,7 @@ export function parseWhatsAppHarnessSubcommand(
   const trimmed = args.trim();
   if (!trimmed || /^list$/i.test(trimmed)) return { kind: "list" };
   if (/^current$/i.test(trimmed)) return { kind: "current" };
+  if (/^recovery$/i.test(trimmed)) return { kind: "recovery" };
   if (/^cancel$/i.test(trimmed)) return { kind: "cancel" };
   const confirm = /^confirm(?:\s+(.*))?$/is.exec(trimmed);
   if (confirm) return { kind: "confirm", arg: confirm[1]?.trim() ?? "" };
@@ -139,7 +141,8 @@ export function resolveWhatsAppHarnessChoice(
   if (!query)
     return {
       ok: false,
-      message: "Usage: /harness [list | current | use <name> | cancel]",
+      message:
+        "Usage: /harness [list | current | recovery | use <name> | cancel]",
     };
   const byLabel = state.options.filter(
     (o) => normalizeQuery(o.label) === query,

@@ -31,3 +31,17 @@ Use the exact selector printed by the list. For example, with two named Claude a
 Wait for active turns, approvals and scheduled tasks to finish. Validation may launch the target adapter and contact the provider. Wait for the final result, not just a validation message. Check `/status` before retrying an uncertain switch. A switch changes billing and account access for **everyone using that bot**. Its workspace, schedules and configured tools remain. Review [what the next account can see](memory.md#changing-sessions-or-accounts) first.
 
 For model and effort settings, see [agent discovery](tools.md#model-and-effort).
+
+## Manual recovery after an interrupted turn
+
+In a single-user private Telegram chat (not a topic) or as the private WhatsApp owner, send `/harness recovery`. This is a **review**, not a retry or a switch. It works even when the harness did not explain the failure.
+
+1. Check the chat, files and external services for partial results. Even without a visible tool call, an action may have completed. Do not resend the original request. Wait for running tasks and approvals to finish.
+2. If usage is limited, you can wait for the provider to reset it. To change models, review `/model`. For a different account, review the costs, permissions and [history that future prompts can share](memory.md#changing-sessions-or-accounts). Only if you accept those changes, use the ordinary `/harness` controls above. On WhatsApp, opening the review invalidates any pending switch code, like other intervening messages.
+3. Verify the result with `/status`. If work remains, give a new instruction limited to what is still needed. Switching back is also manual.
+
+The review itself never launches an adapter, checks a login, queries quota, sends context to a model or changes the bot's account. When idle, it can show up to eight other locally configured accounts, not a ranking or a guarantee of availability. Unbound defaults that require login checks are omitted. Review is unavailable with active temporary context. The separate model and harness pickers may run checks; `/status` can check MCP servers.
+
+**What the warning means.** For a single, ordinary owner text, Fio recognizes the unstable ACP v1 `Quota exceeded` error (`-32003`) from `session/prompt`. The failure reply and `/status` can flag that report and observed tool activity. The in-memory indicator appears for up to 15 minutes, scoped to the chat and session. A new regular turn, harness switch or restart clears it. Normal message and delivery retention still applies.
+
+Adapters may omit that code. Error text, HTTP 429, overload, authentication failures, context usage and token limits are not evidence of exhausted account quota. There is no balance or reset-time estimate. ACP does not establish which actions committed or provide a safe answer-only continuation across harnesses. Fio never automatically routes, resumes or replays a failed turn for recovery.

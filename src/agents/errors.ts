@@ -13,12 +13,21 @@ export class AgentTimeout extends Error {}
 export class AgentPromptError extends Error {
   readonly reason: string;
   readonly emptyResponse: boolean;
+  readonly quotaExceeded: boolean;
 
   constructor(cause: unknown) {
     super("Agent prompt failed. Details withheld to protect MCP credentials.");
     this.reason = acpFailureReason(cause);
     this.emptyResponse = isEmptyResponseError(cause);
+    this.quotaExceeded = isQuotaExceededError(cause);
   }
+}
+
+/** ACP v1 unstable Quota exceeded. Never infer this from error text, HTTP
+ * status, token counts or a provider-specific payload. */
+export function isQuotaExceededError(error: unknown): boolean {
+  if (error instanceof AgentPromptError) return error.quotaExceeded;
+  return error instanceof RequestError && error.code === -32003;
 }
 
 export function isEmptyResponseError(error: unknown): boolean {
