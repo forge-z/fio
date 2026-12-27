@@ -20,11 +20,11 @@ import fs, {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { PRESETS } from "../src/harnesses.js";
 import { openCodeGo, OpenCodeGoError } from "../src/profile-login.js";
-import { setupCli } from "./setup-cli.js";
+import { setupCli, cliArgs } from "./setup-cli.js";
 
 const python = spawnSync("python3", ["-c", "import pty, termios"], {
   stdio: "ignore",
@@ -244,13 +244,7 @@ if (answer === "fail") process.exit(12);
     TELEGRAM_BOT_TOKEN: "synthetic",
   };
   function run(args: string[], steps?: string[][]) {
-    const command = [
-      process.execPath,
-      "--import",
-      import.meta.resolve("tsx"),
-      resolve("src/main.ts"),
-      ...args,
-    ];
+    const command = [process.execPath, ...cliArgs, ...args];
     const [exe, ...argv] = steps
       ? ["python3", "-c", driver, JSON.stringify(steps), ...command]
       : command;
