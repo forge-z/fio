@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { crmCLI } from "./crm/cli.js";
 import { loadSoul } from "./soul.js";
 import { SchedulerBusy } from "./schedule/schedules.js";
 import { hash, randomUUID } from "node:crypto";
@@ -627,6 +628,7 @@ export async function main(argv: string[]) {
     configArgs = values.config === undefined ? [] : ["--config", values.config];
   }
   const file = configPath(configArgs, process.env, process.cwd());
+  if (command === "crm") return crmCLI(rest);
   if (command === "setup") {
     if (rest[0] === "web")
       return (await import("./web/setup.js")).setupWeb(file, rest.slice(1));
