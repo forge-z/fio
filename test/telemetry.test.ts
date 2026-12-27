@@ -7,14 +7,18 @@ import { test } from "node:test";
 import type { Usage } from "@agentclientprotocol/sdk/unstable";
 import { WHATSAPP_AGENT_DEFAULTS } from "../src/channels/whatsapp-agent.js";
 import { Store, turnColumns } from "../src/store.js";
-import { telemetryReport, turnMetrics } from "../src/telemetry.js";
+import {
+  telemetryReport,
+  telemetrySnapshot,
+  turnMetrics,
+  type TelemetrySnapshot,
+} from "../src/telemetry.js";
 import {
   fakeBot,
   harness,
   prompts,
   readAgentLog,
   T0,
-  TSX,
   withDir,
 } from "./helpers.js";
 
@@ -43,6 +47,7 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
     const script = [
       {
         contexts: [640, 420],
+        cost: { currency: "USD", amount: 0.1 },
         usage: {
           inputTokens: 850,
           cachedReadTokens: 100,
@@ -54,6 +59,7 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
       },
       {
         contexts: [9066],
+        cost: { currency: "USD", amount: 0.3 },
         usage: {
           inputTokens: 900,
           cachedReadTokens: 8100,
@@ -67,6 +73,7 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
       { usage: null },
       {
         contexts: [1022],
+        cost: { currency: "credits", amount: 98765 },
         usage: {
           inputTokens: 100,
           cachedReadTokens: 900,
@@ -84,6 +91,7 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
         {},
         {
           FAKE_AGENT_INFO: "@agentclientprotocol/codex-acp@2.16.1",
+          FAKE_OPTIONS: "normal",
           FAKE_CODEX: JSON.stringify(script),
         },
       ),
@@ -140,6 +148,12 @@ test("Codex ACP prompt responses survive resume, missing updates and a separate 
       assert.match(report, /90.00% \(900\/1000 prompt tokens\)/);
       assert.match(report, /Combined: 5 .*\n.*\n.*\n.*total 11148 /);
       assert.match(report, /82.73% \(9100\/11000 prompt tokens\)/);
+      assert.match(
+        report,
+        /Peak cumulative session cost \(USD\): 0\.3 \(2\/5\)/,
+      );
+      assert.doesNotMatch(report, /98765|synthetic response/);
+      assert.match(report, /custom \/ tiny · 5, 0/);
       assert.equal(prompts(dir).length, 5);
     } finally {
       await h.close();
@@ -220,11 +234,32 @@ test("relay limits telemetry to one private chat, bot and time window across cha
         chatId: "-10",
         senderId: "42",
         messageId: "group",
-        text: "/telemetry",
+        text: "/telemetry 90d",
       });
+      await h.channel.push("/telemetry 30d", "84"); // not admitted
       await h.relay.idle();
       assert.equal(h.channel.sent.length, 1);
+      const day = 86_400_000;
+      for (const days of [30, 90, 91])
+        h.store.recordTurn({ ...base, startedAt: T0 - days * day });
+      for (const [window, expected] of [
+        ["30d", 3],
+        ["90d", 4],
+      ] as const) {
+        await h.channel.push(`/telemetry ${window}`);
+        await h.relay.idle();
+        const text = h.channel.texts().at(-1)!;
+        assert.ok(text.includes(`last ${window}`));
+        assert.ok(text.includes(`Turns: ${expected} (`));
+        assert.ok(
+          text.includes(`prompt chars: ${9999 + (expected - 1) * 20}\n`),
+        );
+        assert.doesNotMatch(text, /private error/);
+      }
       for (const arg of [
+        "29d",
+        "90d other",
+        "720",
         "0",
         "169",
         "-1",
@@ -275,15 +310,7 @@ test("one-bot CLI reads old and upgraded databases without migration or startup 
     const cli = (...args: string[]) =>
       spawnSync(
         process.execPath,
-        [
-          "--import",
-          TSX,
-          "src/main.ts",
-          "telemetry",
-          "--config",
-          config,
-          ...args,
-        ],
+        ["dist/main.js", "telemetry", "--config", config, ...args],
         {
           env: { FIO_DATA_DIR: dir },
           encoding: "utf8",
@@ -296,6 +323,7 @@ test("one-bot CLI reads old and upgraded databases without migration or startup 
       assert.equal(result.status, 0, result.stderr);
       return result.stdout;
     };
+    assert.match(cli("--help").stdout, /--days 30\|90/);
     assert.notEqual(cli("--bot", "test").status, 0);
     assert.equal(existsSync(file), false);
     const old = new DatabaseSync(file);
@@ -314,6 +342,12 @@ test("one-bot CLI reads old and upgraded databases without migration or startup 
       assert.match(legacy, /1 legacy/);
       assert.match(legacy, /Legacy context peak: 4321 tokens \(may be stale\)/);
       assert.doesNotMatch(legacy, /99999/);
+      const json: TelemetrySnapshot = JSON.parse(run("--days", "30", "--json"));
+      assert.equal(json.scope, "bot");
+      assert.equal(json.hours, 720);
+      assert.equal(json.turns.usage.legacy, 1);
+      assert.equal(json.turns.latencyMs.median, null);
+      assert.equal(json.byHarnessModel[0].harness, "unknown");
       assert.equal(turnColumns(old).has("usage_source"), false);
     } finally {
       old.close();
@@ -334,6 +368,13 @@ test("one-bot CLI reads old and upgraded databases without migration or startup 
       store.run(
         "INSERT INTO outbox (bot,chat_id,text,state,created_at,updated_at) VALUES ('test','42','hidden','sending',1,1)",
       );
+      const json: TelemetrySnapshot = JSON.parse(run("--days", "90", "--json"));
+      assert.equal(json.hours, 2160);
+      assert.equal(json.combined.rows, 3);
+      assert.doesNotMatch(
+        JSON.stringify(json),
+        /hidden|99999|started_at|chat_id|session_id/,
+      );
       const report = run("--hours", "1");
       assert.match(report, /test, all chats · last 1h/);
       assert.match(report, /Turns: 2 .*prompt chars: 31/);
@@ -353,10 +394,178 @@ test("one-bot CLI reads old and upgraded databases without migration or startup 
         ["--bot", "other"],
         ["--bot", "test", "--hours"],
         ["--bot", "test", "--hours", "0"],
+        ["--bot", "test", "--days", "31"],
+        ["--bot", "test", "--days", "30", "--hours", "2"],
+        ["--bot", "test", "--hours", "90d"],
+        ["--bot", "test", "--json", "--json"],
       ])
         assert.notEqual(cli(...args).status, 0);
     } finally {
       store.close();
     }
   });
+});
+
+test("latency includes errors; effective speed uses paired successful, positive, verified samples", () => {
+  const store = new Store(":memory:");
+  try {
+    const sample = (outputTokens: number) =>
+      turnMetrics(
+        {
+          text: "not captured",
+          stopReason: "end_turn",
+          agentInfo,
+          usage: { ...zero, outputTokens, totalTokens: outputTokens },
+        },
+        "codex-acp",
+        "vendor/tiny",
+      );
+    for (const [durationMs, output] of [
+      [100, 5],
+      [400, 10],
+      [0, 2],
+      [500, 0],
+    ])
+      store.recordTurn({ ...base, ...sample(output), durationMs });
+    store.recordTurn({
+      ...base,
+      ...sample(9),
+      durationMs: 900,
+      error: "hidden failure",
+    });
+    store.recordTurn({
+      ...base,
+      ...sample(7),
+      durationMs: 301,
+      stopReason: "cancelled",
+    });
+    store.recordTurn({ ...base, ...sample(1000), durationMs: -1 });
+    store.recordTurn({
+      ...base,
+      ...sample(1234),
+      harnessFamily: "claude",
+      durationMs: 200,
+      usageSource: "unverified",
+    });
+    const report = telemetrySnapshot(store.db, "test", "42", 24, T0);
+    assert.deepEqual(report.turns.speed, {
+      samples: 2,
+      outputTokensPerSecond: 30,
+    });
+    const [codex, claude] = report.byHarnessModel;
+    assert.equal(codex.model, "vendor/tiny");
+    assert.equal(codex.harness, "codex");
+    assert.deepEqual(codex.latencyMs, { samples: 6, median: 350.5, p90: 900 });
+    assert.equal(codex.errors, 1);
+    assert.equal(codex.tokens.output.sum, 1033);
+    assert.equal(claude.tokens.output.sum, null);
+    assert.equal(claude.speed.outputTokensPerSecond, null);
+    assert.equal(report.turns.latencyMs.median, 301);
+    assert.equal(report.handoffs.latencyMs.p90, null);
+    assert.doesNotMatch(JSON.stringify(report), /hidden|not captured|1234/);
+    assert.match(
+      telemetryReport(store.db, "test", "42", 24, T0),
+      /End-to-end output tokens\/s: 30\.00 \(2\/8\)/,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test("health follows consecutive outcomes per harness and kind, not time alone or cancellations", () => {
+  const store = new Store(":memory:");
+  try {
+    const window = 15 * 60_000;
+    const snapshot = (now = T0) =>
+      telemetrySnapshot(store.db, "test", "42", 24, now).health;
+    const source = (now = T0) =>
+      snapshot(now).find((s) => s.harness === "codex" && s.kind === "turn")!;
+    assert.deepEqual(snapshot(), []);
+    const failure = { ...base, harnessFamily: "codex", error: "hidden" };
+    store.recordTurn({ ...failure, startedAt: T0 - 2 * window - 1 });
+    store.recordTurn({ ...failure, startedAt: T0 - window });
+    assert.equal(source().state, "error");
+    assert.equal(source().incidents, 0);
+    store.recordTurn({ ...base, harnessFamily: "claude", startedAt: T0 - 3 });
+    store.recordTurn({
+      ...base,
+      harnessFamily: "codex",
+      kind: "handoff",
+      startedAt: T0 - 2,
+    });
+    store.recordTurn({
+      ...base,
+      harnessFamily: "codex",
+      stopReason: "cancelled",
+      startedAt: T0 - 1,
+    });
+    store.recordTurn(failure);
+    store.recordTurn(failure);
+    store.recordTurn({ ...base, chatId: "84", harnessFamily: "codex" });
+    store.recordTurn({ ...base, bot: "other", harnessFamily: "codex" });
+    assert.equal(snapshot().length, 3);
+    assert.equal(source().state, "incident");
+    assert.equal(source().incidents, 1);
+    assert.equal(source(T0 + window + 1).state, "unknown");
+    assert.equal(source(T0 + window + 1).recoveries, 0);
+    store.recordTurn({
+      ...base,
+      harnessFamily: "codex",
+      startedAt: T0 + window + 2,
+    });
+    assert.equal(source().state, "incident"); // future success not yet visible
+    assert.equal(source(T0 + window + 2).state, "recovered");
+    assert.equal(source(T0 + window + 2).recoveries, 1);
+    store.recordTurn({ ...failure, startedAt: T0 + window + 3 });
+    assert.equal(source(T0 + window + 3).state, "error");
+  } finally {
+    store.close();
+  }
+});
+
+test("bounded scans filter before limiting, fold additional labels, and exclude private metadata", () => {
+  const store = new Store(":memory:");
+  try {
+    // Equal start timestamps make the primary key tie-break observable.
+    store.recordTurn({ ...base, error: "older error" });
+    store.run(
+      `WITH RECURSIVE sequence(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM sequence WHERE i<9999)
+      INSERT INTO turns(bot,chat_id,kind,started_at,duration_ms,prompt_chars,reply_chars,harness_family,model_label)
+      SELECT 'test','42','turn',?,i,0,0,'codex','synthetic-model-with-a-long-name-to-limit-the-chat-output-'||i FROM sequence`,
+      T0,
+    );
+    const invalid = turnMetrics(undefined, "hidden-command", "hidden\nlabel");
+    assert.equal(invalid.modelLabel, undefined);
+    assert.equal(invalid.harnessFamily, "custom");
+    store.recordTurn({
+      ...base,
+      sessionId: "hidden-session",
+      harnessFamily: "hidden-family",
+      modelLabel: "hidden\nlabel",
+      error: "hidden-error",
+    });
+    store.recordTurn({ ...base, chatId: "other" });
+    const report = telemetrySnapshot(store.db, "test", "42", 2160, T0);
+    assert.equal(report.partial, true);
+    assert.equal(report.combined.rows, 10_000);
+    assert.equal(report.combined.errors, 1);
+    assert.equal(report.combined.latencyMs.p90, 8999);
+    assert.equal(report.byHarnessModel.length, 33);
+    assert.equal(report.byHarnessModel[0].model, "(other)");
+    assert.equal(report.byHarnessModel[0].rows, 9968);
+    assert.doesNotMatch(
+      JSON.stringify(report),
+      /hidden|older error|duration_ms/,
+    );
+    const chat = telemetryReport(store.db, "test", "42", 2160, T0);
+    assert.ok(chat.length < 4096);
+    assert.match(chat, /Partial: newest 10000/);
+    assert.match(chat, /additional groups omitted/);
+    assert.throws(
+      () => telemetrySnapshot(store.db, "test", "42", 2161, T0),
+      RangeError,
+    );
+  } finally {
+    store.close();
+  }
 });

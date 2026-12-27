@@ -136,7 +136,7 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     },
     help: {
       default: [
-        "/telemetry [hours] - this chat's usage (1-168 hours, default 24)",
+        "/telemetry [hours|30d|90d] - this chat's usage and health (1-168 hours, default 24)",
       ],
     },
   },

@@ -34,7 +34,7 @@ import { listProfiles } from "../profiles.js";
 import { startReactions } from "../reactions/server.js";
 import { skillIndex, type SkillsConfig } from "../skills.js";
 import type { SessionRow, Store } from "../store.js";
-import { turnMetrics } from "../telemetry.js";
+import { turnMetrics, turnModel } from "../telemetry.js";
 import { startTeam, TeamTool, type TeamTaskRequest } from "../team.js";
 import { denyPermission } from "./approvals.js";
 import { reactionInstruction, stripReactionDirectives } from "./reaction.js";
@@ -535,6 +535,7 @@ export class SessionController {
     const handoffRevision = chat.handoffRevision;
     let summary: string | undefined;
     let result: PromptResult | undefined;
+    let model: string | undefined;
     let failure: string | undefined;
     try {
       const agent = await this.agentFor(chat);
@@ -559,6 +560,7 @@ export class SessionController {
       await this.applyPreferences(chat, agent, row, signal);
       signal.throwIfAborted();
       chat.handoff = row.session_id;
+      model = turnModel(agent, row.session_id);
       result = await agent.prompt(row.session_id, [
         { type: "text", text: HANDOFF_PROMPT },
       ]);
@@ -595,7 +597,7 @@ export class SessionController {
         durationMs: this.host.now() - started,
         promptChars: HANDOFF_PROMPT.length,
         replyChars: result?.text.length ?? 0,
-        ...turnMetrics(result),
+        ...turnMetrics(result, this.host.bot.agent.command, model),
         stopReason: result?.stopReason,
         error: failure,
       });

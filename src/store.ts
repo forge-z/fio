@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS turns (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS turns_window ON turns (bot, started_at);
+CREATE INDEX IF NOT EXISTS turns_chat_window ON turns (bot, chat_id, started_at);
 CREATE INDEX IF NOT EXISTS turns_latest ON turns (bot, chat_id, session_id, id)
   WHERE kind='turn';
 CREATE TABLE IF NOT EXISTS team_tasks (
@@ -205,6 +206,9 @@ export const TELEMETRY_COLUMNS = {
   cached_read_tokens: "INTEGER",
   cached_write_tokens: "INTEGER",
   thought_tokens: "INTEGER",
+  harness_family: "TEXT",
+  model_label: "TEXT",
+  session_cost_usd: "REAL",
 };
 
 export function turnColumns(db: DatabaseSync) {
@@ -261,6 +265,9 @@ export interface TurnRecord {
   promptChars: number;
   replyChars: number;
   usageSource?: string;
+  harnessFamily?: string;
+  modelLabel?: string;
+  sessionCostUsd?: number;
   cachedReadTokens?: number;
   cachedWriteTokens?: number;
   thoughtTokens?: number;
@@ -933,8 +940,9 @@ export class Store {
     this.run(
       `INSERT INTO turns (bot, chat_id, session_id, kind, started_at, duration_ms, prompt_chars, reply_chars,
         input_tokens, output_tokens, total_tokens, context_used, context_size, stop_reason, error,
-        usage_source, cached_read_tokens, cached_write_tokens, thought_tokens)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        usage_source, cached_read_tokens, cached_write_tokens, thought_tokens,
+        harness_family, model_label, session_cost_usd)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       turn.bot,
       turn.chatId,
       turn.sessionId ?? null,
@@ -954,10 +962,13 @@ export class Store {
       turn.cachedReadTokens ?? null,
       turn.cachedWriteTokens ?? null,
       turn.thoughtTokens ?? null,
+      turn.harnessFamily ?? null,
+      turn.modelLabel ?? null,
+      turn.sessionCostUsd ?? null,
     );
   }
 
-  // Turns have no harness column. If adapters reuse a native ID in this
+  // Turns have no account key. If adapters reuse a native ID in this
   // chat, omit ambiguous metrics rather than crediting the wrong account.
   lastTurn(bot: string, chatId: string, sessionId: string) {
     return this.get<{

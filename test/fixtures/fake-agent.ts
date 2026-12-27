@@ -42,8 +42,9 @@ const HANDOFF_MARKER = "fio handoff:";
 const logFile = process.env.FAKE_AGENT_LOG;
 const stateDir = process.env.FAKE_AGENT_STATE ?? "";
 const canLoad = process.env.FAKE_AGENT_LOAD !== "0";
-const codex: { contexts?: number[]; usage?: acp.Usage | null }[] | undefined =
-  process.env.FAKE_CODEX && JSON.parse(process.env.FAKE_CODEX);
+const codex:
+  | { contexts?: number[]; usage?: acp.Usage | null; cost?: acp.Cost }[]
+  | undefined = process.env.FAKE_CODEX && JSON.parse(process.env.FAKE_CODEX);
 
 function record(method: string, params: unknown) {
   if (logFile)
@@ -646,7 +647,12 @@ const app = acp
         for (const used of response.contexts ?? [])
           await client.notify(acp.methods.client.session.update, {
             sessionId,
-            update: { sessionUpdate: "usage_update", used, size: 200000 },
+            update: {
+              sessionUpdate: "usage_update",
+              used,
+              size: 200000,
+              cost: response.cost,
+            },
           });
         await say("synthetic response");
         return { stopReason: "end_turn", usage: response.usage };
