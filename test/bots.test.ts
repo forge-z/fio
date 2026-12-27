@@ -26,6 +26,8 @@ import {
   withDir,
 } from "./helpers.js";
 
+import { cliArgs } from "./setup-cli.js";
+
 const astra = {
   name: "Astra",
   timezone: "Europe/Lisbon",
@@ -64,7 +66,7 @@ function admin(dir: string, config: object = { bots: [astra] }) {
     ];
     const result = spawnSync(
       process.execPath,
-      ["--import", "tsx", "src/main.ts", command, "--config", file, ...args],
+      [...cliArgs, command, "--config", file, ...args],
       {
         stdio,
         timeout: 8000,

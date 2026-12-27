@@ -1,7 +1,27 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { openSync, closeSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  openSync,
+  closeSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+} from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// CI builds before tests; developers can still run source-only targeted tests.
+const built = process.env.FIO_TEST_COMPILED_CLI === "1";
+const mainUrl = new URL(
+  built ? "../dist/main.js" : "../src/main.ts",
+  import.meta.url,
+);
+const main = fileURLToPath(mainUrl);
+if (built && !existsSync(main)) {
+  throw new Error("Build Fio before running compiled CLI tests.");
+}
+const cliLoader = built ? [] : ["--import", import.meta.resolve("tsx")];
+export const cliArgs = [...cliLoader, main];
 
 // Use the CLI's actual readline loop with deterministic input, including EOF.
 export function setupCli(
@@ -21,15 +41,15 @@ export function setupCli(
         "--input-type=module",
         "-e",
         `
-    import {main} from "./src/main.ts";
+    import {main} from ${JSON.stringify(mainUrl.href)};
     Object.defineProperty(process.stdin, "isTTY", {value:true});
     await main(["setup","--config",process.argv[1]]);
   `,
         file,
       ]
-    : ["src/main.ts", "setup", "--config", file];
+    : [main, "setup", "--config", file];
   try {
-    const result = spawnSync(process.execPath, ["--import", "tsx", ...args], {
+    const result = spawnSync(process.execPath, [...cliLoader, ...args], {
       env: { ...env, FIO_DATA_DIR: dataDir },
       stdio,
       timeout: 8000,
