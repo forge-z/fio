@@ -23,6 +23,7 @@ import { cleanupFiles } from "./files/workspace.js";
 import { harnessKey } from "./harness-switch.js";
 import { drainMcpOauth } from "./mcp-oauth.js";
 import { AutomaticMemory } from "./memory/automatic.js";
+import { stripDecisionContext } from "./memory/decisions.js";
 import { MemoryFiles } from "./memory/files.js";
 import { resolveMemoryHarness } from "./memory/harness.js";
 import {
@@ -978,6 +979,12 @@ export class Relay {
     // Commands can arrive while a different sender's turn is in flight.
     const replyToSender = (text: string, replyTo?: string) =>
       this.say(chat, text, replyTo, [message.senderId]);
+    const sanitized = stripDecisionContext(message);
+    if (!sanitized) {
+      admit();
+      return;
+    }
+    message = sanitized;
     // Forwarded text is someone else's: never a command or an approval answer.
     const text = message.forwarded ? "" : message.text.trim();
     const parsed = parseSlashCommand(text);

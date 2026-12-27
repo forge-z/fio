@@ -2,6 +2,7 @@ import type { ChannelId, InboundMessage } from "../channels/channel.js";
 import { type Store, transaction } from "../store.js";
 import { DAILY_CALLS, SemanticQueue, type Evidence } from "./queue.js";
 import { eligibleEvidence, extractMemory, safeMemoryText } from "./extract.js";
+import { DECISION_HEADER, Decisions } from "./decisions.js";
 import { Curator, type Owner } from "./curator.js";
 import { Transcript, type MemoryScope } from "./transcript.js";
 import { correctedStep, failure, validation, type Turn } from "./episode.js";
@@ -28,7 +29,7 @@ function meetsReviewMinimum(text: string) {
 }
 
 const USAGE =
-  "Use /memory [status|profile|digest|off|on], /forget <words|all> or /recall [user|assistant] <words>, #id or clear.";
+  "Use /memory [status|profile|digest|off|on], /memory decision, /forget <words|all> or /recall [user|assistant] <words>, #id or clear.";
 const RECALL_USAGE =
   "Use /recall [user|assistant] <words> or /recall #id, optionally followed by --since <UTC date/time> and/or --until <UTC date/time> (YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss[.sss]Z).";
 
@@ -82,6 +83,7 @@ function direct(message: InboundMessage) {
 export class AutomaticMemory {
   private readonly transcript: Transcript;
   private readonly curator: Curator;
+  private readonly decisions: Decisions;
   private semantic?: SemanticQueue;
   private rank?: Rank;
   private readonly ranking = new Map<number, AbortController>();
@@ -125,6 +127,7 @@ export class AutomaticMemory {
   ) {
     this.transcript = new Transcript(store.db);
     this.curator = new Curator(store, bot, zone);
+    this.decisions = new Decisions(store);
     store.db.exec(
       "CREATE TABLE IF NOT EXISTS procedure_lookups(bot TEXT NOT NULL,at INTEGER NOT NULL)",
     );
@@ -728,8 +731,36 @@ export class AutomaticMemory {
     const command = match[1].toLowerCase();
     const arg = match[2]?.trim() ?? "";
     const option = arg.toLowerCase();
-    if (arg.length > 160) return USAGE;
+    const decision = command === "memory" && /^decision(?:\s|$)/i.test(arg);
+    if (decision || (command === "memory" && option === "on")) {
+      // Only a standalone owner text can supply a decision or resume capture.
+      if (
+        input.threadId !== undefined ||
+        input.hasBlockquote ||
+        input.replyContext ||
+        input.telegramReply ||
+        input.reaction ||
+        input.mediaGroupId ||
+        input.attachments?.length ||
+        input.image ||
+        input.audio
+      )
+        return "Use a standalone text in the private chat.";
+    }
+    if (!decision && arg.length > 160) return USAGE;
     try {
+      if (decision)
+        return transaction(this.store.db, () => {
+          const owner = this.curator.owner(scope);
+          if (!owner.enabled)
+            return "Memory paused. Use /forget <words|all> to erase private records or /memory on to resume capture and decision controls.";
+          const result = this.decisions.command(
+            owner.id,
+            arg.slice("decision".length).trim(),
+            this.now(),
+          );
+          return DECISION_HEADER + "\n" + result;
+        });
       const owner = this.curator.owner(scope);
       if (command === "memory" && ["off", "on"].includes(option)) {
         transaction(this.store.db, () => {
@@ -769,6 +800,8 @@ export class AutomaticMemory {
             command === "forget" && option !== "all" ? arg : undefined;
           const facts =
             command === "forget" ? this.curator.forget(owner.id, query) : 0;
+          const decisions =
+            command === "forget" ? this.decisions.forget(owner.id, query) : 0;
           const entries = this.transcript.forget(scope, query);
           this.semantic?.invalidate(
             owner.id,
@@ -780,6 +813,9 @@ export class AutomaticMemory {
           const handoffs = command === "forget" ? forgetHandoffs?.(query) : 0;
           return (
             `Removed ${facts} automatic facts and ${entries} transcript entries.` +
+            (decisions
+              ? ` Removed ${decisions} manual decision${decisions === 1 ? "" : "s"} including history.`
+              : "") +
             (handoffs ? ` Removed ${handoffs} handoff summaries.` : "")
           );
         });

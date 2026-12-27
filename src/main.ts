@@ -598,6 +598,8 @@ export async function main(argv: string[]) {
     return;
   }
   if (command === "telemetry") return telemetry(rest);
+  if (command === "dream")
+    return (await import("./memory/dream.js")).dream(rest);
   if (command === "doctor") return doctor(rest);
   if (command === "login") {
     const [name, option, path] = rest;
