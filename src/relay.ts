@@ -85,6 +85,7 @@ import {
   turnMetrics,
   turnModel,
 } from "./telemetry.js";
+import { startWorkflowNotices } from "./workflows/notices.js";
 
 export { HANDOFF_PROMPT, HELP_TEXT, flushOutbox, type RelayOptions };
 
@@ -465,6 +466,17 @@ export class Relay {
     if (this.isTelegram || this.isWhatsApp) this.schedules.startPolling();
     else void this.flush();
     this.automatic.start();
+    if (this.isTelegram && this.store.file !== ":memory:")
+      startWorkflowNotices({
+        dataDir: dirname(this.store.file),
+        bots: this.options.allBots ?? [this.bot],
+        bot: this.bot,
+        channel: this.channel,
+        stop: this.shutdown.signal,
+        busy: () => this.isSwitchBusy() || !!this.temporary,
+        now: this.now,
+        log: this.log,
+      });
     if (this.store.file !== ":memory:")
       this.oauthRefresh = startMcpOauthRefresh(
         this.bot.mcpServers,
