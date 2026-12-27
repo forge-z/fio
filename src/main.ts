@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { loadSoul } from "./soul.js";
 import { SchedulerBusy } from "./schedule/schedules.js";
+import { backup } from "./backups/cli.js";
 import { hash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -616,6 +617,7 @@ export async function main(argv: string[]) {
       name,
     );
   }
+  if (command === "backup") return backup(rest);
   let configArgs = rest;
   if (command === "run") {
     const { values, tokens } = parseArgs({
