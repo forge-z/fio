@@ -11,6 +11,7 @@
  * - FAKE_AGENT_LOAD=0: do not advertise `loadSession`.
  * - FAKE_CODEX: scripted per-prompt Codex ACP responses for telemetry tests.
  * - FAKE_AUTH_REQUIRED=1: `session/new` fails with ACP auth_required (-32000).
+ * - FAKE_QUOTA_ON: fail the named setup RPC or `handoff` with ACP -32003.
  * - FAKE_AGENT_INFO=name@version: overrides the advertised agentInfo.
  * - FAKE_REJECT_MCP=1: `session/new` fails whenever MCP servers are passed.
  * - FAKE_SCRIPT: JSON steps for every prompt: a string is one message chunk,
@@ -52,6 +53,13 @@ function record(method: string, params: unknown) {
       logFile,
       `${JSON.stringify({ pid: process.pid, method, params })}\n`,
     );
+}
+
+function quotaOn(phase: string) {
+  if (process.env.FAKE_QUOTA_ON === phase)
+    throw new acp.RequestError(-32003, "synthetic-diagnostic", {
+      detail: "synthetic-payload",
+    });
 }
 
 interface SessionState {
@@ -194,6 +202,7 @@ const app = acp
   .agent({ name: "fake-agent" })
   .onRequest(acp.methods.agent.initialize, ({ params }) => {
     record("initialize", params);
+    quotaOn("initialize");
     return {
       protocolVersion: acp.PROTOCOL_VERSION,
       agentCapabilities: {
@@ -216,6 +225,7 @@ const app = acp
   })
   .onRequest(acp.methods.agent.session.new, async ({ params, client }) => {
     record("session/new", params);
+    quotaOn("session/new");
     if (process.env.FAKE_AUTH_REQUIRED === "1")
       throw new acp.RequestError(-32000, "Authentication synthetic-secret");
     if (process.env.FAKE_REJECT_MCP === "1" && params.mcpServers.length)
@@ -255,6 +265,7 @@ const app = acp
   })
   .onRequest(acp.methods.agent.session.load, async ({ params, client }) => {
     record("session/load", params);
+    quotaOn("session/load");
     filesServer = params.mcpServers.find(
       (s): s is acp.McpServerStdio => s.name === "fio-files" && "command" in s,
     );
@@ -299,6 +310,7 @@ const app = acp
   })
   .onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
     record("session/set_config_option", params);
+    quotaOn("session/set_config_option");
     if (
       optionMode === "reject" ||
       (optionMode === "reject-effort" && params.configId === "reasoning") ||
@@ -332,6 +344,7 @@ const app = acp
       throw new acp.RequestError(-32602, "synthetic-secret");
     }
     const text = textOf(params.prompt);
+    if (text.startsWith(HANDOFF_MARKER)) quotaOn("handoff");
     const sessionId = session.id;
     const say = (chunk: string) =>
       client.notify(acp.methods.client.session.update, {

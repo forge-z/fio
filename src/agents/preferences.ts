@@ -1,5 +1,10 @@
 import type { AcpAgent } from "./acp.js";
-import { selector, SessionSetupError, type Choices } from "./options.js";
+import {
+  selector,
+  SessionQuotaError,
+  SessionSetupError,
+  type Choices,
+} from "./options.js";
 
 /** Only an explicit, confirmed model change may discard an incompatible
  * saved effort. Adapter changes on resume must be visible and repairable. */
@@ -50,7 +55,11 @@ export async function configureChat(
       configs = await agent.choose(sessionId, { model, effort });
     return { configs, next, warning };
   } catch (error) {
-    if (!(error instanceof SessionSetupError)) throw error;
+    if (
+      error instanceof SessionQuotaError ||
+      !(error instanceof SessionSetupError)
+    )
+      throw error;
     throw new SessionSetupError(
       `${error.message} Model ${model ?? "(agent default)"}, effort ${effort ?? "(agent default)"}. Check /model or /thinking, or use /model reset to clear both chat choices.`,
     );

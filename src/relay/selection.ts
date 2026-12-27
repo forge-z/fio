@@ -4,6 +4,7 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import type { AcpAgent } from "../agents/acp.js";
 import {
   selector,
+  SessionQuotaError,
   SessionSetupError,
   type Choices,
 } from "../agents/options.js";
@@ -270,10 +271,12 @@ export class SelectionController {
             ).warning;
         } catch (error) {
           if (!(error instanceof SessionSetupError)) throw error;
-          if (value !== undefined)
+          if (value !== undefined) {
+            if (error instanceof SessionQuotaError) throw error;
             throw new SessionSetupError(
               error.message + " Check /model or use /model reset.",
             );
+          }
           notice = error.message;
         }
       }

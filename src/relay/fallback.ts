@@ -35,12 +35,7 @@ export class HarnessRecovery {
     else this.notices = new WeakMap();
   }
 
-  noteQuota(
-    chat: ChatState,
-    batch: InboundMessage[],
-    rowId: number,
-    sawTool: boolean,
-  ) {
+  private eligible(chat: ChatState, batch: InboundMessage[]) {
     const m = batch[0];
     if (
       !this.owner(chat) ||
@@ -61,7 +56,24 @@ export class HarnessRecovery {
       !m.text.trim() ||
       m.text.trimStart().startsWith("/")
     )
-      return;
+      return false;
+    return true;
+  }
+
+  // Setup may include a handoff prompt, but no prompt for this input, and
+  // there need not be a session row to attach a last-turn notice to.
+  setupNotice(chat: ChatState, batch: InboundMessage[]) {
+    if (this.eligible(chat, batch))
+      return "The harness reported a quota limit during setup. Fio stopped before sending the regular prompt. Check prior actions. /harness recovery shows manual options.";
+  }
+
+  noteQuota(
+    chat: ChatState,
+    batch: InboundMessage[],
+    rowId: number,
+    sawTool: boolean,
+  ) {
+    if (!this.eligible(chat, batch)) return;
     this.notices.set(chat, { rowId, at: this.host.now(), sawTool });
     return this.status(chat, rowId);
   }
@@ -123,7 +135,7 @@ export class HarnessRecovery {
     const lines = [
       "Manual recovery · review only",
       this.summary(chat, row?.id) ??
-        "No recent ACP quota signal for this session. Remaining quota is unknown.",
+        "No recent ACP quota signal for this session's regular prompts. Remaining quota is unknown.",
       "Check the chat, files and external actions first. Do not resend the failed request.",
     ];
     if (this.host.isSwitchBusy())

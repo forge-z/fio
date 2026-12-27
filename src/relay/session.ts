@@ -5,6 +5,7 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { isAgyAcp, readAntigravityMode } from "../agy.js";
 import { isDevinAcp, readDevinMode } from "../devin.js";
 import { AcpAgent, AgentExited, type PromptResult } from "../agents/acp.js";
+import { isQuotaExceededError } from "../agents/errors.js";
 import { runtimeServers } from "../agents/mcp.js";
 import {
   checkMcpServers,
@@ -13,6 +14,7 @@ import {
 } from "../agents/mcp-health.js";
 import {
   selector,
+  SessionQuotaError,
   SessionSetupError,
   type Choices,
 } from "../agents/options.js";
@@ -523,7 +525,8 @@ export class SessionController {
   /**
    * Ends a session. The old session is asked for a handoff summary first; it
    * is saved under `handoff/` and given to the next session's first
-   * prompt. A session that cannot answer is ended without one.
+   * prompt. Ordinary failures can end a session without a summary. A quota
+   * refusal must not dispatch the pending input in a fresh session.
    */
   private async rotate(
     chat: ChatState,
@@ -537,6 +540,7 @@ export class SessionController {
     let result: PromptResult | undefined;
     let model: string | undefined;
     let failure: string | undefined;
+    let blocked: SessionQuotaError | undefined;
     try {
       const agent = await this.agentFor(chat);
       signal.throwIfAborted();
@@ -567,8 +571,15 @@ export class SessionController {
       summary = result.text.trim().slice(0, HANDOFF_CAP).trim() || undefined;
       if (!summary) failure = "the agent returned no text";
     } catch (error) {
+      // A queued /new may already be running as part of regular turn setup.
+      // Consume it on refusal rather than scheduling the same handoff twice.
+      const quota = isQuotaExceededError(error);
+      if (error instanceof SessionQuotaError || quota) chat.forceRotate = false;
       if (error instanceof SessionSetupError) throw error;
-      failure = error instanceof Error ? error.message : String(error);
+      if (quota) {
+        blocked = new SessionQuotaError("handoff");
+        failure = blocked.message;
+      } else failure = error instanceof Error ? error.message : String(error);
     } finally {
       chat.handoff = undefined;
     }
@@ -581,7 +592,7 @@ export class SessionController {
     }
     // Even agents advertising session/load can lose the session on close.
     const path = summary ? this.saveHandoff(chat, row, summary) : undefined;
-    if (chat.agent && chat.loaded === row.session_id) {
+    if (!blocked && chat.agent && chat.loaded === row.session_id) {
       // closeSession revokes the live binding even if /stop keeps the row.
       chat.loaded = undefined;
       await chat.agent.closeSession(row.session_id, { retireOnFailure: true });
@@ -601,6 +612,7 @@ export class SessionController {
         stopReason: result?.stopReason,
         error: failure,
       });
+    if (blocked) throw blocked;
     if (path) {
       this.host.log.info(
         `session ${row.session_id} rotated (${reason}); handoff saved to ${path}.`,

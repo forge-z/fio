@@ -31,6 +31,8 @@ export function isQuotaExceededError(error: unknown): boolean {
 }
 
 export function isEmptyResponseError(error: unknown): boolean {
+  // A reaction can complete an empty reply, never a structured quota failure.
+  if (isQuotaExceededError(error)) return false;
   if (error instanceof AgentPromptError) return error.emptyResponse;
   if (!(error instanceof RequestError)) return false;
   if (error.data && typeof error.data === "object") {

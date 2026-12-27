@@ -44,4 +44,14 @@ The review itself never launches an adapter, checks a login, queries quota, send
 
 **What the warning means.** For a single, ordinary owner text, Fio recognizes the unstable ACP v1 `Quota exceeded` error (`-32003`) from `session/prompt`. The failure reply and `/status` can flag that report and observed tool activity. The in-memory indicator appears for up to 15 minutes, scoped to the chat and session. A new regular turn, harness switch or restart clears it. Normal message and delivery retention still applies.
 
-Adapters may omit that code. Error text, HTTP 429, overload, authentication failures, context usage and token limits are not evidence of exhausted account quota. There is no balance or reset-time estimate. ACP does not establish which actions committed or provide a safe answer-only continuation across harnesses. Fio never automatically routes, resumes or replays a failed turn for recovery.
+A quota error still fails the turn if the agent sent a reaction and described the failure as an empty response. If the code arrives **during setup** (startup, opening or loading a session, applying settings or writing a handoff), Fio stops before sending the regular prompt. For an ordinary owner text, the failure reply includes a setup warning. It does not set the last-prompt indicator in `/status`.
+
+A quota refusal on load or handoff keeps the current session instead of starting a replacement. This also applies to `/new`. A quota refusal when validating a model or effort does not clear saved defaults.
+
+Adapters may omit that code. Error text, HTTP 429, overload, authentication failures, context usage and token limits are not evidence of exhausted account quota. There is no balance or reset-time estimate.
+
+### Why no automatic fallback?
+
+Fio sends a whole turn through ACP `session/prompt`, not one provider generation. The [Pi adapter](../packages/fio-pi-acp/bin.js) delegates that turn to `@openma/pi-acp`. Its [session hook](../packages/fio-pi-acp/lib/host.js) uses `createAgentSessionServices` to install a `tool_call` approval gate for MCP. Neither that gate nor the ACP permission stream intercepts provider generation or tracks which actions committed. Silence on the ACP stream does not prove that no output or tool work has begun. A second `session/prompt` would submit the input again.
+
+A safe switch would need a native generation hook bound to one verified owner input, distinct from handoffs, compaction, scheduled and team work. It would have to verify a quota refusal before any output, rule out ambiguous tool state and preserve the same context, workspace, tool approvals and model constraints. It would also need explicit consent to share that context and incur charges on the selected reserve. Fio has no such routing interface and never automatically switches or replays a failed turn for recovery.
