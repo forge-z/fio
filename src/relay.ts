@@ -17,6 +17,7 @@ import { isCronReply } from "./channels/telegram-crons.js";
 import { commandMenu, type CommandCategory } from "./channels/telegram-menu.js";
 import { parseWhatsAppHarnessControl } from "./channels/whatsapp-selection.js";
 import type { AgentConfig, BotConfig } from "./config.js";
+import { ReadAloud } from "./files/voice.js";
 import { deliverFile } from "./files/delivery.js";
 import { fileTurnAllowed, topicKey } from "./files/tool.js";
 import { cleanupFiles } from "./files/workspace.js";
@@ -92,6 +93,7 @@ export class Relay {
   private readonly now: () => number;
   private readonly memory: MemoryFiles;
   private readonly automatic: AutomaticMemory;
+  private readonly speech = new ReadAloud();
   private readonly chats = new Map<string, ChatState>();
   private readonly deliveries = new Map<number, InteractiveDelivery>();
   private readonly closingAgents = new Set<Promise<void>>();
@@ -981,6 +983,43 @@ export class Relay {
     // Forwarded text is someone else's: never a command or an approval answer.
     const text = message.forwarded ? "" : message.text.trim();
     const parsed = parseSlashCommand(text);
+    if (this.isTelegram && /^\/listen(?:@|\s|$)/i.test(message.text.trim())) {
+      if (
+        !admit() ||
+        !authorized() ||
+        !this.skillOwner(chat) ||
+        message.forwarded ||
+        this.temporary
+      )
+        return;
+      const command = process.env.FIO_SPEECH_COMMAND;
+      if (!command) {
+        replyToSender("Local speech is disabled.");
+        return;
+      }
+      const live = () =>
+        authorized() &&
+        this.skillOwner(chat) &&
+        !this.temporary &&
+        !chat.approval &&
+        this.channel.telegramBotId === telegramBotId;
+      const work = this.speech
+        .run(message, this.channel, command, this.shutdown.signal, live)
+        .then((status) => {
+          if (status === "sent" || !live()) return;
+          replyToSender(
+            {
+              refused: "Reply to a short bot message with /listen.",
+              busy: "Speech is busy.",
+              unavailable: "Local speech unavailable.",
+              uncertain:
+                "Voice delivery uncertain. Check this chat before trying again.",
+            }[status],
+          );
+        });
+      this.trackChat(chat, work);
+      return;
+    }
     if (this.isWhatsApp && this.allowedWhatsAppOwner(message.chatId)) {
       const waHarnessControl =
         !message.unsupported &&
