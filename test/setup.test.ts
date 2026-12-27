@@ -1,4 +1,4 @@
-import { setupCli } from "./setup-cli.js";
+import { setupCli, cliArgs } from "./setup-cli.js";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -9,11 +9,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadConfig } from "../src/config.js";
-import { TSX } from "./helpers.js";
 
 function withSetup(
   fn: (
@@ -44,14 +43,7 @@ test("piped setup resolves relative FIO_DATA_DIR beside a nested config", () =>
     const env = { ...process.env, FIO_DATA_DIR: "state" };
     const result = spawnSync(
       process.execPath,
-      [
-        "--import",
-        TSX,
-        resolve("src/main.ts"),
-        "setup",
-        "--config",
-        configFile,
-      ],
+      [...cliArgs, "setup", "--config", configFile],
       { cwd, env, input: "custom\n/bin/true\n[]\nconsole\n", encoding: "utf8" },
     );
     assert.ifError(result.error);
