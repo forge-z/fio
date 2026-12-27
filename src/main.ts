@@ -628,6 +628,8 @@ export async function main(argv: string[]) {
   }
   if (command === "skill-drafts")
     return (await import("./skills/draft-cli.js")).skillDrafts(rest);
+  if (command === "research")
+    return (await import("./web/research.js")).research(rest);
   if (command === "telemetry") return telemetry(rest);
   if (command === "dream")
     return (await import("./memory/dream.js")).dream(rest);
