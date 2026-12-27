@@ -149,7 +149,7 @@ export interface Channel {
     rows: InlineKeyboard,
     messageId?: string,
     threadId?: number,
-    context?: { markdown?: boolean },
+    context?: { markdown?: boolean; silent?: boolean },
   ): Promise<string>;
   sendMedia(
     chatId: string,

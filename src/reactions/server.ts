@@ -10,6 +10,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { isEmoji } from "../channels/reactions.js";
 
+import { askTool, type questionCard } from "./ask.js";
 const name = "fio-reactions";
 const definition = {
   name: "react",
@@ -27,7 +28,7 @@ const definition = {
 
 export async function startReactions(
   script: string[],
-  options?: { requireNonEmptyReply?: boolean },
+  options?: { requireNonEmptyReply?: boolean; ask?: boolean },
 ) {
   const tool = options?.requireNonEmptyReply
     ? {
@@ -38,6 +39,7 @@ export async function startReactions(
     : definition;
   const key = randomBytes(32);
   let send: ((emoji: string) => Promise<boolean>) | undefined;
+  let card: ReturnType<typeof questionCard> | undefined;
   const sockets = new Set<Socket>();
   const listener = createServer((socket) => {
     sockets.add(socket);
@@ -57,7 +59,7 @@ export async function startReactions(
         { capabilities: { tools: {} } },
       );
       server.setRequestHandler(ListToolsRequestSchema, async () => ({
-        tools: [tool],
+        tools: options?.ask ? [tool, askTool] : [tool],
       }));
       server.setRequestHandler(
         CallToolRequestSchema,
@@ -67,6 +69,12 @@ export async function startReactions(
             content: [{ type: "text" as const, text }],
           });
           const args = params.arguments;
+          if (options?.ask && params.name === askTool.name) {
+            const answer = await card?.ask(args ?? {}, signal);
+            return answer
+              ? { content: [{ type: "text" as const, text: answer }] }
+              : error("No eligible turn or invalid clarification.");
+          }
           const emoji = args?.emoji;
           if (
             params.name !== definition.name ||
@@ -110,13 +118,25 @@ export async function startReactions(
   };
   return {
     spec,
+    question(next: ReturnType<typeof questionCard>) {
+      if (!options?.ask || card) return;
+      card = next;
+      return next.turn;
+    },
+    pick(message: Parameters<ReturnType<typeof questionCard>["pick"]>[0]) {
+      card?.pick(message);
+    },
     begin(handler: typeof send) {
       send = handler;
     },
     end() {
+      card?.cancel();
+      card = undefined;
       send = undefined;
     },
     close() {
+      card?.cancel();
+      card = undefined;
       send = undefined;
       if (listener.listening) listener.close();
       for (const socket of sockets) socket.destroy();

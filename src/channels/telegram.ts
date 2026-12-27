@@ -166,7 +166,7 @@ export function parseUpdate(
   if (query) {
     if (typeof query.id !== "string" || typeof query.data !== "string")
       return { kind: "ignored" };
-    if (/^(?:cron|harness|menu):/.test(query.data)) {
+    if (/^(?:cron|harness|menu|ask):/.test(query.data)) {
       const author = botId(message.from);
       if (
         !author ||
@@ -1056,7 +1056,7 @@ export class TelegramChannel implements Channel {
     rows: InlineKeyboard,
     messageId?: string,
     threadId?: number,
-    context?: { markdown?: boolean },
+    context?: { markdown?: boolean; silent?: boolean },
   ) {
     this.ready();
     const formatted = context?.markdown ? formatMarkdown(text) : undefined;
@@ -1070,6 +1070,11 @@ export class TelegramChannel implements Channel {
             : { message_thread_id: threadId }),
           text: formatted?.text || text,
           ...(formatted?.entities.length && { entities: formatted.entities }),
+          ...(context?.silent &&
+            !messageId && {
+              disable_notification: true,
+              link_preview_options: { is_disabled: true },
+            }),
           reply_markup: { inline_keyboard: rows },
         },
       )) as { message_id: number };

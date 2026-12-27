@@ -266,7 +266,16 @@ export class SessionController {
         try {
           const reactions = await startReactions(
             this.serverScript("reactions"),
-            { requireNonEmptyReply: isDevinAcp(this.host.bot.agent) },
+            {
+              requireNonEmptyReply: isDevinAcp(this.host.bot.agent),
+              ask:
+                process.env.FIO_ASK === "1" &&
+                chat.channel === "telegram" &&
+                chat.threadId === undefined &&
+                this.host.bot.channel?.type === "telegram" &&
+                this.host.bot.channel.allowedUserIds.length === 1 &&
+                String(this.host.bot.channel.allowedUserIds[0]) === chat.chatId,
+            },
           );
           if (this.host.isStopped() || signal?.aborted || !agent.alive)
             reactions.close();
