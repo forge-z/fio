@@ -45,14 +45,18 @@ import {
 } from "./restart.js";
 import { Relay } from "./relay.js";
 import { Store } from "./store.js";
-import { telemetryHours, telemetryReport } from "./telemetry.js";
+import {
+  telemetryHours,
+  telemetryReport,
+  telemetrySnapshot,
+} from "./telemetry.js";
 
 const USAGE = `Usage:
   fio setup [--config fio.yaml]              Configure harnesses, bots, and search & extract.
   fio login <profile> [--config fio.yaml]    Sign in by tag or add an installed harness account.
   fio run [--config fio.yaml]                Run enabled bots.
   fio chat --bot <name> [--config fio.yaml]  Talk to one bot in this terminal.
-  fio telemetry --bot <name> [--hours N]     Show bot usage (1-168h, default 24).
+  fio telemetry --bot <name> [--hours N]     Usage and health (also --days 30|90, --json).
   fio doctor [--config fio.yaml] [--json]    Diagnose local state and connectivity.
   fio check-whatsapp --bot <name>            Check a WhatsApp Agent API key.
 
@@ -534,11 +538,28 @@ function telemetry(args: string[]) {
   const { values, tokens } = parseArgs({
     args,
     tokens: true,
-    options: { bot: string, hours: string, config: string },
+    options: {
+      bot: string,
+      hours: string,
+      days: string,
+      help: { type: "boolean" },
+      json: { type: "boolean" },
+      config: string,
+    },
   });
   if (tokens.length !== Object.keys(values).length) throw new Error(USAGE);
-  const hours = telemetryHours(values.hours);
-  if (!hours) throw new Error("--hours must be a whole number from 1 to 168");
+  if (values.help) {
+    console.log(`Usage: fio telemetry --bot <name> [--hours N | --days 30|90] [--json] [--config file]
+Read local bot usage and health across all chats. Default 24 hours (1-168).`);
+    return;
+  }
+  if (values.days !== undefined && values.hours !== undefined)
+    throw new Error("Choose either --hours or --days");
+  const hours = telemetryHours(
+    values.days === undefined ? values.hours : `${values.days}d`,
+  );
+  if (!hours || (values.hours !== undefined && hours > 168))
+    throw new Error("Use --hours 1 to 168 or --days 30 or 90");
   if (!values.bot) throw new Error("--bot is required");
   const file = configPath(
     values.config === undefined ? [] : ["--config", values.config],
@@ -553,7 +574,12 @@ function telemetry(args: string[]) {
     readOnly: true,
   });
   try {
-    console.log(telemetryReport(db, bot.name, null, hours, Date.now()));
+    const params = [db, bot.name, null, hours, Date.now()] as const;
+    console.log(
+      values.json
+        ? JSON.stringify(telemetrySnapshot(...params))
+        : telemetryReport(...params),
+    );
   } finally {
     db.close();
   }

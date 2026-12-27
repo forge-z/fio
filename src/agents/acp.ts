@@ -53,12 +53,15 @@ export interface PromptResult {
   agentInfo?: acp.Implementation;
   /** Latest context snapshot received during this prompt only. */
   context?: { used: number; size: number };
+  /** Cumulative session snapshot, never a prompt cost. */
+  sessionCostUsd?: number;
 }
 
 interface Collector {
   text: string;
   toolGap?: boolean;
   context?: PromptResult["context"];
+  sessionCostUsd?: number;
   onUpdate?: (update: acp.SessionUpdate) => void;
 }
 
@@ -497,6 +500,9 @@ export class AcpAgent {
         ...(response.usage ? { usage: response.usage } : {}),
         agentInfo: this.info,
         context: collector.context,
+        ...(collector.sessionCostUsd !== undefined && {
+          sessionCostUsd: collector.sessionCostUsd,
+        }),
       };
     } catch (error) {
       if (this.hasMcpSecrets && !(error instanceof AgentExited))
@@ -581,8 +587,12 @@ export class AcpAgent {
     }
     const collector = this.collectors.get(params.sessionId);
     if (!collector) return;
-    if (update.sessionUpdate === "usage_update")
+    if (update.sessionUpdate === "usage_update") {
       collector.context = { used: update.used, size: update.size };
+      if (update.cost)
+        collector.sessionCostUsd =
+          update.cost.currency === "USD" ? update.cost.amount : undefined;
+    }
     if (
       update.sessionUpdate === "agent_message_chunk" &&
       update.content.type === "text"

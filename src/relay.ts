@@ -75,7 +75,12 @@ import {
   type TeamOrigin,
   type TeamTaskRequest,
 } from "./team.js";
-import { telemetryHours, telemetryReport, turnMetrics } from "./telemetry.js";
+import {
+  telemetryHours,
+  telemetryReport,
+  turnMetrics,
+  turnModel,
+} from "./telemetry.js";
 
 export { HANDOFF_PROMPT, HELP_TEXT, flushOutbox, type RelayOptions };
 
@@ -1298,7 +1303,7 @@ export class Relay {
         const hours = telemetryHours(hasArgs ? args : undefined);
         replyToSender(
           hours === undefined
-            ? "Usage: /telemetry [hours] (whole hours from 1 to 168)"
+            ? "Usage: /telemetry [hours|30d|90d] (whole hours from 1 to 168)"
             : telemetryReport(
                 this.store.db,
                 this.bot.name,
@@ -1976,6 +1981,7 @@ export class Relay {
     };
     let sessionId: string | undefined;
     let result: PromptResult | undefined;
+    let model: string | undefined;
     let failure: unknown;
     try {
       const { agent, row, handoff } = await this.sessions.withSessionSetup(
@@ -2122,6 +2128,7 @@ export class Relay {
         });
       cronContext?.markSeen();
       try {
+        model = turnModel(agent, sessionId);
         result = await agent.prompt(sessionId, prompt, (update) => {
           if (
             this.stopped ||
@@ -2253,7 +2260,7 @@ export class Relay {
       durationMs,
       promptChars,
       replyChars: result?.text.length ?? 0,
-      ...turnMetrics(result),
+      ...turnMetrics(result, this.bot.agent.command, model),
       stopReason: result?.stopReason ?? (stopped ? "cancelled" : undefined),
       error: failure
         ? failure instanceof Error
