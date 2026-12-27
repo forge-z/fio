@@ -36,6 +36,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type { McpServerStdio } from "@agentclientprotocol/sdk/unstable";
 import { readAgentLog, promptText } from "./helpers.js";
 import { createSchedule } from "../src/schedule/schedules.js";
+import { SCHEDULE_POLL_MS } from "../src/relay/types.js";
 async function waitFor(ok: () => boolean, ms = 6000) {
   const end = Date.now() + ms;
   while (!ok() && Date.now() < end) await delay(30);
@@ -129,8 +130,10 @@ test("WA private memory, usage, new and stop stay local", () =>
       await h.close();
     }
   }));
-test("WA real scheduler interval, restart, manual management, no Telegram inheritance", () =>
+test("WA real scheduler interval, restart, manual management, no Telegram inheritance", (t) =>
   withDir("wac-", async (dir) => {
+    // Exercise the real interval callback without a 15-second wall-clock wait.
+    t.mock.timers.enable({ apis: ["setInterval"] });
     const f = fixture(dir);
     let h = await f.start();
     try {
@@ -160,7 +163,9 @@ test("WA real scheduler interval, restart, manual management, no Telegram inheri
       assert.doesNotMatch(await h.say("/crons list"), /tg-private/);
       f.advance();
       const n = f.texts.length;
-      await waitFor(() => f.texts.length >= n + 2, 23000);
+      t.mock.timers.tick(SCHEDULE_POLL_MS);
+      await h.relay.idle();
+      assert.equal(f.texts.length, n + 2);
       await Promise.all([h.relay.tick(), h.relay.tick()]);
       await h.relay.idle();
       assert.deepEqual(f.texts.slice(n), [
@@ -327,8 +332,17 @@ test("WA approval and scoped stdio MCP grant", () =>
       assert.match(await h.say("/approve " + token + " 3"), /selected reject/);
       assert.match(await h.say("/approve " + token + " 1"), /expired/i);
       assert.ok((await call("list")).isError);
-      f.advance();
+      // The MCP subprocess uses wall time, whereas the relay uses the fixture
+      // clock. Advance to the persisted deadline instead of assuming the
+      // subprocess finished within one second of the fixture clock.
+      const task = h.store.get<{ next_run: number }>(
+        "SELECT next_run FROM schedules WHERE text=?",
+        "task",
+      );
+      assert.ok(task);
+      f.advanceTo(task.next_run);
       await h.relay.tick();
+      await h.relay.idle();
       assert.equal(f.texts.at(-1), "reply 1 to: task");
     } finally {
       await client.close();
