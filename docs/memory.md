@@ -12,13 +12,38 @@ In an authorized direct conversation, automatic memory is scoped by bot, channel
 | Find the source          | `/recall violet`, `/recall user violet`, `/recall #12` | Search retained messages or inspect a result by its actual ID.                                                                                                                            |
 | Pause or resume          | `/memory off`, `/memory on`                            | Pausing keeps existing records. It does not make a conversation invisible to the harness.                                                                                                 |
 | Clear searchable history | `/recall clear`                                        | Removes transcript entries but keeps derived facts.                                                                                                                                       |
-| Remove private records   | `/forget violet`, `/forget all`                        | Delete matching or all automatic facts (including inactive revisions) and transcript entries for this identity, plus recorded handoff summaries for this bot and chat, even while paused. |
+| Remove private records   | `/forget violet`, `/forget all`                        | Delete matching or all automatic facts, manual decisions (including history) and transcripts for this identity, plus recorded handoff summaries for this bot and chat, even while paused. |
 
 `/memory` and `/memory status` show transcript capture, local fact extraction and optional model review separately. “No automatic facts” does not mean capture is off. Try sending a fresh, non-forwarded message like “Prefiro café sem açúcar.” in the bot's private chat. Fio can learn that preference without the agent writing a file or calling a tool. `/recall user café` checks the transcript independently.
 
 `/recall #12` shows the selected message with its nearest retained predecessor and successor in the same private transcript. Run the displayed Previous or Next command to move the selection. Add `--since 2026-12-10` (inclusive) or `--until 2026-12-12` (exclusive), or both, after the ID or search words. Dates start at midnight UTC; use a UTC timestamp such as `2026-12-12T09:30:00Z` for a time within a day. Navigation keeps those filters, and an unavailable or out-of-range ID shows no context.
 
 For handoffs, `/forget <words>` matches the summary text and removes both the database record and its Markdown file. `/forget all` removes all recorded handoffs in the requesting chat, including expired ones. `/recall clear` and `/memory off` do not erase handoffs. These controls do not erase provider records, native sessions, shared notes, delivery records or backups. Never use chat to transmit secrets.
+
+## Private decision records
+
+Use `/memory decision` in your authorized private chat for an explicit record of **what you chose and why**. This is separate from decisions Fio can infer as automatic facts from ordinary conversation. The commands run locally. They do not ask the model, change the capture setting or create rules, permissions or tasks. A lookup returns the record to **you**, not to the agent. Fio never adds these records to automatic recall, reviews, shared notes, cron prompts or MCP tools.
+
+Send each command as its own plain text, outside topics, without attachments, a reply, a forward or a blockquote. For example:
+
+```text
+/memory decision add cover Choose the blue cover | High contrast | Silver | Print trial
+/memory decision list contrast
+/memory decision get cover
+```
+
+`add` saves immediately. Use a key of 1–36 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Separate the four required fields with `|`: choice (160), rationale (200), rejected alternatives (120; write `None` if needed), evidence or source label (120). Limits are UTF-16 units. Use a single line without backticks, angle brackets or extra pipes. Evidence is your claim; Fio does not verify or fetch it. Privacy filters can refuse sensitive content but cannot detect every secret.
+
+Use `/memory decision` before each of these commands. Replace `KEY` with the key, `REV` with its current revision from `list` or `get`, and `OLD` with a previous revision from `history`:
+
+- `list [words]` searches current keys and fields, including archived records. `get KEY` shows the current active record. `get KEY REV` inspects a particular saved version, including an archived one.
+- `edit KEY REV choice | rationale | rejected | evidence` replaces all four fields. `archive KEY REV` hides the body from ordinary `get`; `unarchive KEY REV` makes it visible again.
+- `history KEY` lists timestamps and revisions, newest first. Check `get KEY OLD` before `restore KEY REV OLD`, which copies that version, including its archive state, into a new current revision.
+- `delete KEY REV` permanently removes the decision and all its history. An unchanged save does not create a new revision. Stale revisions cannot change or delete the record. If a command reports a conflict, inspect the current version first.
+
+Fio stores up to 24 records per bot, channel, private chat and sender, including archived records. Each keeps the current version and up to three previous versions in SQLite. There is no automatic eviction of keys. All users of the same bot's local console share its console identity. These are [logical boundaries](../SECURITY.md), not encryption or isolation from the operator.
+
+`/memory off` pauses decision commands too. To resume, use a standalone `/memory on`; this also resumes automatic capture and any configured model review. `/recall clear` keeps decisions. **Even while paused**, `/forget words` deletes an entire decision if the key or any retained version matches, and `/forget all` clears every decision in scope. These broader commands also affect other records as described above. Deletion does not erase channel messages, delivery records or backups. Fio skips recognizable forwarded decision commands and replies, reactions to them and their automatic reply quotes. Do not paste private text into an ordinary message: it can reach the agent.
 
 ## Correct a recurring Telegram task
 
@@ -107,6 +132,12 @@ Use `/memory` to review the current facts and their source IDs. Facts can outliv
 `/remember profile Prefer short answers`, `/remember durable Use metric units` and `/remember daily Review the draft` write bot-level Markdown notes under `bots/<name>/memory/`. Other users and accounts on that bot may see them. Review `PROFILE.md`, `MEMORY.md` and `daily/` separately when removing sensitive data. Use one plain line of 8–450 characters and omit operational data and secrets. These are not private facts.
 
 The `memory_search` tool ranks matching note lines with SQLite FTS5/BM25. It matches words and word prefixes (for example, `migrat` finds “migrating”) and returns file names and line numbers. Each search indexes the current eligible Markdown files in memory, so it does not make a retained copy and needs no external API. If SQLite was built without FTS5, the tool falls back to basic word-prefix search.
+
+### Dream: review shared notes locally
+
+An operator can run `fio dream --bot <name> [--config fio.yaml]` once, or `fio dream --help` for usage. This read-only check reports counts and up to 20 pairs of **line numbers** in the selected bot's shared `MEMORY.md`, possible conflicts first. It compares one-line Markdown bullets (`-`, `*`, `+`), up to 100 items and the file's 8,000-byte limit. It ignores profiles, daily files, handoffs, transcripts and private decisions. A shared file can include agent edits; the check cannot establish authorship.
+
+Duplicates ignore case and whitespace. Possible conflicts include different values under the same `label:` or `label =`, and changes to numbers, time units, negations or opposite states in otherwise similar English or Portuguese wording. These are deterministic hints, not judgments. Check the lines and their scope yourself. No model, schedule, saved report, deletion or merge is involved. This is independent of the existing nightly maintenance of automatic facts.
 
 ## Changing sessions or accounts
 
