@@ -151,5 +151,8 @@ export function fixture(
     advance: () => {
       now += 61000;
     },
+    advanceTo: (time: number) => {
+      now = Math.max(now, time);
+    },
   };
 }
