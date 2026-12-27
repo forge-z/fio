@@ -6,7 +6,7 @@ import type * as acp from "@agentclientprotocol/sdk/unstable";
 import { AcpAgent, AgentExited, type PromptResult } from "./agents/acp.js";
 import { isEmptyResponseError, isQuotaExceededError } from "./agents/errors.js";
 import { startMcpOauthRefresh } from "./agents/mcp.js";
-import { SessionSetupError } from "./agents/options.js";
+import { SessionQuotaError, SessionSetupError } from "./agents/options.js";
 import type {
   Channel,
   InboundMessage,
@@ -2438,14 +2438,17 @@ export class Relay {
           ? "turn failed: agent exited; not retried."
           : "turn failed: agent error; not retried.",
       );
+      const recovery = this.harnessControl.recovery;
       const notice =
-        quotaRowId !== undefined &&
-        this.harnessControl.recovery.noteQuota(
-          chat,
-          batch,
-          quotaRowId,
-          tools > 0 || failedTools > 0 || reactionAttempted,
-        );
+        failure instanceof SessionQuotaError
+          ? recovery.setupNotice(chat, batch)
+          : quotaRowId !== undefined &&
+            recovery.noteQuota(
+              chat,
+              batch,
+              quotaRowId,
+              tools > 0 || failedTools > 0 || reactionAttempted,
+            );
       sendFinal(notice ? `${message}\n${notice}` : message);
       return;
     }

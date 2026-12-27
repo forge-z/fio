@@ -1,11 +1,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { AgentExited, AgentPromptError, AgentTimeout } from "./errors.js";
+import {
+  AgentExited,
+  AgentPromptError,
+  AgentTimeout,
+  isQuotaExceededError,
+} from "./errors.js";
 import { McpOauthProxy } from "./mcp-proxy.js";
 import {
   AgentSessionError,
   applyChoices,
+  SessionQuotaError,
   SessionSetupError,
   type Choices,
 } from "./options.js";
@@ -161,6 +167,7 @@ export class AcpAgent {
       return agent;
     } catch (error) {
       await agent.close();
+      if (isQuotaExceededError(error)) throw new SessionQuotaError();
       throw new Error(
         `the agent did not start (${error instanceof Error ? error.message : String(error)}). Check agent.command and agent.args`,
         { cause: error },
@@ -356,8 +363,9 @@ export class AcpAgent {
       )
         return response.configOptions;
       throw error;
-    } catch {
+    } catch (cause) {
       signal?.throwIfAborted();
+      if (isQuotaExceededError(cause)) throw new SessionQuotaError();
       throw error;
     }
   }
@@ -391,6 +399,8 @@ export class AcpAgent {
         throw new SessionSetupError("Agent session setup timed out.");
       }
       this.mcpProxy.reset();
+      // Never replace a session on quota, even without MCP credentials.
+      if (isQuotaExceededError(error)) throw new SessionQuotaError();
       // Preserve the relay's missing-session fallback without echoing
       // request arguments (including the private scheduling grant).
       if (error instanceof acp.RequestError && error.code === -32002)
@@ -505,7 +515,10 @@ export class AcpAgent {
         }),
       };
     } catch (error) {
-      if (this.hasMcpSecrets && !(error instanceof AgentExited))
+      if (
+        isQuotaExceededError(error) ||
+        (this.hasMcpSecrets && !(error instanceof AgentExited))
+      )
         throw new AgentPromptError(error);
       throw error;
     } finally {

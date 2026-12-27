@@ -1,9 +1,21 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import type { AgentConfig } from "../config.js";
-import { acpFailureReason } from "./errors.js";
+import { acpFailureReason, isQuotaExceededError } from "./errors.js";
 
 /** A local setup failure must never trigger the relay's missing-session fallback. */
 export class SessionSetupError extends Error {}
+
+/** Terminal, not a missing session or a reason to discard model choices.
+ * Only the private owner advisory should identify the quota signal. */
+export class SessionQuotaError extends SessionSetupError {
+  constructor(stage: "setup" | "handoff" = "setup") {
+    super(
+      stage === "handoff"
+        ? "Handoff failed. Fio kept the current session."
+        : "The harness could not prepare the session.",
+    );
+  }
+}
 
 export class AgentSessionError extends SessionSetupError {
   readonly reason: string;
@@ -75,6 +87,7 @@ export async function applyChoices(
     try {
       options = await set(option.id, value);
     } catch (error) {
+      if (isQuotaExceededError(error)) throw new SessionQuotaError();
       const failure =
         error instanceof acp.RequestError ? "was rejected" : "could not be set";
       throw new ChoiceError(
