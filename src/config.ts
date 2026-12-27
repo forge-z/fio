@@ -1250,6 +1250,7 @@ export function inspectConfig(
     throw new Error("The config path conflicts with the database.");
   const privatePaths = [
     "profiles",
+    "crm",
     "credentials",
     ".restart",
     "readiness.json",
