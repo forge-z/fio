@@ -633,6 +633,8 @@ export async function main(argv: string[]) {
   if (command === "telemetry") return telemetry(rest);
   if (command === "dream")
     return (await import("./memory/dream.js")).dream(rest);
+  if (command === "browser")
+    return (await import("./browser/cli.js")).browser(rest);
   if (command === "doctor") return doctor(rest);
   if (command === "workflows")
     return (await import("./workflows/cli.js")).workflows(rest);

@@ -190,6 +190,20 @@ const getPublicPage: LocalGet = (url, signal, address) =>
     req.end();
   });
 
+// One checked, pinned request. The caller owns the response, including close();
+// unlike extractLocalPage, this never follows a Location header.
+export async function getPublicPageOnce(
+  input: string,
+  signal: AbortSignal,
+  get: LocalGet = getPublicPage,
+  lookupHost = resolveHost,
+) {
+  const url = new URL(input);
+  const address = await publicAddress(url, lookupHost, signal);
+  signal.throwIfAborted();
+  return get(url, signal, address);
+}
+
 const ignore = new Set(
   "script style template noscript svg iframe nav footer header aside".split(
     " ",
