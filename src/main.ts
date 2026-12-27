@@ -625,6 +625,8 @@ export async function main(argv: string[]) {
     console.log(USAGE);
     return;
   }
+  if (command === "skill-drafts")
+    return (await import("./skills/draft-cli.js")).skillDrafts(rest);
   if (command === "telemetry") return telemetry(rest);
   if (command === "dream")
     return (await import("./memory/dream.js")).dream(rest);
