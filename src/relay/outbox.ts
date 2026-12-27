@@ -6,6 +6,7 @@ import {
   type WhatsAppFormat,
 } from "../channels/channel.js";
 import type { Store } from "../store.js";
+import type { TeamDelivery } from "../team-delivery.js";
 import { TELEGRAM_GROUP_ID, type InteractiveDelivery } from "./types.js";
 
 function legacyChannel(chatId: string) {
@@ -48,22 +49,19 @@ export async function flushOutbox(
   allowed?: (id: string) => boolean,
   deliveries = new Map<number, InteractiveDelivery>(),
   cronDelivered?: (chatId: string, scheduleId: number, text: string) => void,
+  teamCurrent?: (delivery: TeamDelivery) => boolean,
 ) {
-  const rows = store.all<{
-    id: number;
-    chat_id: string;
-    text: string;
-    reply_to: string | null;
-    wa_format: WhatsAppFormat | null;
-    schedule_id: number | null;
-    agent_run_id: number | null;
-    bot: string;
-    telegram_sender_ids: string | null;
-    thread_id: number | null;
-    channel: string | null;
-  }>(
-    `SELECT o.bot, o.id, o.chat_id, o.text, o.reply_to, o.wa_format, o.schedule_id, o.agent_run_id, o.telegram_sender_ids, o.thread_id,
-            COALESCE(o.channel, c.channel) AS channel
+  const rows = store.all<
+    TeamDelivery & {
+      id: number;
+      reply_to: string | null;
+      wa_format: WhatsAppFormat | null;
+      schedule_id: number | null;
+      agent_run_id: number | null;
+    }
+  >(
+    `SELECT o.bot, o.id, o.chat_id, o.text, o.reply_to, o.wa_format, o.schedule_id, o.agent_run_id, o.team_task_id, o.telegram_sender_ids, o.thread_id,
+            CASE WHEN o.team_task_id IS NOT NULL THEN o.channel ELSE COALESCE(o.channel, c.channel) END AS channel
      FROM outbox o LEFT JOIN chats c USING (bot, chat_id)
      WHERE (o.bot=? OR (o.bot=? AND o.schedule_id IS NOT NULL)) AND o.state='pending' ORDER BY o.id`,
     bot,
@@ -79,6 +77,16 @@ export async function flushOutbox(
           ? "telegram"
           : (row.channel ?? legacyChannel(row.chat_id));
     if (origin !== channel.id) continue;
+    const teamActive =
+      row.team_task_id === null
+        ? undefined
+        : () =>
+            row.channel === channel.id &&
+            row.schedule_id === null &&
+            row.agent_run_id === null &&
+            row.reply_to === null &&
+            row.wa_format === (channel.id === "whatsapp" ? "markdown" : null) &&
+            teamCurrent?.(row) === true;
     const delivery = deliveries.get(row.id);
     if (delivery && !delivery.active()) {
       withdrawPending(store, deliveries, row.id, Date.now());
@@ -93,6 +101,8 @@ export async function flushOutbox(
     let delivered = false;
     let cronReport: string | undefined;
     try {
+      if (teamActive && !teamActive())
+        throw new ChannelNotSent("Team delivery no longer authorized.");
       // A group ID cannot identify the users who triggered a reply.
       // Legacy group rows have no sender evidence and must fail closed.
       const groupReply =
@@ -118,7 +128,9 @@ export async function flushOutbox(
       const sent = await channel.sendText(row.chat_id, text, {
         ...(delivery?.literal && { literal: true }),
         ...(channel.id === "whatsapp" &&
-          delivery && { active: delivery.active }),
+          (teamActive || delivery) && {
+            active: teamActive ?? delivery?.active,
+          }),
         ...(channel.id === "whatsapp" &&
           row.wa_format && { waFormat: row.wa_format }),
         ...((channel.id === "telegram" || channel.id === "whatsapp") &&
@@ -132,6 +144,10 @@ export async function flushOutbox(
         ...(channel.id === "telegram" &&
           row.thread_id != null && { threadId: row.thread_id }),
       });
+      // A gateway may accept a send without returning a usable receipt (or
+      // only acknowledge some parts). Do not infer success or try it again.
+      if (teamActive && channel.id !== "console" && !sent.messageId?.trim())
+        throw new Error("Team delivery receipt unavailable.");
       store.run(
         "UPDATE outbox SET state='sent', result=?, updated_at=? WHERE id=?",
         sent.messageId ?? null,
@@ -148,7 +164,7 @@ export async function flushOutbox(
           row.id,
         );
         // Cancellation may have raced a retry while the row was sending.
-        if (delivery && !delivery.active())
+        if ((delivery && !delivery.active()) || (teamActive && !teamActive()))
           withdrawPending(store, deliveries, row.id, Date.now());
         return { offline: true };
       }
