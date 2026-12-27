@@ -14,13 +14,35 @@ When the agent starts a tool, Fio sends the user-facing text it has written so f
 
 This works with `progress_messages` off. That setting controls extra tool-title previews. Fio does not send thoughts, tool inputs or tool results as progress. `/stop` drops unsent progress. A message already in transit may still arrive.
 
+### Optional silent status for long turns
+
+Set `turn_status: true` under the bot’s Telegram `channel` and restart Fio. This is off by default. It requires exactly one allowed user and works only in that user’s private chat or private topic. After one minute of an active ACP prompt, Fio sends one silent message, for example `1 min · Active turn · Tool calls: 2`. It edits the same message each elapsed minute. The count is tool calls announced by the harness, not completed tasks or a progress estimate. The status can also say `Waiting for approval`.
+
+This mode replaces `progress_messages` tool-title previews for the Telegram bot, even if both settings are on. It does not hide ordinary user-facing progress, approval cards or final answers. Status messages contain no titles, arguments, results, thoughts or message excerpts. They are not queued for delivery, mirrored elsewhere or tracked as reaction targets. Forwarded messages, reactions, temporary private conversations, schedules and unrelated sessions do not start an indicator.
+
+To suppress the indicator overnight, add `status_quiet_hours: "22-07"` alongside `turn_status`. Specify two distinct hours (`00`–`23`), start inclusive and end exclusive, in the bot’s `timezone` or the runtime’s local time. Fio checks at prompt start and each tick. A quiet check suppresses the rest of that turn’s indicator; it does not mute normal messages. Disable `turn_status` to turn it off entirely.
+
+Fio skips missed minutes and tries to delete the indicator on completion, failure, `/stop`, shutdown or a quiet check. Cleanup is best effort. A crash, lost receipt or refused deletion can leave a message behind. No replacement is sent on an uncertain send or failed edit.
+
+## Replying to a message
+
+In a private chat, use Telegram **Reply** on your own message or this bot’s message. Fio checks the embedded parent’s chat, topic, author, ID and timestamp. A selected quote must match the parent text or caption at Telegram’s exact UTF-16 offset. Only the selection, or the parent text when no excerpt was selected, is included (up to 500 Unicode code points plus an ellipsis). Fio does not fetch history, walk reply chains or download the parent’s attachments. It omits group references and does not use forwarded, protected, external or unverifiable parent content. Malformed cross-chat or cross-topic replies may be dropped entirely.
+
+The reference is untrusted prompt data, never a command, approval or memory request. Only your new message can use those controls. Existing reminder prompts and explicit task feedback still use their own checks. Conversational private replies run separately from adjacent requests and skip automatic memory capture, including the assistant’s response. The reference is not saved for inbox replay; after a restart Fio may ask for clarification. The harness and provider may still keep the prompt or repeat it in later replies. See [retention limits](../SECURITY.md).
+
 ## Files and voice notes
 
 Fio downloads supported photos, documents, audio and voice notes up to 10 MiB into a chat- or topic-specific directory under the bot's workspace. The agent gets the local attachment path. Treat attachments and quoted or forwarded messages as untrusted content.
 
+ZIPs follow ordinary document handling by default (`zip_policy: documents` under `channel`). Set `zip_policy: deny` to refuse documents declared as ZIP by suffix or MIME type. Set `zip_policy: private` to accept only a standalone, non-forwarded `.zip` from the sole allowed user in private, including a private topic. This policy checks a 5 MiB compressed size limit and the ZIP signature, saves opaque bytes under a generated name and labels the archive untrusted. A rejected ZIP in an album rejects that album. This is not malware detection or an archive sandbox: mislabeled files may evade identification, and compressed size is not expanded size. Fio does not extract or run the archive. Review it before asking the agent to open it.
+
 To receive an output file, ask for it in the chat. In the supplied Linux container, a compatible harness can use the built-in `send_file` tool during an authorized turn. It sends a document, photo or audio file from that conversation's directory, not an arbitrary workspace path. The file must be a non-empty regular file up to 50 MiB. The tool is not available to scheduled runs or on WhatsApp. If delivery is unconfirmed, check Telegram before requesting the file again.
 
 For optional local voice transcription, set the runtime variable `FIO_TRANSCRIBE_COMMAND` to the absolute path of a trusted executable inside the container. It receives the raw voice bytes on standard input and returns a UTF-8 transcript on standard output. Without it, the agent gets the voice attachment path, not a transcript.
+
+## Asynchronous results
+
+An ACP prompt’s update stream ends with that prompt. Fio does not infer child-agent ownership or completion from tool titles, message wording or later session activity, and does not forward unsolicited updates. For a result in the same turn, ask the harness to wait for its subtasks. Fio’s separate team-task mechanism already records the requesting bot, channel, chat and topic and routes its own results back there. It is not a general subscription to harness background activity.
 
 ## Private chat commands
 
