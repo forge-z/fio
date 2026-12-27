@@ -58,6 +58,9 @@ export interface TelegramChannelConfig {
   /** Empty refuses everyone and logs the sender id. */
   allowedUserIds: number[];
   menu?: TelegramMenuMode;
+  turnStatus?: boolean;
+  statusQuietHours?: { start: number; end: number };
+  zipPolicy?: "documents" | "private" | "deny";
 }
 
 export type WhatsAppChannelConfig = {
@@ -328,7 +331,15 @@ function tokenEnv(
 }
 
 export const CHANNEL_KEYS = {
-  telegram: ["type", "token_env", "allowed_user_ids", "menu"],
+  telegram: [
+    "type",
+    "token_env",
+    "allowed_user_ids",
+    "menu",
+    "turn_status",
+    "status_quiet_hours",
+    "zip_policy",
+  ],
   whatsapp_agent: [
     "type",
     "token_env",
@@ -358,6 +369,32 @@ function channelConfig(
     const menu = value.menu === undefined ? "essential" : value.menu;
     if (menu !== "essential" && menu !== "complete")
       problems.push(`${path}.menu must be essential or complete`);
+    const turnStatus = bool(
+      value.turn_status,
+      `${path}.turn_status`,
+      problems,
+      false,
+    );
+    const quiet = value.status_quiet_hours;
+    let statusQuietHours: TelegramChannelConfig["statusQuietHours"];
+    if (quiet !== undefined) {
+      const hours =
+        typeof quiet === "string" &&
+        /^([01]\d|2[0-3])-([01]\d|2[0-3])$/.exec(quiet);
+      if (!hours || hours[1] === hours[2])
+        problems.push(
+          `${path}.status_quiet_hours must be two different hours, e.g. 22-07`,
+        );
+      else
+        statusQuietHours = { start: Number(hours[1]), end: Number(hours[2]) };
+    }
+    const zip = value.zip_policy;
+    const zipPolicy =
+      zip === "documents" || zip === "private" || zip === "deny"
+        ? zip
+        : undefined;
+    if (zip !== undefined && !zipPolicy)
+      problems.push(`${path}.zip_policy must be documents, private or deny`);
     const ids = value.allowed_user_ids ?? [];
     let allowedUserIds: number[] = [];
     if (
@@ -379,6 +416,9 @@ function channelConfig(
       ),
       allowedUserIds,
       menu: menu === "complete" ? "complete" : "essential",
+      ...(turnStatus && { turnStatus }),
+      ...(statusQuietHours && { statusQuietHours }),
+      ...(zipPolicy && { zipPolicy }),
     };
   }
   if (type === "whatsapp_agent") {

@@ -17,7 +17,7 @@ import {
 import { formatMarkdown, splitFormatted } from "./telegram-format.js";
 import { isEmoji, reactionText, ReactionTargets } from "./reactions.js";
 import { fileScope, saveDownload } from "../files/workspace.js";
-import type { TelegramMenuMode } from "../config.js";
+import type { TelegramChannelConfig, TelegramMenuMode } from "../config.js";
 import { telegramMenuCommands } from "../relay/commands.js";
 import { telegramResetKey, type Store } from "../store.js";
 import { telegramId } from "../telegram-id.js";
@@ -35,6 +35,7 @@ export const TELEGRAM_TEXT_LIMIT = 4096;
 const CAPTION_LIMIT = 1024;
 const API = "https://api.telegram.org";
 const FILE_CAP = 10 * 1024 * 1024;
+const ZIP_CAP = 5 * 1024 * 1024;
 const REFUSED_CAP = 1_000;
 const UNSUPPORTED =
   "I can read text, photos and voice messages, documents, audio and video here. This message type is not supported.";
@@ -72,46 +73,99 @@ function inTopic(message: Record<string, unknown>) {
   );
 }
 
-/** Code points of quoted context kept per field (pi-bot's REPLY_LIMIT). */
 const QUOTE_LIMIT = 500;
+const CRON_PROMPT_HEADER = "Fio · /crons\n";
 
-function bounded(value: unknown) {
-  if (typeof value !== "string" || !value.trim()) return;
-  const points = Array.from(value);
-  return points.length > QUOTE_LIMIT
-    ? points.slice(0, QUOTE_LIMIT).join("") + "…"
-    : value;
+function indirect(message: Record<string, unknown>) {
+  return !!(
+    message.forward_origin ||
+    message.forward_date ||
+    message.forward_from ||
+    message.forward_from_chat ||
+    message.forward_sender_name ||
+    message.is_automatic_forward ||
+    message.sender_chat ||
+    message.via_bot
+  );
 }
 
-/** The replied-to text and a partial quote, as data for the prompt. */
+/** Inspect one embedded private parent only. Never fall back from an invalid
+ * selection to the entire message. Telegram offsets and JS indices are UTF-16. */
 function replyContext(
   message: Record<string, unknown>,
+  owner: number,
+  receivingBotId?: string,
 ): InboundMessage["replyContext"] {
-  let reply = isRecord(message.reply_to_message)
-    ? message.reply_to_message
-    : undefined;
-  // In a forum topic, every message points at the topic's service message.
+  const reply = message.reply_to_message;
   if (
-    reply &&
-    (!positiveId(reply.message_id) ||
-      reply.forum_topic_created !== undefined ||
-      (inTopic(message) && reply.message_id === message.message_thread_id))
+    !isRecord(reply) ||
+    !isRecord(reply.chat) ||
+    reply.chat.type !== "private" ||
+    reply.chat.id !== owner ||
+    !positiveId(reply.message_id) ||
+    reply.message_id === message.message_id ||
+    reply.message_thread_id !== message.message_thread_id ||
+    (inTopic(reply) && !positiveId(reply.message_thread_id)) ||
+    reply.message_id === message.message_thread_id ||
+    reply.forum_topic_created !== undefined ||
+    !positiveId(message.date) ||
+    !positiveId(reply.date) ||
+    reply.date > message.date ||
+    message.external_reply !== undefined ||
+    reply.external_reply !== undefined ||
+    reply.has_protected_content ||
+    indirect(reply) ||
+    indirect(message) ||
+    !isRecord(reply.from)
   )
-    reply = undefined;
-  const text = bounded(reply?.text ?? reply?.caption);
-  const quote = isRecord(message.quote) ? bounded(message.quote.text) : "";
-  if (!text && !quote) return;
-  const from = reply?.from;
-  const bot = botId(from);
+    return;
+  const bot = botId(reply.from);
+  if (
+    bot
+      ? bot !== receivingBotId
+      : reply.from.is_bot !== false || reply.from.id !== owner
+  )
+    return;
+  const body = reply.text ?? reply.caption;
+  if (
+    typeof body !== "string" ||
+    body.length > TELEGRAM_TEXT_LIMIT ||
+    !body.trim() ||
+    /[\uD800-\uDFFF]/u.test(body)
+  )
+    return;
+  // Classify the complete parent before a partial quote can hide a private control.
+  if (
+    /^\s*(?:Fio private decisions:|\/memory(?:@[\w.]+)?\s+decision(?:\s|$))/i.test(
+      body,
+    )
+  )
+    return;
+  const quote = message.quote;
+  let selected = body;
+  if (quote !== undefined) {
+    if (
+      !isRecord(quote) ||
+      typeof quote.text !== "string" ||
+      !quote.text.trim() ||
+      typeof quote.position !== "number" ||
+      !Number.isSafeInteger(quote.position) ||
+      quote.position < 0 ||
+      !body.startsWith(quote.text, quote.position) ||
+      /[\uD800-\uDFFF]/u.test(quote.text)
+    )
+      return;
+    selected = quote.text;
+  }
+  const points = Array.from(selected);
+  const text =
+    points.length > QUOTE_LIMIT
+      ? points.slice(0, QUOTE_LIMIT).join("") + "…"
+      : selected;
   return {
-    author: !isRecord(from)
-      ? "unknown"
-      : bot || from.is_bot === true
-        ? "bot"
-        : "user",
+    author: bot ? "bot" : "user",
     ...(bot && { botId: bot }),
-    ...(text && { text }),
-    ...(quote && { quote }),
+    ...(quote === undefined ? { text } : { quote: text }),
   };
 }
 
@@ -119,6 +173,7 @@ function replyContext(
 export function parseUpdate(
   update: unknown,
   allowedUserIds: readonly number[],
+  receivingBotId?: string,
 ): ParsedUpdate {
   if (!isRecord(update)) return { kind: "ignored" };
   const query = isRecord(update.callback_query)
@@ -183,14 +238,7 @@ export function parseUpdate(
       message: { ...base, text: "", callbackData: query.data },
     };
   }
-  if (
-    message.forward_origin ||
-    message.forward_date ||
-    message.forward_from ||
-    message.is_automatic_forward ||
-    message.via_bot
-  )
-    base.forwarded = true;
+  if (indirect(message)) base.forwarded = true;
   const entities =
     typeof message.text === "string"
       ? message.entities
@@ -240,10 +288,22 @@ export function parseUpdate(
         // A private topic may carry normal replies, but cannot supply
         // proof of authorship for a chat-wide reminder prompt.
         const author =
-          inTopic(message) || inTopic(reply) ? undefined : botId(reply.from);
+          inTopic(message) ||
+          inTopic(reply) ||
+          indirect(reply) ||
+          indirect(message) ||
+          message.external_reply !== undefined ||
+          reply.external_reply !== undefined
+            ? undefined
+            : botId(reply.from);
         base.telegramReply = {
           messageId: String(reply.message_id),
-          ...(typeof reply.text === "string" && { quotedText: reply.text }),
+          // Only the local cron prompt header is needed to block stale cards.
+          // Never carry an unselected parent in the routing metadata.
+          ...(typeof reply.text === "string" &&
+            reply.text.startsWith(CRON_PROMPT_HEADER) && {
+              quotedText: CRON_PROMPT_HEADER,
+            }),
           ...(author && { botId: author }),
           text:
             typeof message.text === "string" &&
@@ -258,8 +318,15 @@ export function parseUpdate(
       }
     }
   }
-  const context = replyContext(message);
-  if (context) base.replyContext = context;
+  if (
+    chat.type === "private" &&
+    (reply !== undefined ||
+      message.quote !== undefined ||
+      message.external_reply !== undefined)
+  )
+    base.replyContext = replyContext(message, from.id, receivingBotId) ?? {
+      author: "unknown",
+    };
   if (Array.isArray(message.photo) && message.photo.length) {
     const sizes = message.photo
       .filter(isRecord)
@@ -371,6 +438,7 @@ export interface TelegramOptions {
   tokenEnv?: string;
   allowedUserIds: number[];
   menu?: TelegramMenuMode;
+  zipPolicy?: TelegramChannelConfig["zipPolicy"];
   skillsEnabled?: boolean;
   /** Holds the update offset (`kv` table). */
   store: Store;
@@ -675,7 +743,11 @@ export class TelegramChannel implements Channel {
         5000,
         this.abort.signal,
       ).catch(() => undefined);
-    const parsed = parseUpdate(update, this.options.allowedUserIds);
+    const parsed = parseUpdate(
+      update,
+      this.options.allowedUserIds,
+      this.telegramBotId,
+    );
     if (parsed.kind === "ignored") return;
     if (parsed.kind === "refused") {
       if (!this.refused.delete(parsed.senderId))
@@ -790,8 +862,21 @@ export class TelegramChannel implements Channel {
     };
   }
 
+  private guardedZip(file?: TelegramFile) {
+    const policy = this.options.zipPolicy;
+    return (
+      (policy === "private" || policy === "deny") &&
+      file?.kind === "document" &&
+      (/\.zip\s*$/i.test(file.name ?? "") ||
+        /^application\/(?:zip|x-zip(?:-compressed)?)(?:\s*;|$)/i.test(
+          file.mimeType ?? "",
+        ))
+    );
+  }
+
   private async attach({ message, file }: Incoming): Promise<InboundMessage> {
     if (!file) return message;
+    const zip = this.guardedZip(file);
     const voice = file.kind === "audio" && file.name === undefined;
     const mimeType =
       file.mimeType ??
@@ -805,7 +890,15 @@ export class TelegramChannel implements Channel {
       const workspace = this.workspace;
       if (!workspace && !voice && file.kind !== "image")
         throw new Error("Missing workspace");
-      const bytes = await this.download(file);
+      const bytes = await this.download(file, zip ? ZIP_CAP : FILE_CAP);
+      // Check the container signature only. Never open or unpack the archive.
+      if (
+        zip &&
+        ((file.size !== undefined && bytes.length !== file.size) ||
+          bytes.length < 4 ||
+          ![0x04034b50, 0x06054b50].includes(bytes.readUInt32LE()))
+      )
+        throw new Error("Invalid ZIP document");
       if (!workspace) {
         const data = bytes.toString("base64");
         return voice
@@ -820,7 +913,9 @@ export class TelegramChannel implements Channel {
       );
       const path = saveDownload(
         scope,
-        file.name ?? (voice ? "voice.ogg" : "photo.jpg"),
+        zip
+          ? "archive.zip"
+          : (file.name ?? (voice ? "voice.ogg" : "photo.jpg")),
         bytes,
       );
       let text = message.text;
@@ -842,13 +937,19 @@ export class TelegramChannel implements Channel {
         attachments: [
           {
             path,
-            kind: voice ? "voice" : file.kind,
+            kind: zip ? "zip" : voice ? "voice" : file.kind,
             mimeType,
             size: bytes.length,
           },
         ],
       };
     } catch {
+      if (zip)
+        return {
+          ...message,
+          unsupported: true,
+          text: "ZIP download or signature check failed. Send a ZIP document up to 5 MiB.",
+        };
       this.log.warn("Telegram: attachment download failed.");
       const kind = voice
         ? "voice message"
@@ -879,10 +980,26 @@ export class TelegramChannel implements Channel {
       );
       if (!items.length) return true;
     }
-    const message = await this.attach(items[0]!);
+    const first = items[0]!;
+    const rejectZip =
+      items.some(({ file }) => this.guardedZip(file)) &&
+      (this.options.zipPolicy !== "private" ||
+        !!first.message.mediaGroupId ||
+        !this.telegramBotId ||
+        this.options.allowedUserIds.length !== 1 ||
+        first.message.chatId !== first.message.senderId ||
+        first.message.forwarded ||
+        !/\.zip$/i.test(first.file?.name ?? ""));
+    const message = rejectZip
+      ? {
+          ...first.message,
+          unsupported: true,
+          text: "This ZIP document is not allowed here.",
+        }
+      : await this.attach(first);
     if (message.mediaGroupId)
       message.albumMessageIds = items.map((item) => item.message.messageId);
-    for (const item of items.slice(1)) {
+    for (const item of rejectZip ? [] : items.slice(1)) {
       if (this.closed) return;
       const next = await this.attach(item);
       message.text = [message.text, next.text].filter(Boolean).join("\n");
@@ -901,14 +1018,12 @@ export class TelegramChannel implements Channel {
     }
   }
 
-  private async download(file: TelegramFile) {
+  private async download(file: TelegramFile, cap: number) {
     if (
       file.size !== undefined &&
-      (!Number.isSafeInteger(file.size) ||
-        file.size < 0 ||
-        file.size > FILE_CAP)
+      (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > cap)
     )
-      throw new Error("file is larger than 10 MB");
+      throw new Error("invalid file size");
     const info = (await this.call("getFile", { file_id: file.id })) as {
       file_path?: string;
       file_size?: number;
@@ -924,7 +1039,7 @@ export class TelegramChannel implements Channel {
       info.file_size !== undefined &&
       (!Number.isSafeInteger(info.file_size) ||
         info.file_size < 0 ||
-        info.file_size > FILE_CAP)
+        info.file_size > cap)
     )
       throw new Error("invalid file size");
     const response = await this.fetchImpl(
@@ -938,7 +1053,7 @@ export class TelegramChannel implements Channel {
       },
     );
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return limitedBody(response, FILE_CAP);
+    return limitedBody(response, cap);
   }
 
   async sendText(
@@ -1146,6 +1261,77 @@ export class TelegramChannel implements Channel {
       return { messageId };
     } catch (error) {
       throw this.sendFailure(error, false);
+    }
+  }
+
+  /** Ephemeral, never enqueued or recorded as a reaction target. Keep the
+   * original receipt until cleanup, even if cancellation races the send. */
+  async showTurnStatus(
+    chatId: string,
+    signal: AbortSignal,
+    threadId: number | undefined,
+    sample: () => { calls: number; waiting: boolean } | undefined,
+  ) {
+    const stop = AbortSignal.any([signal, this.abort.signal]);
+    if (
+      stop.aborted ||
+      !this.telegramBotId ||
+      this.options.allowedUserIds.length !== 1 ||
+      String(this.options.allowedUserIds[0]) !== chatId ||
+      (threadId !== undefined && !positiveId(threadId)) ||
+      !sample()
+    )
+      return;
+    const start = Date.now();
+    const minute = 60_000;
+    let id: number | undefined;
+    let lastMinute = 0;
+    try {
+      while (!stop.aborted) {
+        // Align with elapsed minutes without replaying missed ticks.
+        await defaultSleep(minute - ((Date.now() - start) % minute), stop);
+        if (stop.aborted) return;
+        const status = sample();
+        if (!status) return;
+        this.ready();
+        const elapsed = Math.floor((Date.now() - start) / minute);
+        if (elapsed <= lastMinute) continue;
+        lastMinute = elapsed;
+        const text = `${elapsed} min · ${status.waiting ? "Waiting for approval" : "Active turn"} · Tool calls: ${status.calls}`;
+        const receipt = await this.call(
+          id ? "editMessageText" : "sendMessage",
+          {
+            chat_id: chatId,
+            ...(id
+              ? { message_id: id }
+              : { message_thread_id: threadId, disable_notification: true }),
+            text,
+          },
+          5000,
+        );
+        if (
+          !isRecord(receipt) ||
+          !positiveId(receipt.message_id) ||
+          !isRecord(receipt.chat) ||
+          !positiveId(receipt.chat.id) ||
+          String(receipt.chat.id) !== chatId ||
+          (receipt.chat.type !== undefined &&
+            receipt.chat.type !== "private") ||
+          (receipt.from !== undefined &&
+            botId(receipt.from) !== this.telegramBotId) ||
+          receipt.message_thread_id !== threadId ||
+          (id !== undefined && id !== receipt.message_id)
+        )
+          return;
+        id = receipt.message_id;
+      }
+    } finally {
+      if (id)
+        await this.call(
+          "deleteMessage",
+          { chat_id: chatId, message_id: id },
+          5000,
+        );
     }
   }
 

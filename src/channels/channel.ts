@@ -135,6 +135,13 @@ export interface Channel {
     messageId: string,
     emoji: string,
   ): Promise<void>;
+  /** One ephemeral status. No raw tool or assistant content crosses this hook. */
+  showTurnStatus?(
+    chatId: string,
+    signal: AbortSignal,
+    threadId: number | undefined,
+    sample: () => { calls: number; waiting: boolean } | undefined,
+  ): Promise<void>;
   showCompaction?(
     chatId: string,
     signal: AbortSignal,

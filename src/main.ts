@@ -136,6 +136,7 @@ function channelFor(
         tokenEnv: bot.channel.tokenEnv,
         allowedUserIds: bot.channel.allowedUserIds,
         menu: bot.channel.menu,
+        zipPolicy: bot.channel.zipPolicy,
         skillsEnabled: bot.skills?.enabled,
         transcribe: localTranscriber(process.env.FIO_TRANSCRIBE_COMMAND),
         store,

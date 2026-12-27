@@ -15,6 +15,7 @@ import type {
 } from "./channels/channel.js";
 import { isCronReply } from "./channels/telegram-crons.js";
 import { commandMenu, type CommandCategory } from "./channels/telegram-menu.js";
+import { telegramTurnStatus } from "./channels/telegram-status.js";
 import { parseWhatsAppHarnessControl } from "./channels/whatsapp-selection.js";
 import type { AgentConfig, BotConfig } from "./config.js";
 import { deliverFile } from "./files/delivery.js";
@@ -793,6 +794,9 @@ export class Relay {
     for (const message of queued) {
       if (
         !this.acceptsInbound(message) ||
+        (message.channel === "telegram" &&
+          (message.replyContext || message.telegramReply) &&
+          message.telegramBotId !== this.channel.telegramBotId) ||
         (this.bot.channel?.type === "whatsapp_agent" &&
           channel === "whatsapp" &&
           !(this.bot.channel.allowedUsers.length
@@ -801,6 +805,11 @@ export class Relay {
       ) {
         this.transitionInbox([message], "queued", "done");
         continue;
+      }
+      // Older inboxes may contain unverified parents. Never replay them.
+      if (message.replyContext || message.telegramReply) {
+        message.replyContext = { author: "unknown" };
+        message.telegramReply = undefined;
       }
       const chat = this.chat(message);
       chat.lastInputId = message.messageId;
@@ -1143,8 +1152,19 @@ export class Relay {
         return;
       }
     }
-    if (!admit(message)) return;
-    this.automatic.capture(message);
+    // Reply metadata is for the local controls above. Keep the reference in
+    // this live prompt only, out of the durable queue and automatic memory.
+    if (message.replyContext || message.telegramReply) {
+      message = {
+        ...message,
+        telegramReply: undefined,
+        replyContext: message.replyContext ?? { author: "unknown" },
+      };
+      if (!admit({ ...message, replyContext: { author: "unknown" } })) return;
+    } else {
+      if (!admit(message)) return;
+      this.automatic.capture(message);
+    }
     this.queueMessage(chat, message);
   }
 
@@ -1824,9 +1844,16 @@ export class Relay {
   private async drain(chat: ChatState) {
     try {
       while (chat.queue.length && !this.stopped) {
-        const batch = chat.queue.slice();
+        // Never attach a quoted reference to an adjacent request or answer.
+        const reference = chat.queue.findIndex(
+          (message) => !!message.replyContext,
+        );
+        const batch = chat.queue.slice(
+          0,
+          reference < 0 ? undefined : reference || 1,
+        );
         this.transitionInbox(batch, "queued", "running");
-        chat.queue.length = 0;
+        chat.queue.splice(0, batch.length);
         chat.batchSenders = [
           ...new Set(batch.map((message) => message.senderId)),
         ];
@@ -1882,6 +1909,7 @@ export class Relay {
       chat.stopTyping = undefined;
     };
     pulse();
+    return abort.signal;
   }
 
   // Withdraw only pending rows. An in-flight send must keep its real outcome.
@@ -1959,8 +1987,11 @@ export class Relay {
     const sendFinal = (text: string, format?: "markdown") =>
       this.say(chat, text, replyTo, undefined, format, undefined, batch);
     chat.lastTyping = 0;
-    if (this.channel.id === "telegram") this.startTelegramTyping(chat);
-    else this.typing(chat);
+    const telegramSignal =
+      this.channel.id === "telegram"
+        ? this.startTelegramTyping(chat)
+        : undefined;
+    if (!telegramSignal) this.typing(chat);
     let prompt: acp.ContentBlock[] = [];
     // Keep the ACP aggregate for telemetry. Rebuild recall only if a chunk
     // was hidden, preserving the original whitespace around tool boundaries.
@@ -2190,6 +2221,20 @@ export class Relay {
           senders: chat.batchSenders,
         });
       cronContext?.markSeen();
+      if (telegramSignal) {
+        const status = telegramTurnStatus(
+          this.bot,
+          this.channel,
+          chat,
+          batch,
+          telegramSignal,
+          this.now,
+        );
+        if (status) {
+          this.statusReplies.add(status);
+          void status.finally(() => this.statusReplies.delete(status));
+        }
+      }
       try {
         model = turnModel(agent, sessionId);
         result = await agent.prompt(sessionId, prompt, (update) => {
@@ -2238,7 +2283,16 @@ export class Relay {
               else deliverProgress(pending, "markdown");
             }
             pending = "";
-            if (this.bot.progressMessages && title && !reactionTool) {
+            if (
+              this.bot.progressMessages &&
+              title &&
+              !reactionTool &&
+              !(
+                telegramSignal &&
+                this.bot.channel?.type === "telegram" &&
+                this.bot.channel.turnStatus
+              )
+            ) {
               if (deferred.length || awaitingReaction)
                 deferred.push({ text: `… ${title}` });
               else this.progress(chat, `… ${title}`);
