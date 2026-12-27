@@ -641,6 +641,8 @@ export async function main(argv: string[]) {
       throw new Error(USAGE);
     return (await import("./setup.js")).setup(file);
   }
+  if (command === "office")
+    return (await import("./office/cli.js")).office(rest);
   if (command !== "run" && command !== "chat" && command !== "check-whatsapp")
     throw new Error(`unknown command "${command}"\n\n${USAGE}`);
   const config = inspectConfig(readFileSync(file, "utf8"), {
