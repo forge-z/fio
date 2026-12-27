@@ -4,10 +4,11 @@ import { parseArgs } from "node:util";
 import { configPath, parseConfig } from "../config.js";
 import { WorkflowError, type Change } from "./board.js";
 import { access, type Request } from "./store.js";
+import type { WatchChange } from "./watch.js";
 
 const usage = `Usage: fio workflows <action> --bot NAME [--config FILE] [--rev N]
-Local owner records only. No agent runs, approvals, scheduling or messages.
-Read: status | due | review (includes private evidence)
+Local owner records. No agent runs or permissions. Telegram notices off by default.
+Read: brief (top 3 and watch) | status | due | review (includes private evidence)
 Write with the current --rev (initially 0):
   start      stdin JSON: {"goal":"...","steps":["..."]} (optional: criterion and due)
   block | note           {"note":"..."}
@@ -15,6 +16,8 @@ Write with the current --rev (initially 0):
   follow                 {"title":"...","due":"YYYY-MM-DDTHH:mmZ","lead":24}
   advance | pause | resume | cancel | dismiss | clear-review | clear
   snooze --id N | done --id N
+  watch                  {"botId":123,"ownerId":456} (Telegram numeric IDs only)
+  unwatch                stop the 24h count-only watch (max 3, 08–20 local)
 Use UTC deadlines. See docs/workflows.md for limits and retention.`;
 
 function invalid(): never {
@@ -75,7 +78,7 @@ async function mutation(
   stdin: Input,
   action: string,
   id?: string,
-): Promise<Change> {
+): Promise<Change | WatchChange> {
   if (action === "snooze" || action === "done") {
     if (!id || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)))
       invalid();
@@ -122,6 +125,12 @@ async function mutation(
         throw new WorkflowError("Lead time must be 0, 4, 24 or 48 hours.");
       return { action, title: line(title, 120), due: line(due, 24), lead };
     }
+    case "watch": {
+      const { botId, ownerId } = await body(stdin, "botId", "ownerId");
+      if (typeof botId !== "number" || typeof ownerId !== "number") invalid();
+      return { action, botId, ownerId };
+    }
+    case "unwatch":
     case "advance":
     case "pause":
     case "resume":
@@ -141,7 +150,12 @@ async function requestFor(
   rev?: string,
   id?: string,
 ): Promise<Request> {
-  if (action === "status" || action === "review" || action === "due") {
+  if (
+    action === "status" ||
+    action === "review" ||
+    action === "due" ||
+    action === "brief"
+  ) {
     if (rev !== undefined || id !== undefined) invalid();
     return action;
   }

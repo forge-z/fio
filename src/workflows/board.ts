@@ -63,11 +63,12 @@ function deadline(value: string, now: number, days: number) {
   return ms;
 }
 
+const stallsAt = (task: Task) => task.updated + 24 * hour;
+
 function signal(task: Task, now: number) {
   if (task.dismissed) return;
   if (task.status === "blocked") return "blocked";
-  if (task.status === "active" && now - task.updated >= 24 * hour)
-    return "stalled";
+  if (task.status === "active" && now >= stallsAt(task)) return "stalled";
 }
 
 export function expire(board: Board, now: number) {
@@ -200,12 +201,56 @@ function assessment(task: Task | undefined, now: number, details: boolean) {
   };
 }
 
-export type View = "status" | "review" | "due";
+// Shared by the local brief and notice claims. Only the first three need
+// ranking for the brief, but a single notice covers every new ready item.
+export function attention({ task, followUps }: Board, now: number) {
+  const issue = task && signal(task, now);
+  const ready = followUps
+    .filter((item) => now >= item.reviewAt)
+    .sort((a, b) => a.due - b.due || a.id - b.id);
+  const items = ready.map(({ id, due, reviewAt }) => ({
+    key: `follow:${id}:${reviewAt}`,
+    kind: now >= due ? "overdue" : "ready",
+    id,
+    due: iso(due),
+  }));
+  if (!issue) return items;
+  const index =
+    issue === "blocked" ? 0 : ready.filter((item) => now >= item.due).length;
+  return [
+    ...items.slice(0, index),
+    { key: `${issue}:${task.updated}`, kind: issue },
+    ...items.slice(index),
+  ];
+}
+
+export type View = "status" | "review" | "due" | "brief";
 
 export function display(board: Board, view: View, now: number) {
   const { task, followUps } = board;
   const review = assessment(task, now, view === "review");
   if (view === "review") return { review };
+  if (view === "brief") {
+    const items = attention(board, now);
+    const checks = followUps.map(({ reviewAt }) => reviewAt);
+    if (task?.status === "active" && !task.dismissed)
+      checks.push(stallsAt(task));
+    const next = Math.min(...checks.filter((at) => at > now));
+    return {
+      review,
+      progress: task
+        ? {
+            status: task.status,
+            reported: task.reported,
+            total: task.steps.length,
+            updated: iso(task.updated),
+          }
+        : null,
+      count: items.length,
+      nextAttentionAt: Number.isFinite(next) ? iso(next) : null,
+      top: items.slice(0, 3).map(({ key: _, ...item }) => item),
+    };
+  }
   return {
     review,
     signal: task ? (signal(task, now) ?? null) : null,
