@@ -80,6 +80,11 @@ import {
   type TeamTaskRequest,
 } from "./team.js";
 import {
+  finishTeamTask,
+  teamOwner,
+  teamDeliveryCurrent,
+} from "./team-delivery.js";
+import {
   telemetryHours,
   telemetryReport,
   turnMetrics,
@@ -119,6 +124,11 @@ export class Relay {
   private cleanupTimer?: ReturnType<typeof setInterval>;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private oauthRefresh?: { stop(): void };
+  // A different console process is not the same recipient.
+  private readonly consoleScope = globalThis.crypto.randomUUID();
+  // Non-Telegram inbox records don't prove which console or pairing admitted
+  // them. Don't grant team access to an unbound replay on a different gateway.
+  private readonly liveTeamScopes = new WeakMap<InboundMessage, string>();
   private readonly teamTasks = new Map<
     number,
     { controller: AbortController; promise: Promise<void> }
@@ -280,15 +290,28 @@ export class Relay {
   }
 
   startTeamTask(request: TeamTaskRequest): boolean {
-    if (this.stopped || this.harnessControl.isSwitching || !this.bot.enabled)
+    if (
+      this.stopped ||
+      this.harnessControl.isSwitching ||
+      !this.bot.enabled ||
+      this.teamTasks.has(request.id) ||
+      !teamOwner(
+        this.store,
+        this.options.teamPeers?.() ?? [],
+        request,
+        this.bot.name,
+      )
+    )
       return false;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, this.shutdown.signal]);
-    const promise = this.runTeamTaskAsync(request, controller, signal).finally(
-      () => {
+    const promise = this.runTeamTaskAsync(request, signal)
+      .catch(() => {
+        this.log.error("Team result could not be recorded; not retried.");
+      })
+      .finally(() => {
         this.teamTasks.delete(request.id);
-      },
-    );
+      });
     this.teamTasks.set(request.id, { controller, promise });
     return true;
   }
@@ -297,59 +320,83 @@ export class Relay {
     this.teamTasks.get(id)?.controller.abort();
   }
 
-  deliverTeamResult(origin: TeamOrigin, text: string) {
-    this.store.enqueue(
-      this.bot.name,
-      origin.chatId,
-      text,
-      undefined,
-      this.now(),
-      undefined,
-      this.isTelegram && origin.chatId.startsWith("-") && origin.senders?.length
-        ? [...origin.senders]
-        : undefined,
-      origin.channel,
-      origin.threadId,
-      this.isWhatsApp ? "markdown" : undefined,
-    );
-    if (!this.stopped) void this.flush();
+  private get teamScope() {
+    if (this.isTelegram) return this.channel.telegramBotId;
+    if (this.isWhatsApp) return this.channel.whatsappScope;
+    if (this.channel.id === "console") return this.consoleScope;
   }
 
-  private deliverToOrigin(origin: TeamOrigin, text: string) {
-    const target =
-      origin.bot === this.bot.name
-        ? this
-        : this.options
-            .teamPeers?.()
-            .find(({ botConfig }) => botConfig.name === origin.bot);
-    if (target) {
-      target.deliverTeamResult(origin, text);
-      return;
-    }
-    this.store.enqueue(
-      origin.bot,
-      origin.chatId,
-      text,
-      undefined,
+  acceptsTeamOrigin(origin: TeamOrigin) {
+    const { bot, channel, chatId, threadId, senders, scope, sessionRowId } =
+      origin;
+    if (
+      this.stopped ||
+      this.harnessControl.isSwitching ||
+      !this.bot.enabled ||
+      bot !== this.bot.name ||
+      channel !== this.channel.id ||
+      !scope ||
+      scope !== this.teamScope ||
+      !sessionRowId ||
+      !senders?.length ||
+      (threadId !== undefined &&
+        (channel !== "telegram" ||
+          !Number.isSafeInteger(threadId) ||
+          threadId <= 0))
+    )
+      return false;
+    const key = topicKey(chatId, threadId);
+    const chat = this.chats.get(key);
+    if (
+      chat?.forceRotate ||
+      chat?.handoff ||
+      chat?.cancelled ||
+      this.store.activeSession(bot, key)?.id !== sessionRowId
+    )
+      return false;
+    if (channel === "telegram" && TELEGRAM_GROUP_ID.test(chatId))
+      return senders.every(this.allowedTelegramUser);
+    if (senders.length !== 1 || senders[0] !== chatId) return false;
+    if (channel === "telegram") return this.allowedTelegramUser(chatId);
+    if (channel === "whatsapp") return this.allowedWhatsAppOwner(chatId);
+    return channel === "console" && chatId === "console";
+  }
+
+  private cancelTeamWork(chat: ChatState) {
+    chat.team?.tool.end();
+    const peers = this.options.teamPeers?.() ?? [];
+    const open = this.store
+      .listTeamTasks(this.bot.name, chat.chatId, chat.threadId, "open")
+      .filter(
+        (row) =>
+          row.requester_channel === chat.channel &&
+          row.requester_scope === this.teamScope,
+      );
+    for (const row of open)
+      cancelTeamTaskTree(this.store, peers, row.id, this.now());
+    const pending = this.store.run(
+      `UPDATE outbox SET state='failed', result='No longer active', updated_at=?
+        WHERE bot=? AND chat_id=? AND thread_id IS ? AND channel=?
+          AND state='pending' AND team_task_id IS NOT NULL`,
       this.now(),
-      undefined,
-      origin.senders?.length ? [...origin.senders] : undefined,
-      origin.channel,
-      origin.threadId,
+      this.bot.name,
+      chat.chatId,
+      chat.threadId ?? null,
+      chat.channel,
     );
+    return open.length > 0 || !!pending.changes;
   }
 
   private async runTeamTaskAsync(
     request: TeamTaskRequest,
-    controller: AbortController,
     signal: AbortSignal,
   ) {
+    let outcome: { result: string } | { error: string };
     try {
       const { text, hitOutputLimit } = await this.sessions.teamTask(
         request,
         signal,
       );
-      if (controller.signal.aborted || this.shutdown.signal.aborted) return;
       const parts = [text.slice(0, MAX_TEAM_TEXT)];
       if (hitOutputLimit)
         parts.push(
@@ -357,40 +404,25 @@ export class Relay {
         );
       if (text.length > MAX_TEAM_TEXT)
         parts.push("(Reply truncated to 12,000 characters.)");
-      const reply = parts.join("\n\n");
-      if (
-        !this.store.completeTeamTask(
-          request.id,
-          "done",
-          { result: reply },
-          this.now(),
-        )
-      )
-        return;
-      this.deliverToOrigin(
-        request.origin,
-        `Teammate ${this.bot.name} (task #${request.id}):\n\n${reply}`,
-      );
+      outcome = { result: parts.join("\n\n") };
     } catch (error) {
-      if (controller.signal.aborted || this.shutdown.signal.aborted) return;
-      const detail =
-        error instanceof Error && error.message
-          ? error.message
-          : "Teammate could not complete the task.";
-      if (
-        !this.store.completeTeamTask(
-          request.id,
-          "failed",
-          { error: detail },
-          this.now(),
-        )
-      )
-        return;
-      this.deliverToOrigin(
-        request.origin,
-        `Teammate ${this.bot.name} failed task #${request.id}.`,
-      );
+      // A provider exception may echo the prompt or credentials.
+      outcome = {
+        error:
+          error instanceof Error && error.message === "No completed team reply."
+            ? error.message
+            : "Teammate could not complete the task.",
+      };
     }
+    if (!signal.aborted)
+      finishTeamTask(
+        this.store,
+        this.options.teamPeers?.() ?? [],
+        request,
+        this.bot.name,
+        outcome,
+        this.now(),
+      );
   }
 
   private get taskAbort() {
@@ -1204,6 +1236,10 @@ export class Relay {
       if (!admit(message)) return;
       this.automatic.capture(message);
     }
+    if (this.bot.teams.length && !this.isTelegram) {
+      const scope = this.teamScope;
+      if (scope) this.liveTeamScopes.set(message, scope);
+    }
     this.queueMessage(chat, message);
   }
 
@@ -1546,6 +1582,21 @@ export class Relay {
           this.deliveries,
           (chatId, id, text) =>
             this.automatic.recordCronDelivery(channelId, chatId, id, text),
+          (delivery) =>
+            teamDeliveryCurrent(this.store, delivery, (origin, target) => {
+              const bots =
+                this.options.allBots ??
+                this.options.teamPeers?.().map((p) => p.botConfig);
+              return (
+                this.acceptsTeamOrigin(origin) &&
+                !!bots?.some(
+                  (bot) =>
+                    bot.enabled &&
+                    bot.name === target &&
+                    this.bot.teams.some((tag) => bot.teams.includes(tag)),
+                )
+              );
+            }),
         );
         if (result.offline && !this.stopped) {
           clearTimeout(this.retryTimer);
@@ -1810,12 +1861,7 @@ export class Relay {
         return;
       }
       case "stop": {
-        const openTeamTasks = this.store.listTeamTasks(
-          this.bot.name,
-          chat.chatId,
-          chat.threadId,
-          "open",
-        );
+        const cancelledTeamWork = this.cancelTeamWork(chat);
         const busy = !!(
           chat.turn ||
           chat.setup ||
@@ -1824,7 +1870,7 @@ export class Relay {
           chat.draining ||
           chat.queue.length ||
           chat.approval ||
-          openTeamTasks.length
+          cancelledTeamWork
         );
         chat.cancelled = true;
         chat.pendingSelections.clear();
@@ -1832,12 +1878,6 @@ export class Relay {
         chat.forceRotate = false;
         chat.files?.tool.end();
         chat.reactions?.end();
-        chat.team?.tool.end();
-        if (openTeamTasks.length) {
-          const peers = this.options.teamPeers?.() ?? [];
-          for (const row of openTeamTasks)
-            cancelTeamTaskTree(this.store, peers, row.id, this.now());
-        }
         this.transitionInbox(chat.queue, "queued", "done");
         chat.queue.length = 0;
         chat.stopTyping?.();
@@ -1855,6 +1895,7 @@ export class Relay {
         return;
       }
       case "new":
+        this.cancelTeamWork(chat);
         chat.forceRotate = true;
         if (chat.turn || chat.draining)
           reply("A new session will start after the current turn.");
@@ -2239,17 +2280,21 @@ export class Relay {
         })();
         return reactionDelivery;
       });
+      const scope = this.teamScope;
       if (
+        scope &&
+        !chat.forceRotate &&
         batch.every(
           (message) =>
             !message.forwarded &&
             !message.unsupported &&
-            (message.channel === "console" ||
-              (message.channel === "telegram" &&
-                this.allowedTelegramUser(message.senderId)) ||
-              (message.channel === "whatsapp" &&
-                message.senderId === message.chatId &&
-                this.allowedWhatsAppOwner(message.senderId))),
+            (message.channel === "telegram"
+              ? message.telegramBotId === scope &&
+                this.allowedTelegramUser(message.senderId)
+              : this.liveTeamScopes.get(message) === scope &&
+                (message.channel === "console" ||
+                  (message.senderId === message.chatId &&
+                    this.allowedWhatsAppOwner(message.senderId)))),
         )
       )
         chat.team?.tool.begin([this.bot.name], {
@@ -2257,7 +2302,9 @@ export class Relay {
           chatId: chat.chatId,
           threadId: chat.threadId,
           channel: chat.channel,
-          senders: chat.batchSenders,
+          senders: [...(chat.batchSenders ?? [])].sort(),
+          sessionRowId: row.id,
+          scope,
         });
       cronContext?.markSeen();
       if (telegramSignal) {

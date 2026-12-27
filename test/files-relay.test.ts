@@ -12,6 +12,7 @@ test("the outbox forwards the stored topic on Telegram text replies", async () =
     thread_id: 7,
     telegram_sender_ids: "10",
     schedule_id: null,
+    team_task_id: null,
     channel: "telegram",
     text: "ok",
     reply_to: null,

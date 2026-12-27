@@ -230,6 +230,8 @@ export interface TeamTaskRow {
   requester_thread_id: number | null;
   requester_channel: ChannelId;
   requester_senders: string | null;
+  requester_session: number | null;
+  requester_scope: string | null;
   target_bot: string;
   task: string;
   path: string;
@@ -454,6 +456,39 @@ export class Store {
       )
     )
       this.db.exec("ALTER TABLE outbox ADD COLUMN wa_format TEXT");
+    for (const [name, type] of Object.entries({
+      requester_session: "INTEGER",
+      requester_scope: "TEXT",
+    }))
+      if (
+        !this.get(
+          "SELECT 1 FROM pragma_table_info('team_tasks') WHERE name=?",
+          name,
+        )
+      )
+        this.db.exec(`ALTER TABLE team_tasks ADD COLUMN ${name} ${type}`);
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='team_task_id'",
+      )
+    )
+      transaction(this.db, () => {
+        this.db.exec("ALTER TABLE outbox ADD COLUMN team_task_id INTEGER");
+        // Old deliveries have no session or gateway proof. Quarantine exact
+        // legacy results only; never infer a deliverable ID from message text.
+        this
+          .run(`UPDATE outbox SET state='failed', result='Unverified legacy team delivery'
+          WHERE state='pending' AND schedule_id IS NULL AND EXISTS (
+            SELECT 1 FROM team_tasks t WHERE t.bot=outbox.bot
+              AND t.requester_chat_id=outbox.chat_id AND t.requester_thread_id IS outbox.thread_id
+              AND outbox.text IN (
+                'Teammate ' || t.target_bot || ' (task #' || t.id || '):' || char(10,10) || t.result,
+                'Teammate ' || t.target_bot || ' failed task #' || t.id || '.'
+              ))`);
+      });
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS outbox_team_task ON outbox(team_task_id) WHERE team_task_id IS NOT NULL",
+    );
     const columns = turnColumns(this.db);
     for (const [name, type] of Object.entries(TELEMETRY_COLUMNS))
       if (!columns.has(name))
@@ -1042,6 +1077,8 @@ export class Store {
     threadId?: number;
     channel: ChannelId;
     senders?: readonly string[];
+    sessionRowId?: number;
+    scope?: string;
     targetBot: string;
     task: string;
     path: readonly string[];
@@ -1052,15 +1089,17 @@ export class Store {
       this.run(
         `INSERT INTO team_tasks (
           bot, requester_bot, requester_chat_id, requester_thread_id,
-          requester_channel, requester_senders, target_bot, task, path,
+          requester_channel, requester_senders, requester_session, requester_scope, target_bot, task, path,
           parent_task_id, state, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
         input.originBot,
         input.requesterBot,
         input.chatId,
         input.threadId ?? null,
         input.channel,
         input.senders?.length ? JSON.stringify(input.senders) : null,
+        input.sessionRowId ?? null,
+        input.scope ?? null,
         input.targetBot,
         input.task,
         JSON.stringify(input.path),

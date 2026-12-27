@@ -12,9 +12,9 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { ChannelId } from "./channels/channel.js";
 import type { BotConfig } from "./config.js";
-import type { Store } from "./store.js";
+import type { Store, TeamTaskRow } from "./store.js";
+import { MAX_HOPS, sameOrigin, teamOwner } from "./team-delivery.js";
 
-const MAX_HOPS = 3;
 const MAX_CALLS = 4;
 const MAX_OPEN_TASKS = 16;
 export const MAX_TEAM_TEXT = 12_000;
@@ -25,12 +25,15 @@ export interface TeamOrigin {
   chatId: string;
   threadId?: number;
   channel: ChannelId;
-  senders?: readonly string[];
+  senders: readonly string[];
+  sessionRowId: number;
+  scope: string;
 }
 
 export interface TeamTaskRequest {
   id: number;
   task: string;
+  parentTaskId?: number;
   path: readonly string[];
   origin: TeamOrigin;
 }
@@ -39,7 +42,8 @@ export interface TeamPeer {
   readonly botConfig: BotConfig;
   startTeamTask(request: TeamTaskRequest): boolean;
   cancelTeamTask(id: number): void;
-  deliverTeamResult(origin: TeamOrigin, text: string): void;
+  acceptsTeamOrigin(origin: TeamOrigin): boolean;
+  flush(): Promise<void>;
 }
 
 export function cancelTeamTaskTree(
@@ -65,7 +69,7 @@ export function cancelTeamTaskTree(
 const tool = {
   name: "team",
   description:
-    "Delegate work asynchronously to teammate bots sharing a team tag, check task status, or cancel an open task. No arguments (or action='list') lists available teammates and open tasks. Passing bot and task (or action='delegate') starts a background task and returns its ID immediately; the result is delivered back to this conversation when it finishes. Pass action='status' or action='cancel' with task_id to inspect or cancel a task.",
+    "Delegate work asynchronously to teammate bots sharing a team tag, check task status, or cancel an open task. No arguments (or action='list') lists available teammates and open tasks. Passing bot and task (or action='delegate') starts a background task and returns its ID immediately; direct results are delivered to the requesting chat. Inside a delegated task use status for your own sub-tasks; they are not forwarded. Pass action='status' or action='cancel' with task_id to inspect or cancel a task.",
   inputSchema: {
     type: "object" as const,
     properties: {
@@ -113,14 +117,7 @@ export class TeamTool {
 
   async call(name: string, args: Record<string, unknown>, signal: AbortSignal) {
     const turn = this.turn;
-    const allPeers = () => this.peers();
-    const teammates = () =>
-      allPeers().filter(
-        ({ botConfig }) =>
-          botConfig.enabled &&
-          botConfig.name !== this.bot.name &&
-          this.bot.teams.some((tag) => botConfig.teams.includes(tag)),
-      );
+
     const result = (text: string, isError = false) => ({
       content: [{ type: "text" as const, text }],
       ...(isError ? { isError } : {}),
@@ -136,6 +133,48 @@ export class TeamTool {
         "Use team with no arguments, bot and task, or action ('list', 'delegate', 'status', 'cancel').",
       );
 
+    const allPeers = this.peers();
+    const teammates = allPeers.filter(
+      ({ botConfig }) =>
+        botConfig.enabled &&
+        botConfig.name !== this.bot.name &&
+        this.bot.teams.some((tag) => botConfig.teams.includes(tag)),
+    );
+    if (turn.parentTaskId === undefined) {
+      const owner = allPeers.find((p) => p.botConfig.name === turn.origin.bot);
+      if (
+        !owner?.acceptsTeamOrigin(turn.origin) ||
+        turn.path.length !== 1 ||
+        turn.path[0] !== this.bot.name ||
+        turn.origin.bot !== this.bot.name
+      )
+        return fail("Team origin no longer active.");
+    } else {
+      const parent = this.store.getTeamTask(turn.parentTaskId);
+      if (
+        !parent ||
+        !teamOwner(
+          this.store,
+          allPeers,
+          {
+            id: parent.id,
+            task: parent.task,
+            path: turn.path,
+            origin: turn.origin,
+            parentTaskId: parent.parent_task_id ?? undefined,
+          },
+          this.bot.name,
+        )
+      )
+        return fail("Team task no longer active.");
+    }
+    const visible = (row: TeamTaskRow) =>
+      sameOrigin(row, turn.origin) &&
+      row.requester_bot === this.bot.name &&
+      row.parent_task_id === (turn.parentTaskId ?? null) &&
+      row.path === JSON.stringify([...turn.path, row.target_bot]) &&
+      teammates.some((p) => p.botConfig.name === row.target_bot);
+
     const action =
       typeof args.action === "string"
         ? args.action
@@ -150,7 +189,7 @@ export class TeamTool {
     if (action === "list") {
       if ("bot" in args || "task" in args || "task_id" in args)
         return fail("list takes no extra arguments.");
-      const names = teammates()
+      const names = teammates
         .map(({ botConfig }) => botConfig.name)
         .filter((name) => !turn.path.includes(name))
         .sort();
@@ -159,12 +198,14 @@ export class TeamTool {
           ? "Available teammates: " + names.join(", ")
           : "No teammates available for this turn.",
       ];
-      const open = this.store.listTeamTasks(
-        turn.origin.bot,
-        turn.origin.chatId,
-        turn.origin.threadId,
-        "open",
-      );
+      const open = this.store
+        .listTeamTasks(
+          turn.origin.bot,
+          turn.origin.chatId,
+          turn.origin.threadId,
+          "open",
+        )
+        .filter(visible);
       if (open.length)
         lines.push(
           "Open tasks: " +
@@ -180,12 +221,7 @@ export class TeamTool {
       if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1)
         return fail("Provide a valid positive integer task_id.");
       const row = this.store.getTeamTask(id);
-      if (
-        !row ||
-        row.bot !== turn.origin.bot ||
-        row.requester_chat_id !== turn.origin.chatId ||
-        (row.requester_thread_id ?? undefined) !== turn.origin.threadId
-      )
+      if (!row || !visible(row))
         return fail("No team task found with that ID for this conversation.");
       if (action === "status") {
         if (row.state === "done")
@@ -202,7 +238,7 @@ export class TeamTool {
         return result(
           `Task #${row.id} (${row.target_bot}) is already ${row.state}.`,
         );
-      cancelTeamTaskTree(this.store, allPeers(), row.id, this.now());
+      cancelTeamTaskTree(this.store, allPeers, row.id, this.now());
       return result(`Cancelled task #${row.id} for ${row.target_bot}.`);
     }
 
@@ -223,7 +259,7 @@ export class TeamTool {
       return fail(
         "Provide a teammate name and a non-empty task of at most 12000 characters.",
       );
-    const peer = teammates().find(({ botConfig }) => botConfig.name === bot);
+    const peer = teammates.find(({ botConfig }) => botConfig.name === bot);
     if (!peer) return fail("No available teammate by that name.");
     if (turn.path.includes(bot)) return fail("Team call would create a loop.");
     if (turn.path.length > MAX_HOPS)
@@ -247,6 +283,8 @@ export class TeamTool {
       threadId: turn.origin.threadId,
       channel: turn.origin.channel,
       senders: turn.origin.senders,
+      sessionRowId: turn.origin.sessionRowId,
+      scope: turn.origin.scope,
       targetBot: bot,
       task: task.trim(),
       path,
@@ -256,6 +294,7 @@ export class TeamTool {
     const started = peer.startTeamTask({
       id: row.id,
       task: row.task,
+      parentTaskId: turn.parentTaskId,
       path,
       origin: turn.origin,
     });
@@ -270,7 +309,10 @@ export class TeamTool {
     }
     turn.calls++;
     return result(
-      `Delegated task #${row.id} to ${bot} (open). The result will be delivered to this conversation when it finishes.`,
+      `Delegated task #${row.id} to ${bot} (open). ` +
+        (turn.parentTaskId === undefined
+          ? "The result will be delivered to this conversation when it finishes."
+          : "Use status for the result. It will not be forwarded to the original chat."),
     );
   }
 }

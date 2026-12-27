@@ -32,7 +32,7 @@ test("team tags must be a list of strings", () => {
 test("team tool delegates asynchronously, persists SQLite state, delivers results back, and blocks loops", async () =>
   withDir("fio-team-test-", async (dir) => {
     const store = new Store(":memory:");
-    const channel = new FakeChannel();
+    const channel = Object.assign(new FakeChannel(), { telegramBotId: "7" });
     const relays: Relay[] = [];
     function relay(
       name: string,
@@ -144,7 +144,7 @@ test("team tool delegates asynchronously, persists SQLite state, delivers result
 test("async delegation does not block the caller and supports status and cancellation", async () =>
   withDir("fio-team-cancel-", async (dir) => {
     const store = new Store(":memory:");
-    const channel = new FakeChannel();
+    const channel = Object.assign(new FakeChannel(), { telegramBotId: "7" });
     const relays: Relay[] = [];
     const alphaDir = join(dir, "alpha");
     const slowDir = join(dir, "slow");
@@ -206,7 +206,7 @@ test("async delegation does not block the caller and supports status and cancell
 test("/stop cancels open async team tasks for the conversation", async () =>
   withDir("fio-team-stop-", async (dir) => {
     const store = new Store(":memory:");
-    const channel = new FakeChannel();
+    const channel = Object.assign(new FakeChannel(), { telegramBotId: "7" });
     const relays: Relay[] = [];
     const alphaDir = join(dir, "alpha");
     const slowDir = join(dir, "slow");
@@ -251,7 +251,7 @@ test("/stop cancels open async team tasks for the conversation", async () =>
 test("failed async team task records failed state and notifies requesting conversation", async () =>
   withDir("fio-team-fail-", async (dir) => {
     const store = new Store(":memory:");
-    const channel = new FakeChannel();
+    const channel = Object.assign(new FakeChannel(), { telegramBotId: "7" });
     const relays: Relay[] = [];
     const alphaDir = join(dir, "alpha");
     const brokenDir = join(dir, "broken");
@@ -322,7 +322,10 @@ test("open team tasks are marked failed on store restart", () =>
 test("teamTask separates text emitted before and after a tool call", async () =>
   withDir("fio-team-gap-", async (dir) => {
     const store = new Store(":memory:");
-    const delivered: string[] = [];
+    const delivered = () =>
+      store
+        .all<{ text: string }>("SELECT text FROM outbox")
+        .map((row) => row.text);
     const bot = fakeBot(
       dir,
       { name: "worker", teams: ["ops"], channel: undefined },
@@ -338,9 +341,8 @@ test("teamTask separates text emitted before and after a tool call", async () =>
       botConfig: fakeBot(dir, { name: "lead", teams: ["ops"] }),
       startTeamTask: () => false,
       cancelTeamTask: () => {},
-      deliverTeamResult: (_origin: unknown, text: string) => {
-        delivered.push(text);
-      },
+      acceptsTeamOrigin: () => true,
+      async flush() {},
     };
     const relay = new Relay({
       bot,
@@ -351,29 +353,37 @@ test("teamTask separates text emitted before and after a tool call", async () =>
     });
     try {
       await relay.start();
+      const origin = {
+        bot: "lead",
+        chatId: "console",
+        channel: "console",
+        scope: "test",
+        senders: ["console"],
+        sessionRowId: 1,
+      } as const;
       const row = store.createTeamTask({
         originBot: "lead",
         requesterBot: "lead",
-        chatId: "1",
-        channel: "console",
+        ...origin,
         targetBot: "worker",
         task: "check status",
         path: ["lead", "worker"],
         now: Date.now(),
       });
-      assert.equal(
-        relay.startTeamTask({
-          id: row.id,
-          task: row.task,
-          path: ["lead", "worker"],
-          origin: { bot: "lead", chatId: "1", channel: "console" },
-        }),
-        true,
-      );
+      const request = {
+        id: row.id,
+        task: row.task,
+        path: ["lead", "worker"],
+        origin,
+      };
+      assert.equal(relay.startTeamTask(request), true);
+      assert.equal(relay.startTeamTask(request), false);
       await relay.idle();
+      assert.equal(relay.startTeamTask(request), false);
+      assert.equal(prompts(dir).length, 1);
       assert.equal(store.getTeamTask(row.id)?.state, "done");
       assert.equal(store.getTeamTask(row.id)?.result, "Checking...\n\nDone.");
-      assert.deepEqual(delivered, [
+      assert.deepEqual(delivered(), [
         `Teammate worker (task #${row.id}):\n\nChecking...\n\nDone.`,
       ]);
     } finally {
@@ -400,19 +410,24 @@ test("team replies preserve output-limited text and report truncation in deliver
     await t.test(name, async () =>
       withDir("fio-team-reply-", async (dir) => {
         const store = new Store(":memory:");
-        const delivered: string[] = [];
+        const delivered = () =>
+          store
+            .all<{ text: string }>("SELECT text FROM outbox")
+            .map((row) => row.text);
         const origin = {
           bot: "lead",
-          chatId: "1",
+          chatId: "console",
           channel: "console",
+          scope: "test",
+          senders: ["console"],
+          sessionRowId: 1,
         } as const;
         const lead = {
           botConfig: fakeBot(dir, { name: "lead", teams: ["ops"] }),
           startTeamTask: () => false,
           cancelTeamTask: () => {},
-          deliverTeamResult: (_origin: unknown, reply: string) => {
-            delivered.push(reply);
-          },
+          acceptsTeamOrigin: () => true,
+          async flush() {},
         };
         const worker = new Relay({
           bot: fakeBot(
@@ -441,14 +456,14 @@ test("team replies preserve output-limited text and report truncation in deliver
           const status = await team.call("team", { task_id: 1 }, signal);
           if (expected === null) {
             assert.equal(row?.state, "failed");
-            assert.deepEqual(delivered, ["Teammate worker failed task #1."]);
+            assert.deepEqual(delivered(), ["Teammate worker failed task #1."]);
             assert.equal(
               status.content[0]?.text,
               "Task #1 (worker): failed. No completed team reply.",
             );
           } else {
             assert.equal(row?.state, "done");
-            assert.deepEqual(delivered, [
+            assert.deepEqual(delivered(), [
               `Teammate worker (task #1):\n\n${expected}`,
             ]);
             assert.equal(
