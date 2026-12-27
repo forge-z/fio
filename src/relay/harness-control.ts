@@ -1,3 +1,4 @@
+import { HarnessRecovery } from "./fallback.js";
 import { panelRows } from "./panel.js";
 import type { Channel, InboundMessage } from "../channels/channel.js";
 import {
@@ -74,7 +75,11 @@ export class HarnessController {
   private waHarnessConfirmGen = 0;
   private cancelSwitch?: () => void;
 
-  constructor(private readonly host: HarnessHost) {}
+  readonly recovery: HarnessRecovery;
+
+  constructor(private readonly host: HarnessHost) {
+    this.recovery = new HarnessRecovery(host);
+  }
 
   get activeConfirm() {
     return this.waHarnessConfirm;
@@ -100,6 +105,7 @@ export class HarnessController {
   }
 
   clearMenusAfterSwitch() {
+    this.recovery.clear();
     this.switchGeneration++;
     this.clearWhatsAppHarnessConfirm();
   }
@@ -119,6 +125,10 @@ export class HarnessController {
     previousInputId?: string,
   ) {
     const sub = parseWhatsAppHarnessSubcommand(args);
+    if (sub.kind === "recovery") {
+      this.clearWhatsAppHarnessConfirm();
+      return this.recovery.show(chat);
+    }
     if (sub.kind === "cancel") {
       const had = this.clearWhatsAppHarnessConfirm();
       this.host.say(
@@ -170,7 +180,7 @@ export class HarnessController {
                   )
                 : sub.kind === "current"
                   ? currentHarness({ ...options, telegram: true })
-                  : "Usage: /harness [list | current | use <name> | cancel]";
+                  : "Usage: /harness [list | current | recovery | use <name> | cancel]";
             if (
               this.host.isStopped() ||
               !this.host.allowedWhatsAppOwner(chat.chatId)
@@ -382,6 +392,7 @@ export class HarnessController {
     guard?: () => boolean,
     onSwitched?: () => void,
   ) {
+    if (/^recovery$/i.test(args)) return this.recovery.show(chat);
     const control = this.host.options.harness;
     if (!control) {
       this.host.say(
@@ -434,7 +445,7 @@ export class HarnessController {
                       ...options,
                       telegram: this.host.isTelegram(),
                     })
-                  : "Usage: /harness [list | current | use <name>]",
+                  : "Usage: /harness [list | current | recovery | use <name>]",
             );
           } catch (error) {
             reportError(error);

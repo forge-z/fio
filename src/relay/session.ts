@@ -73,6 +73,7 @@ export interface SessionHost {
     chat?: Pick<ChatState, "channel" | "threadId" | "chatId">,
   ): SkillsConfig | undefined;
   harnessAuthDir(): string | undefined;
+  quotaNotice(chat: ChatState, rowId?: number): string | undefined;
   say(chat: ChatState, text: string): number;
   trimChats(keep?: ChatState): void;
   trackChat(chat: ChatState, pending: Promise<unknown>): void;
@@ -951,6 +952,8 @@ export class SessionController {
         );
       else lines.push("Tokens: not reported by this agent");
     }
+    const quotaNotice = this.host.quotaNotice(chat, row?.id);
+    if (quotaNotice) lines.push(quotaNotice);
     if (chat.queue.length) lines.push(`Queued: ${chat.queue.length}`);
     if (chat.approval) lines.push("Waiting for an approval reply.");
     return lines.join("\n");

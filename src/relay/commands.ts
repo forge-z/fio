@@ -293,10 +293,10 @@ export const COMMAND_REGISTRY: readonly CommandSpec[] = [
     ownerOnlyWhatsApp: true,
     help: {
       default: [
-        "/harness [list|current|use <name>] - list or switch the bot harness (private Telegram)",
+        "/harness [list|current|recovery|use <name>] - review or switch the bot harness (private Telegram)",
       ],
       whatsapp: [
-        "/harness [list|current|use <name>] - list or switch the bot harness",
+        "/harness [list|current|recovery|use <name>] - review or switch the bot harness",
         "/harness confirm <code> | /harness cancel - confirm within 60 seconds or cancel",
       ],
     },
@@ -358,7 +358,7 @@ export function isWhatsAppControlCommand(text: string): boolean {
 /** Commands allowed during a private temporary Telegram conversation. */
 export function isTemporaryControlCommand(text: string): boolean {
   const control = text.replace(/^(\/\w+)@[\w.]+(?=\s|$)/, "$1");
-  return /^\/(?:harness(?:\s+(?:list|current|use [\w. -]+))?|forget(?:\s+.+)?|new|stop|memory(?:\s+(?:off|on|status))?|recall clear|model reset)$/i.test(
+  return /^\/(?:harness(?:\s+(?:list|current|recovery|use [\w. -]+))?|forget(?:\s+.+)?|new|stop|memory(?:\s+(?:off|on|status))?|recall clear|model reset)$/i.test(
     control,
   );
 }

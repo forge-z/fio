@@ -861,6 +861,37 @@ async function relayFor(dir: string, w: ReturnType<typeof world>) {
   };
 }
 
+test("/harness recovery reviews local accounts without probing, switching or prompting", async () => {
+  await withDir("fio-recovery-", async (dir) => {
+    const w = world(dir);
+    const r = await relayFor(dir, w);
+    try {
+      await r.channel.push("/harness recovery");
+      await r.relay.idle();
+      const review = r.channel.texts()[0]!;
+      assert.match(review, /No recent ACP quota signal/);
+      assert.match(review, /Current harness: work \(Codex\)/);
+      assert.match(
+        review,
+        /not checked\): personal \(Claude Code\), pocket \(Pi\)/,
+      );
+      assert.match(review, /billing.*history.*memory/);
+      assert.doesNotMatch(review, /profile:|FIO_PROFILE|Validated/);
+      assert.ok(!review.includes(WORK) && !review.includes(dir));
+      await r.channel.push("/harness recovery use claude");
+      await r.relay.idle();
+      assert.match(r.channel.texts().at(-1)!, /Usage: \/harness/);
+      assert.equal(r.restarts(), 0);
+      assert.equal(readFileSync(w.file, "utf8"), w.yaml);
+      assert.equal(existsSync(join(dir, "claude-cli.log")), false);
+      for (const name of ["codex", "claude", "pi"])
+        assert.deepEqual(w.log(name), []);
+    } finally {
+      await r.close();
+    }
+  });
+});
+
 test("Telegram /harness is refused on a bot shared by several authorized users", async () => {
   await withDir("fio-switch-shared-", async (dir) => {
     const w = world(dir, {
@@ -874,10 +905,14 @@ test("Telegram /harness is refused on a bot shared by several authorized users",
     try {
       await r.channel.push("/harness", "42");
       await r.channel.waitFor(/one authorized user.*fio setup harness/s);
+      await r.channel.push("/harness recovery", "42");
       await r.channel.push("/harness use claude", "42");
       await r.relay.idle();
       await r.relay.flush();
-      assert.doesNotMatch(r.channel.texts().join("\n"), /claude|pi|Validated/i);
+      assert.doesNotMatch(
+        r.channel.texts().join("\n"),
+        /claude|pi|Validated|Manual recovery/i,
+      );
       assert.equal(r.restarts(), 0);
       assert.equal(readFileSync(w.file, "utf8"), w.yaml);
     } finally {
@@ -3579,6 +3614,10 @@ for (const mode of [
         if (!["stale", "ordinaryChanged"].includes(mode))
           writeFileSync(join(dir, "opencode.offline"), "offline");
         if (mode === "typed") {
+          await say("/harness recovery");
+          assert.match(r.channel.sent.at(-1)!.text, /Temporary context active/);
+          assert.equal(r.log("opencode").length, before);
+          assert.equal(r.restarts(), 1);
           await say("/harness use codex");
           await until(() => r.restarts() === 2, "typed switch");
         } else
@@ -3742,6 +3781,10 @@ test("WA harness hot switch, stale confirmation, expiry, replay and cancellation
       assert.match(await h.say("/harness list"), /personal/);
       assert.match(await h.say("/harness current"), /work/);
       let confirm = await ask();
+      assert.match(await h.say("/harness recovery"), /Manual recovery/);
+      assert.match(await h.say(confirm), /No pending harness switch/);
+      assert.equal(readFileSync(w.file, "utf8"), w.yaml);
+      confirm = await ask();
       await h.say("/status");
       await h.say(confirm);
       assert.equal(readFileSync(w.file, "utf8"), w.yaml);

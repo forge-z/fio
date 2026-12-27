@@ -271,6 +271,33 @@ function buildPickerOptions(
   };
 }
 
+/** Local inventory only. Unlike the picker, do not run login checks to
+ * discover unbound defaults, validate targets or claim they have quota. */
+export function recoveryInventory(options: SwitchOptions, running: BotConfig) {
+  const loaded = load(options);
+  const { catalog, config, index, current } = loaded;
+  const configured = config.bots[index];
+  if (
+    harnessChanged(running, configured, options.accountsDir ?? config.dataDir)
+  )
+    throw new HarnessSwitchError(
+      "The running harness differs from the configuration. Check /status and fio setup before switching.",
+    );
+  assertNoCustomAgentEnv(configured, catalog);
+  const others = buildPickerOptions(loaded).options.filter((o) => !o.current);
+  const labels = others.slice(0, 8).map((o) => {
+    const name = currentHarnessChoice(catalog, o.key)?.harnessLabel;
+    return name && name !== o.label ? `${o.label} (${name})` : o.label;
+  });
+  if (others.length > labels.length) labels.push("…");
+  return [
+    formatTelegramCurrentHarness(catalog, current),
+    labels.length
+      ? `Other configured accounts (not checked): ${labels.join(", ")}`
+      : "No other configured accounts found locally.",
+  ].join("\n");
+}
+
 export async function harnessPickerChoicesAsync(
   options: SwitchOptions,
 ): Promise<HarnessPickerState> {
