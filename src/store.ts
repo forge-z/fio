@@ -388,6 +388,7 @@ export class Store {
       kind: "TEXT NOT NULL DEFAULT 'reminder' CHECK(kind IN ('agent','reminder'))",
       model: "TEXT",
       effort: "TEXT",
+      window_json: "TEXT",
     }))
       if (
         !this.get(
@@ -404,6 +405,12 @@ export class Store {
       this.db.exec(
         "ALTER TABLE schedules ADD COLUMN paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1))",
       );
+    if (
+      !this.get(
+        "SELECT 1 FROM pragma_table_info('outbox') WHERE name='window_bot_id'",
+      )
+    )
+      this.db.exec("ALTER TABLE outbox ADD COLUMN window_bot_id TEXT");
     if (
       !this.get(
         "SELECT 1 FROM pragma_table_info('outbox') WHERE name='schedule_id'",

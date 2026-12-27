@@ -8,7 +8,11 @@ import {
   removeCronCorrection,
 } from "../memory/cron-corrections.js";
 import { transaction, type Store } from "../store.js";
+import { planWindow, type WindowPlan } from "../schedule/daily-window.js";
 import {
+  approveWindow,
+  deliveryNotice,
+  pauseWindow,
   createSchedule,
   digest,
   listSchedules,
@@ -38,6 +42,8 @@ type Target = { id: number; hash: string };
 type Action =
   | { action: "list"; page: number }
   | { action: "detail"; target?: Target }
+  | { action: "window"; watch: boolean }
+  | { action: "approveWindow"; plan: WindowPlan; text: string }
   | { action: "pick"; step: TimeStep; agent?: boolean }
   | { action: "time"; timing: Timing }
   | { action: "create"; timing: Timing; text: string }
@@ -72,7 +78,7 @@ interface Menu {
   page: number;
   target?: Target;
   creatingAgent?: boolean;
-  prompt?: Timing | "edit" | keyof Choices;
+  prompt?: Timing | "edit" | "window" | "watch" | keyof Choices;
   actions: Record<string, Action>;
 }
 
@@ -253,6 +259,18 @@ function scheduleLabels(schedules: Schedule[], timeZone: string) {
   });
 }
 
+function windowReview(plan: WindowPlan, zone: string, text: string) {
+  return [
+    `Daily ${plan.clock} inclusive · ${zone} · ${plan.slots.length} total slots left`,
+    `First: ${new Date(plan.slots[0]).toISOString()} · Expires: ${new Date(plan.expires).toISOString()}`,
+    "Missed slots count. No replay or renewal.",
+    plan.notices !== undefined
+      ? `Only new failed or uncertain scheduled deliveries in this chat. Up to ${plan.notices} fixed notices left. No agent. Notice:`
+      : "Each slot can start a paid, fresh agent session with the bot defaults, workspace and native tools. No Fio MCP or ACP permission grants. Prompt:",
+    text,
+  ].join("\n");
+}
+
 function render(
   store: Store,
   scope: Scope,
@@ -305,6 +323,29 @@ function render(
   };
   let notice = "";
   if (reply !== undefined) {
+    if (prompt === "watch" || prompt === "window") {
+      const watch = prompt === "watch";
+      const match = /^(\S+)\s+([1-9]\d{0,2})(?:\s*\|\s*(.+))?$/s.exec(
+        reply.trim(),
+      );
+      const plan =
+        match && planWindow(match[1], Number(match[2]), zone, now, watch);
+      if (!match || !plan || watch === !!match[3])
+        throw new ScheduleError(
+          "Invalid grid, total or prompt. Check the example and limits, then reply again.",
+        );
+      const text = watch ? deliveryNotice : match[3];
+      validateText(text);
+      rows.push([
+        add(watch ? "Enable delivery watch" : "Approve agent window", {
+          action: "approveWindow",
+          plan,
+          text,
+        }),
+        back(list),
+      ]);
+      return `Approve in this private chat?\n${windowReview(plan, zone, text)}`;
+    }
     validateText(reply);
     if (prompt === "model" || prompt === "effort") {
       rows.push([
@@ -343,6 +384,21 @@ function render(
       delete menu.creatingAgent;
       menu.page = action.page;
       row = undefined;
+      break;
+    case "window":
+      menu.prompt = action.watch ? "watch" : "window";
+      rows.push([back(list)]);
+      return `${promptHeader}Reply directly with a daily grid and total slots${action.watch ? "" : " | prompt"}. Example:\n07:00-22:00/30m 31${action.watch ? "" : " | Summarize briefing.txt"}\n${zone} · Same day, aligned endpoints, 30/60/120 minutes. ${action.watch ? "One full grid at most; must finish within 24 hours." : "Up to 30 full grids or 930 slots, whichever is less."}`;
+    case "approveWindow":
+      row = approveWindow(
+        store,
+        scope,
+        menu.botId,
+        action.plan,
+        action.text,
+        now,
+      );
+      notice = "Window approved.";
       break;
     case "pick": {
       if (action.agent) menu.creatingAgent = true;
@@ -426,7 +482,9 @@ function render(
             row.kind === "agent" ? "Agent task updated." : "Reminder updated.";
           break;
         case "toggle":
-          row = updateSchedule(store, scope, id, { paused: !row.paused }, now);
+          row = row.window
+            ? pauseWindow(store, scope, id, !row.paused, now)
+            : updateSchedule(store, scope, id, { paused: !row.paused }, now);
           break;
         case "history": {
           const history = scheduleHistory(store, scope, id);
@@ -510,6 +568,29 @@ function render(
   }
 
   if (row) {
+    if (row.window) {
+      if (row.window.botId !== menu.botId) throw new ScheduleError(expired);
+      menu.target = capture(row);
+      rows.push(
+        [
+          add(row.paused ? "Reapprove remaining slots" : "Pause", {
+            action: "toggle",
+          }),
+        ],
+        [
+          add("History", { action: "history" }),
+          add("Delete…", { action: "delete" }),
+        ],
+        [back(list)],
+      );
+      return [
+        notice,
+        `${row.window.notices ? "Delivery watch" : "Agent window"} #${row.id} · ${row.paused ? "Paused" : "Active"} · this private chat`,
+        windowReview(row.window, row.timezone!, row.text),
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
     const isAgent = row.kind === "agent";
     const [correction] = isAgent
       ? listCronCorrections(store.db, scope.bot, scope.chat_id, row.id)
@@ -591,6 +672,10 @@ function render(
       add("Create agent task", { ...pick, agent: true }),
     ],
     [
+      add("Daily agent window", { action: "window", watch: false }),
+      add("Watch deliveries", { action: "window", watch: true }),
+    ],
+    [
       add("Recent runs", { action: "recent" }),
       add("Close", { action: "close" }),
     ],
@@ -668,6 +753,11 @@ export async function cronMenu(
           reply?.messageId !== menu.messageId ||
           reply.botId !== botId ||
           !reply.text
+        )
+          throw new ScheduleError(expired);
+        if (
+          (menu.prompt === "window" || menu.prompt === "watch") &&
+          (message.forwarded || message.unsupported || message.hasBlockquote)
         )
           throw new ScheduleError(expired);
         input = message.text;
