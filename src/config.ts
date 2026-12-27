@@ -1252,6 +1252,7 @@ export function inspectConfig(
     "profiles",
     "credentials",
     ".restart",
+    ".workflows",
     "readiness.json",
     "web.json",
     "executor-cli",
