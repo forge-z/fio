@@ -24,6 +24,7 @@ import { containsCredential } from "../memory/entries.js";
 import { ScheduledOutput } from "../schedule/agent-output.js";
 import {
   claimAgentRun,
+  claimWindow,
   cronCommand,
   digest,
   enqueueDue,
@@ -119,7 +120,16 @@ export class ScheduleController {
       );
     }
     if (this.host.isTelegram() || this.host.isWhatsApp()) {
-      this.releaseScheduler = openScheduler(this.host.store, this.scheduleBot);
+      this.releaseScheduler = openScheduler(
+        this.host.store,
+        this.scheduleBot,
+        this.host.isTelegram()
+          ? {
+              botId: this.host.channel.telegramBotId,
+              allowed: (id) => this.host.allowedTelegramUser(id),
+            }
+          : undefined,
+      );
       this.host.store.run(
         "DELETE FROM schedule_grants WHERE bot=?",
         this.scheduleBot,
@@ -342,12 +352,24 @@ export class ScheduleController {
               );
               this.unrecordedRun = undefined;
             }
-            const run = claimAgentRun(
-              this.host.store,
-              this.scheduleBot,
-              this.host.now(),
-              this.host.bot.smartCronTimeoutMinutes,
-            );
+            const botId = this.host.channel.telegramBotId;
+            const run =
+              claimAgentRun(
+                this.host.store,
+                this.scheduleBot,
+                this.host.now(),
+                this.host.bot.smartCronTimeoutMinutes,
+              ) ??
+              (this.host.isTelegram() &&
+                botId &&
+                claimWindow(
+                  this.host.store,
+                  this.scheduleBot,
+                  botId,
+                  this.host.now(),
+                  (id) => this.host.allowedTelegramUser(id),
+                  this.host.bot.smartCronTimeoutMinutes,
+                ));
             if (!run) break;
             const outcome = await this.executeTask(run);
             const completedAt = this.host.now();
@@ -384,8 +406,13 @@ export class ScheduleController {
   private async executeTask(
     run: Omit<AgentRun, "id">,
   ): Promise<AgentRunOutcome> {
+    const window = run.windowBotId !== undefined;
     const allowed = () =>
-      !this.host.isStopped() && this.host.allowedSchedule(run.chat_id);
+      !this.host.isStopped() &&
+      this.host.allowedSchedule(run.chat_id) &&
+      (!window ||
+        (this.host.isTelegram() &&
+          this.host.channel.telegramBotId === run.windowBotId));
     const unavailable = (): AgentRunOutcome =>
       this.host.isStopped()
         ? { interrupted: true, error: "Task interrupted during shutdown." }
@@ -405,17 +432,27 @@ export class ScheduleController {
     const withNotice = (error: string) =>
       notice ? error + "\n\n" + notice : error;
     const output = new ScheduledOutput();
+    let refused = false;
     try {
       agent = await AcpAgent.start({
         ...this.host.agentProcess(),
         // Never forward adapter diagnostics, which may contain the prompt.
         log: { info() {}, warn() {}, error() {} },
         signal: controller.signal,
-        sessionMode: scheduledPermissionModes(this.host.bot.agent),
-        onPermission: async (request) =>
-          (!controller.signal.aborted && allowed()
-            ? approvePermission(request)
-            : undefined) ?? denyPermission(request),
+        sessionMode: window
+          ? undefined
+          : scheduledPermissionModes(this.host.bot.agent),
+        onPermission: async (request) => {
+          if (window) {
+            refused = true;
+            return denyPermission(request);
+          }
+          return (
+            (!controller.signal.aborted && allowed()
+              ? approvePermission(request)
+              : undefined) ?? denyPermission(request)
+          );
+        },
         choices: {
           model: run.model ?? this.host.bot.agent.model,
           effort: run.effort ?? this.host.bot.agent.effort,
@@ -428,14 +465,16 @@ export class ScheduleController {
       const { signal } = controller;
       signal.throwIfAborted();
       phase = "MCP setup";
-      const resolved = await Promise.race([
-        this.host.mcpServers(agent, undefined, signal),
-        new Promise<never>((_, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason), {
-            once: true,
-          });
-        }),
-      ]);
+      const resolved = window
+        ? { servers: [], notice: undefined }
+        : await Promise.race([
+            this.host.mcpServers(agent, undefined, signal),
+            new Promise<never>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+            }),
+          ]);
       signal.throwIfAborted();
       if (!allowed()) return unavailable();
       notice = resolved.notice;
@@ -446,14 +485,17 @@ export class ScheduleController {
         signal,
       ));
       if (!allowed()) return unavailable();
+      if (refused)
+        return { sessionId, error: "Scheduled tool permission denied." };
       // Read-only: the cron prompt is never captured as the owner's words.
-      const context = !this.host.isTelegram()
-        ? ""
-        : this.host.automatic.telegramCronRecall(
-            run.chat_id,
-            run.text,
-            run.schedule_id,
-          );
+      const context =
+        window || !this.host.isTelegram()
+          ? ""
+          : this.host.automatic.telegramCronRecall(
+              run.chat_id,
+              run.text,
+              run.schedule_id,
+            );
       const reportMissing =
         "Report any part of the task you could not complete.";
       const instruction = notice
@@ -489,7 +531,7 @@ export class ScheduleController {
         ? /^\[routine\]\n([\s\S]+)$/.exec(final)?.[1].trim()
         : undefined;
       const metadata = { sessionId, usage: response.usage };
-      if (output.denied)
+      if (refused || output.denied)
         return {
           ...metadata,
           error: withNotice("Scheduled tool permission denied."),

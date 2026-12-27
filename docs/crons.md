@@ -9,13 +9,35 @@ Open `/crons` in an authorized **private Telegram chat outside a topic**. Choose
 - **Create reminder** sends literal text without asking the model. For example, `/crons once 10 Check the draft` schedules a reminder ten minutes from now. Even the word `NOTHING` is delivered literally.
 - **Create agent task** runs instructions in a fresh session with the bot's workspace and available tools. Example: “Read briefing.txt. Report unresolved items or confirm that you found none.” Ensure the file exists and the account can read it first. Do not assume the current chat is available.
 
-Smart Cron runs, including previews and **Run now**, automatically allow ACP permission requests across harnesses when the request offers an allow option. Antigravity, Codex and Claude Code use a supported automatic approval mode when available, independently of interactive chat settings. OpenCode and Pi with MCP keep their existing harness modes. Harness, sandbox and tool restrictions can still block actions. Only schedule instructions you trust: approved tools can run commands, modify files and change external data without asking you.
+Standard Smart Cron runs (not [daily windows](#daily-windows)), including previews and **Run now**, automatically allow ACP permission requests across harnesses when the request offers an allow option. Antigravity, Codex and Claude Code use a supported automatic approval mode when available, independently of interactive chat settings. OpenCode and Pi with MCP keep their existing harness modes. Harness, sandbox and tool restrictions can still block actions. Only schedule instructions you trust: approved tools can run commands, modify files and change external data without asking you.
 
 ### Preview and repeated reports
 
 Select a task and choose **Preview**. Reminders show the literal text immediately. For agent tasks, **Confirm preview** runs the agent with real tools that can change external data. The result appears only in this chat and may be truncated. Preview leaves history, delivery tracking and the next run unchanged. If a scheduled run becomes due during Preview, it can still run afterward and repeat side effects.
 
 For Telegram monitoring tasks, put `[monitor]` alone on the first line of the prompt. The agent is instructed to start routine reports with `[routine]` on a separate line. Fio removes that marker and skips a repeat only when the same task in the same chat previously delivered the identical report with a Telegram receipt. **History** shows these skips as **Duplicate**. Alerts, changed reports, errors and **Run now** break the sequence. Classification depends on the agent following the instructions. Leave off `[monitor]` when every report matters.
+
+### Daily windows
+
+In the private Telegram `/crons` menu, choose **Daily agent window** and **Reply** to the bot's prompt, for example:
+
+```text
+07:00-22:00/30m 31 | List unresolved items in briefing.txt. If none, reply NOTHING.
+```
+
+Review the full instructions, time zone, first appointment, **total** and expiry, then tap **Approve agent window** before the first slot. Only the current private menu can approve it; the menu expires after 15 minutes. Neither an agent tool nor a text command can create or reactivate a window. This is separate from ordinary, unbounded cron expressions.
+
+- Both endpoints count. The example has 31 appointments per full day and authorizes **31 slots in all**, not 31 every day. Starting partway through the day uses the next future slot and continues tomorrow. Use aligned, increasing `HH:MM` endpoints on the same day, with a step of `30m`, `60m` or `120m`. The maximum is 30 full grids or 930 slots, whichever is smaller.
+- The grid uses the bot's time zone at review. Missing local times are skipped; a repeated time occurs only at the earlier instant. Fio saves those appointments, so later clock-rule or bot time zone changes won't move them. Keep the host clock accurate.
+- Only the current scheduled minute can start a run. Standard queued tasks take priority. Late polls spend all elapsed slots but never replay a backlog. Downtime, a busy worker, an outstanding delivery, a pause, a failed run and a silent `NOTHING` can all spend slots. History records actual claims, not skipped slots. A crash after claim can leave an uncertain run, not a retry.
+- Each claim can incur charges. Fio starts a fresh ACP session using bot defaults with no injected MCP servers or cron memory recall. It **denies ACP permission requests** and does not request automatic modes. The harness still has its own capabilities, credentials and shared workspace. This is neither a sandbox nor a financial cap. Use a self-contained prompt; the example requires access to the file.
+- **Pause** revokes approval. Review the details and tap **Reapprove remaining slots** to continue without extending the deadline. Delete and create a new window to change anything. There is no preview or manual run. The window disappears at exhaustion; **Recent runs** still shows agent history. Expiry, pause and cancellation cannot recall a claim or a queued message. Normal outbox delivery rules apply. A changed Telegram bot identity or revoked owner access at startup removes the window. Cancel windows and check queued deliveries before downgrading.
+
+### Delivery watch
+
+For an optional local check with **no model call**, select **Watch deliveries**, reply with just `07:00-22:00/30m 31` and review **Enable delivery watch**. The same appointment and approval rules apply. Only one watch per chat, including paused watches. Choose at most one full grid of checks (up to 48), ending within 24 hours of review. The watch stops after three notices or the last check, whichever comes first.
+
+Fio flags new `failed` or `uncertain` sends for literal reminders and successful scheduled agent reports in this bot and private chat. The original occurrence must have been queued after approval. No past history, interactive messages, manual agent reports, agent failure notices or watch notices count. Multiple failures set one pending flag; a missed check leaves it for the next eligible slot. A match queues one fixed notice without source text or error details. No match spends a check but sends nothing. Pausing clears the flag. An uncertain delivery does not establish whether a message arrived or a tool changed anything.
 
 ## Check the schedule
 

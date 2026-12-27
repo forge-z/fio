@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CronExpressionParser } from "cron-parser";
 import type { Choices } from "../agents/options.js";
 import { transaction, type Store } from "../store.js";
+import { planWindow, spendSlots, type WindowPlan } from "./daily-window.js";
 
 export const MAX_TEXT = 1000;
 export const MAX_MINUTES = 525600;
@@ -25,7 +26,11 @@ export interface Schedule {
   kind: "agent" | "reminder";
   model: string | null;
   effort: string | null;
+  window?: WindowPlan & { botId: string; approved: number; pending?: number };
 }
+
+// Older schedulers must never pick up an approved window as a one-shot.
+const windowBot = (bot: string) => `window:${bot}`;
 
 export class ScheduleError extends Error {}
 export function validateAgent(choices: Choices) {
@@ -78,7 +83,11 @@ function nextCron(cron: string, timezone: string, now: number) {
 
 function describe(row: Schedule) {
   const when = new Date(row.next_run).toISOString();
-  const repeat = row.cron ? `${row.cron} ${row.timezone}` : "once";
+  const repeat = row.window
+    ? `${row.window.notices ? "watch" : "window"} ${row.window.clock} ${row.timezone} · ${row.window.slots.length} left`
+    : row.cron
+      ? `${row.cron} ${row.timezone}`
+      : "once";
   const preview = row.text.replace(/\s+/g, " ").slice(0, 80);
   return `#${row.id} ${row.kind === "agent" ? "agent · " : ""}${row.paused ? "paused · " : ""}${repeat} · ${when} · ${preview}${row.text.length > 80 ? "…" : ""}`;
 }
@@ -103,8 +112,10 @@ export function scheduleAction(
       throw new ScheduleError("Use a positive schedule ID.");
     if (
       !db
-        .prepare("DELETE FROM schedules WHERE bot=? AND chat_id=? AND id=?")
-        .run(bot, chat_id, id).changes
+        .prepare(
+          "DELETE FROM schedules WHERE bot IN (?,?) AND chat_id=? AND id=?",
+        )
+        .run(bot, windowBot(bot), chat_id, id).changes
     )
       throw new ScheduleError("Schedule not found in this chat.");
     return `Cancelled #${id}. Queued tasks may still run and queued messages may still arrive.`;
@@ -141,11 +152,19 @@ export function scheduleAction(
 }
 
 function readSchedules(db: DatabaseSync, scope: Scope) {
-  return db
+  const rows = db
     .prepare(
-      "SELECT id,chat_id,text,cron,timezone,next_run,paused,kind,model,effort FROM schedules WHERE bot=? AND chat_id=? ORDER BY next_run,id",
+      `SELECT id,chat_id,text,cron,timezone,next_run,paused,kind,model,effort,window_json
+     FROM schedules WHERE bot IN (?,?) AND chat_id=? ORDER BY next_run,id`,
     )
-    .all(scope.bot, scope.chat_id) as unknown as Schedule[];
+    .all(
+      scope.bot,
+      windowBot(scope.bot),
+      scope.chat_id,
+    ) as unknown as (Schedule & { window_json: string | null })[];
+  return rows.map(({ window_json, ...row }): Schedule =>
+    window_json ? { ...row, window: JSON.parse(window_json) } : row,
+  );
 }
 
 export function validateText(text: unknown): asserts text is string {
@@ -207,8 +226,10 @@ function insertSchedule(
   const { bot, chat_id } = scope;
   const { cron, timezone, next_run } = resolveTiming(scope, args, now);
   const count = db
-    .prepare("SELECT count(*) AS n FROM schedules WHERE bot=? AND chat_id=?")
-    .get(bot, chat_id)!;
+    .prepare(
+      "SELECT count(*) AS n FROM schedules WHERE bot IN (?,?) AND chat_id=?",
+    )
+    .get(bot, windowBot(bot), chat_id)!;
   if (Number(count.n) >= MAX_ACTIVE)
     throw new ScheduleError(
       `Limit of ${MAX_ACTIVE} schedules. Cancel one first.`,
@@ -269,6 +290,8 @@ export function updateSchedule(
   now: number,
 ): Schedule {
   const row = findSchedule(store, scope, id);
+  if (row.window)
+    throw new ScheduleError("Delete and approve a new window instead.");
   if ("agent" in change) {
     validateAgent(change.agent);
     row.kind = "agent";
@@ -353,14 +376,23 @@ function queueOccurrence(
 export type AgentRun = Pick<
   Schedule,
   "chat_id" | "text" | "model" | "effort"
-> & { id: number; schedule_id: number; timeout_minutes: number | null };
+> & {
+  id: number;
+  schedule_id: number;
+  timeout_minutes: number | null;
+  windowBotId?: string;
+};
 
 export class SchedulerBusy extends Error {}
 
 // Only one Telegram relay owns recovery for this bot. A separate empty
 // SQLite file holds the OS lock without blocking writes to the main database.
 // Closing the connection or losing the process releases it automatically.
-export function openScheduler(store: Store, bot: string) {
+export function openScheduler(
+  store: Store,
+  bot: string,
+  telegram?: { botId?: string; allowed: (id: string) => boolean },
+) {
   const lock = new DatabaseSync(
     store.file === ":memory:"
       ? ":memory:"
@@ -375,6 +407,8 @@ export function openScheduler(store: Store, bot: string) {
       throw error;
     }
     transaction(store.db, () => {
+      if (telegram)
+        prepareWindows(store, bot, telegram.botId, telegram.allowed);
       store.run(
         "UPDATE agent_runs SET state='uncertain', error='Interrupted while running' WHERE bot=? AND state='running'",
         bot,
@@ -522,8 +556,9 @@ export function finishAgentRun(
         run.schedule_id,
       );
       store.run(
-        "UPDATE outbox SET agent_run_id=? WHERE id=?",
+        "UPDATE outbox SET agent_run_id=?,window_bot_id=? WHERE id=?",
         run.id,
+        run.windowBotId ?? null,
         delivery,
       );
     }
@@ -561,6 +596,7 @@ export function runScheduleNow(
   now: number,
 ) {
   const row = findSchedule(store, scope, id);
+  if (row.window) throw new ScheduleError("Windows cannot be run manually.");
   if (!row.paused && row.next_run <= now)
     throw new ScheduleError(
       row.kind === "agent"
@@ -795,5 +831,186 @@ export function whatsappCronCommand(
         now,
       ),
     );
+  });
+}
+
+export const deliveryNotice =
+  "A scheduled delivery in this chat failed or is uncertain. Check History in /crons and the destination before retrying.";
+
+// Only the private menu calls this, inside the transaction that consumes its
+// one-use review button. Never accept a model-supplied target or plan.
+export function approveWindow(
+  store: Store,
+  scope: Scope,
+  botId: string,
+  plan: WindowPlan,
+  text: string,
+  now: number,
+) {
+  if (!botId || !(plan.slots[0] > now) || now >= plan.expires)
+    throw new ScheduleError("First slot passed. Review a new window.");
+  const existing = listSchedules(store, scope);
+  if (existing.length >= MAX_ACTIVE)
+    throw new ScheduleError(
+      `Limit of ${MAX_ACTIVE} schedules. Cancel one first.`,
+    );
+  const watch = plan.notices !== undefined;
+  const fresh = planWindow(
+    plan.clock,
+    plan.slots.length,
+    scope.timezone,
+    now,
+    watch,
+  );
+  if (!fresh || JSON.stringify(fresh) !== JSON.stringify(plan))
+    throw new ScheduleError("Window changed. Review a new window.");
+  if (watch && existing.some((row) => row.window?.notices))
+    throw new ScheduleError("Only one delivery watch per chat.");
+  validateText(text);
+  const id = store.run(
+    `INSERT INTO schedules(bot,chat_id,text,timezone,next_run,kind,window_json) VALUES(?,?,?,?,?,?,?)`,
+    windowBot(scope.bot),
+    scope.chat_id,
+    watch ? deliveryNotice : text,
+    scope.timezone,
+    plan.slots[0],
+    watch ? "reminder" : "agent",
+    JSON.stringify({ ...plan, botId, approved: now }),
+  ).lastInsertRowid;
+  return findSchedule(store, scope, Number(id));
+}
+
+export function pauseWindow(
+  store: Store,
+  scope: Scope,
+  id: number,
+  paused: boolean,
+  now: number,
+) {
+  const row = findSchedule(store, scope, id);
+  const plan = row.window;
+  if (!plan || Boolean(row.paused) === paused)
+    throw new ScheduleError("Window changed. Review it again.");
+  if (!paused && row.next_run <= now)
+    throw new ScheduleError("Slot passed. Delete and review a new window.");
+  delete plan.pending;
+  plan.approved = now;
+  store.run(
+    "UPDATE schedules SET window_json=?,paused=? WHERE bot=? AND chat_id=? AND id=?",
+    JSON.stringify(plan),
+    Number(paused),
+    windowBot(scope.bot),
+    scope.chat_id,
+    row.id,
+  );
+  return findSchedule(store, scope, row.id);
+}
+
+function prepareWindows(
+  store: Store,
+  bot: string,
+  botId: string | undefined,
+  allowed: (id: string) => boolean,
+) {
+  // Only the relay connection transitions sends. Capture one bit, not
+  // message bodies, credentials, tool failures or existing delivery history.
+  store.db
+    .exec(`CREATE TEMP TRIGGER IF NOT EXISTS window_delivery AFTER UPDATE OF state ON outbox
+    WHEN OLD.state='sending' AND NEW.state IN ('failed','uncertain') AND NEW.schedule_id>0
+      AND (NEW.agent_run_id IS NOT NULL OR NEW.window_bot_id IS NULL)
+    BEGIN
+      UPDATE schedules SET window_json=json_set(window_json,'$.pending',1)
+      WHERE bot='window:'||NEW.bot AND chat_id=NEW.chat_id AND paused=0
+        AND json_extract(window_json,'$.notices')>0
+        AND json_extract(window_json,'$.approved') < CASE WHEN NEW.agent_run_id IS NULL THEN NEW.created_at ELSE
+          (SELECT created_at FROM agent_runs WHERE id=NEW.agent_run_id AND bot=NEW.bot
+           AND chat_id=NEW.chat_id AND schedule_id=NEW.schedule_id AND state='succeeded' AND trigger='scheduled') END;
+    END;`);
+  for (const row of store.all<{
+    id: number;
+    chat_id: string;
+    identity: string;
+  }>(
+    "SELECT id,chat_id,json_extract(window_json,'$.botId') AS identity FROM schedules WHERE bot=?",
+    windowBot(bot),
+  )) {
+    if (!botId || row.identity !== botId || !allowed(row.chat_id))
+      store.run("DELETE FROM schedules WHERE id=?", row.id);
+  }
+  store.run(
+    `UPDATE outbox SET state='failed',result='Window bot changed' WHERE bot=? AND state='pending' AND window_bot_id IS NOT NULL AND window_bot_id IS NOT ?`,
+    bot,
+    botId ?? null,
+  );
+}
+
+// Called only by an idle Telegram worker, after ordinary queued work. There
+// must never be a committed queued window run that can launch minutes later.
+export function claimWindow(
+  store: Store,
+  bot: string,
+  botId: string,
+  now: number,
+  allowed: (id: string) => boolean,
+  timeoutMinutes?: import("../config.js").SmartCronTimeouts,
+): AgentRun | undefined {
+  const namespace = windowBot(bot);
+  if (
+    !store.get(
+      "SELECT 1 FROM schedules WHERE bot=? AND next_run<=?",
+      namespace,
+      now,
+    )
+  )
+    return;
+  return transaction(store.db, () => {
+    const due = store.all<Schedule & { window_json: string }>(
+      "SELECT * FROM schedules WHERE bot=? AND next_run<=? ORDER BY next_run,id",
+      namespace,
+      now,
+    );
+    for (const row of due) {
+      const plan: NonNullable<Schedule["window"]> = JSON.parse(row.window_json);
+      if (
+        plan.botId !== botId ||
+        !allowed(row.chat_id) ||
+        now >= plan.expires
+      ) {
+        store.run("DELETE FROM schedules WHERE id=?", row.id);
+        continue;
+      }
+      const eligible =
+        spendSlots(plan, now) && !row.paused && !outstanding(store, bot, row);
+      let run: AgentRun | undefined;
+      if (eligible && row.kind === "agent" && plan.notices === undefined) {
+        queueOccurrence(store, bot, row, now, "scheduled");
+        run = claimAgentRun(store, bot, now, timeoutMinutes);
+        if (!run || run.schedule_id !== row.id)
+          throw new Error("Window queue changed.");
+        run.windowBotId = botId;
+      } else if (eligible && plan.pending && plan.notices) {
+        const id = store.enqueue(
+          bot,
+          row.chat_id,
+          deliveryNotice,
+          undefined,
+          now,
+          row.id,
+        );
+        store.run("UPDATE outbox SET window_bot_id=? WHERE id=?", botId, id);
+        delete plan.pending;
+        plan.notices--;
+      }
+      if (!plan.slots.length || plan.notices === 0)
+        store.run("DELETE FROM schedules WHERE id=?", row.id);
+      else
+        store.run(
+          "UPDATE schedules SET next_run=?,window_json=? WHERE id=?",
+          plan.slots[0],
+          JSON.stringify(plan),
+          row.id,
+        );
+      if (run) return run;
+    }
   });
 }

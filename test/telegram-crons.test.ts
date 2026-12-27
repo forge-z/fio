@@ -654,6 +654,7 @@ scenario(
       ["Dec 13 16:00 · lembrete de publicação"],
       ["Dec 14 09:00 · resumo semanal"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
 
@@ -728,6 +729,7 @@ scenario(
       ["Dec 13 09:00 · Boreal - auditoria diária"],
       ["Dec 13 10:00 · Ceres: resumo semanal"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
 
@@ -747,6 +749,7 @@ scenario(
       ["Dec 13 10:00 · Ceres: resumo semanal"],
       ["Dec 13 11:00 · relatório noturno"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
 
@@ -776,6 +779,7 @@ scenario(
       ["Dec 13 12:00 · Atlas - resumo diário"],
       ["Dec 13 12:00 · Boreal - resumo diário"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
   },
@@ -849,6 +853,7 @@ scenario(
       ["⏸ Dec 13 16:00 · resumo semanal (2)"],
       ["⏸ Dec 13 17:00 · auditoria mensal"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
 
@@ -922,6 +927,7 @@ scenario(
       ["Dec 12 18:35 · item 8"],
       ["Next →"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
 
@@ -942,6 +948,7 @@ scenario(
       ["Dec 12 18:45 · item 9"],
       ["← Previous"],
       ["Create reminder", "Create agent task"],
+      ["Daily agent window", "Watch deliveries"],
       ["Recent runs", "Close"],
     ]);
 
@@ -1521,3 +1528,140 @@ test("Preview shows the final report without creating a run or delivery", () =>
       await f.close();
     }
   }));
+
+scenario(
+  "daily windows require one fresh private owner approval and cannot be edited or manually run",
+  async (f) => {
+    const windows = () => f.store.all("SELECT * FROM schedules");
+    await f.send("/crons");
+    await f.choose(/Daily agent window/);
+    await f.reply("07:00-22:00/30m | Missing count");
+    assert.match(f.texts.at(-1)!, /Invalid grid/);
+    const input = "07:00-22:00/30m 31 | Summarize briefing.txt";
+    await f.send(input, {
+      forward_date: 1,
+      reply_to_message: {
+        message_id: f.view().message_id,
+        date: 1,
+        from: bot,
+        chat,
+      },
+    });
+    assert.match(f.texts.at(-1)!, /expired/);
+    await f.reply(input);
+    assert.match(f.view().text, /31 total slots.*\nFirst: 2026-12-12T20:30/);
+    assert.match(f.view().text, /paid.*\nSummarize briefing.txt/);
+    const approve = f.token(/Approve agent window/);
+    await f.poll(
+      f.callback(approve, {}, { ...owner, id: 100 }),
+      f.callback(
+        approve,
+        { chat: { ...chat, id: 100 } },
+        { ...owner, id: 100 },
+      ),
+      f.callback(approve, { from: { ...bot, id: 456 } }),
+      f.callback(approve, { message_thread_id: 1 }),
+      f.callback(approve, { message_id: 999 }),
+    );
+    assert.equal(windows().length, 0);
+    await f.click(approve);
+    assert.equal(windows().length, 1);
+    assert.doesNotMatch(JSON.stringify(f.view()), /Run now|Preview|Edit/);
+    await f.click(approve);
+    assert.equal(windows().length, 1);
+    await f.choose(/Pause/);
+    const resume = f.token(/Reapprove/);
+    f.clock.now += 15 * 60000;
+    await f.relay.tick();
+    await f.click(resume);
+    assert.match(f.texts.at(-1)!, /expired/);
+    await f.send("/crons");
+    await f.choose(/Summarize/);
+    assert.match(f.view().text, /Paused.*\n.*30 total/);
+    await f.choose(/Reapprove/);
+    assert.match(f.view().text, /Active/);
+    await f.restart(456);
+    assert.equal(windows().length, 0);
+  },
+);
+
+scenario(
+  "a delivery watch needs approval, sends one fixed notice on a match and ignores its own failed notice",
+  async (f) => {
+    await f.send("/crons");
+    await f.choose(/Watch deliveries/);
+    await f.reply("17:30-19:00/30m 4 | arbitrary prompt");
+    assert.match(f.texts.at(-1)!, /Invalid grid/);
+    await f.reply("17:30-19:00/30m 4");
+    assert.match(f.view().text, /No agent/);
+    assert.deepEqual(f.runs(), []);
+    await f.choose(/Enable delivery watch/);
+    f.clock.now += 15 * 60000;
+    await f.relay.tick();
+    assert.deepEqual(f.runs(), []);
+    await f.send("/crons once 1 Synthetic");
+    f.failDelivery("failed");
+    f.clock.now += 60000;
+    await f.relay.tick();
+    f.clock.now += 29 * 60000;
+    await f.relay.tick();
+    f.failDelivery(undefined);
+    f.clock.now += 30 * 60000;
+    await f.relay.tick();
+    assert.deepEqual(
+      f.runs().map((r) => r.state),
+      ["failed", "failed"],
+    );
+    const notice = f.runs().find((row) => row.text !== "Synthetic")!;
+    assert.match(notice.text, /scheduled delivery/);
+    assert.doesNotMatch(notice.text, /Synthetic/);
+  },
+);
+
+for (const denied of [false, true])
+  test(`daily window: fresh ACP session, no MCP and ${denied ? "no permission grant" : "silent NOTHING"}`, () =>
+    withDir("fio-window-", async (dir) => {
+      const f = fixture(
+        dir,
+        denied ? { FAKE_PROBE_PERMISSION: "1" } : { FAKE_RESPONSE: "NOTHING" },
+      );
+      await f.start();
+      try {
+        await f.send("/crons");
+        await f.choose(/Daily agent window/);
+        await f.reply("17:30-18:00/30m 2 | Summarize briefing.txt");
+        await f.choose(/Approve agent window/);
+        for (const minutes of [15, 30]) {
+          f.clock.now += minutes * 60000;
+          await Promise.all([f.relay.tick(), f.relay.tick()]);
+          await f.relay.idle();
+        }
+        const log = readAgentLog(dir);
+        assert.deepEqual(
+          log
+            .filter((x) => x.method === "session/new")
+            .map((x) => x.params.mcpServers),
+          [[], []],
+        );
+        assert.equal(
+          log.some((x) => x.method === "session/load"),
+          false,
+        );
+        assert.deepEqual(
+          log
+            .filter((x) => x.method === "probe/permission")
+            .map((x) => x.params.outcome),
+          denied ? ["cancelled", "cancelled"] : [],
+        );
+        assert.deepEqual(
+          f.store
+            .all<{ state: string }>("SELECT state FROM agent_runs ORDER BY id")
+            .map((row) => row.state),
+          denied ? ["failed", "failed"] : ["silent", "silent"],
+        );
+        assert.equal(f.runs().length, denied ? 2 : 0);
+        assert.equal(f.store.get("SELECT 1 FROM schedules"), undefined);
+      } finally {
+        await f.close();
+      }
+    }));
