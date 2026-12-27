@@ -40,6 +40,17 @@ test("private reference checks bot, sender, topic, date and the exact UTF-16 sel
     return result.message.replyContext;
   }
   const quote = { text: "/stop", position: 10 };
+  for (const caption of [
+    "Fio private decisions: Example",
+    "/memory decision add Example",
+  ])
+    assert.deepEqual(
+      parse(
+        { caption },
+        { quote: { text: "Example", position: caption.indexOf("Example") } },
+      ),
+      { author: "unknown" },
+    );
   assert.deepEqual(parse({}, { quote }), { author: "user", quote: "/stop" });
   assert.deepEqual(parse({ from: { id: 123, is_bot: true } }), {
     author: "bot",

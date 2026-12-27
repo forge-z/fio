@@ -134,6 +134,13 @@ function replyContext(
     /[\uD800-\uDFFF]/u.test(body)
   )
     return;
+  // Classify the complete parent before a partial quote can hide a private control.
+  if (
+    /^\s*(?:Fio private decisions:|\/memory(?:@[\w.]+)?\s+decision(?:\s|$))/i.test(
+      body,
+    )
+  )
+    return;
   const quote = message.quote;
   let selected = body;
   if (quote !== undefined) {
