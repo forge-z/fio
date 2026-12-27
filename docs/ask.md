@@ -1,0 +1,7 @@
+# Clarification buttons (Telegram, opt-in)
+
+To expose `ask` alongside `react` on the existing local `fio-reactions` bridge, set `FIO_ASK=1` in the relay environment and start a new relay session. This deployment-wide switch defaults to off. Only a bot with exactly one allowed Telegram user is eligible, in that user's private chat outside topics. The harness must support Fio's local MCP tools. No extra bot token or public service is needed.
+
+Try “Ask me which of two formats I prefer before drafting the summary.” If the agent uses `ask`, choose an option or Skip. The silent card has 2–5 distinct choices and expires after two minutes. A harness may impose an earlier timeout. Labels and questions are agent-generated: **never use them for secrets, access, payments, execution or approvals**. Choosing an option returns untrusted data to the waiting model, not a permission. The relay never sends that choice through the approval or command parser. That does not restrict tools the agent already controls.
+
+The request needs the marker from the current turn. Only one valid attempt per single eligible text input; no scheduled, topic, group, forwarded, media, reaction or batched prompts. Cards use English or Brazilian Portuguese. Only the correct bot, owner, chat, message, live turn and one-use button match. An interrupted request isn't restored. Card removal is best effort. There's no separate question log; Telegram, the harness and provider may retain content.
